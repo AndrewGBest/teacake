@@ -1,0 +1,36 @@
+From 8c7b7f95fd080ff465c50af9ec10ad231e70325e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 14:20:03 +0000
+Subject: [PATCH] Draw icons again that an older version could not draw
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/cli.py | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index acd193a..8493d89 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -188,7 +188,8 @@ def install_app(paths: Paths, info: ApkInfo, parts: tuple[tuple[str, Path], ...]
+     _write_atomic(paths.meta(info.package), json.dumps(meta).encode("utf-8"))
+ 
+ 
+-ICON_VERSION = 2          # 1 (no entry): SVG kept under the .png name; 2: a real PNG (06489cb, 3db6193)
++ICON_VERSION = 3          # 1 (no entry): SVG kept under the .png name; 2: a real PNG (06489cb, 3db6193);
++                          # 3: icons without a file extension, colors of the android package
+ _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+ 
+ 
+@@ -200,8 +201,8 @@ def refresh_stored_icon(paths: Paths, pkg: str, meta: Mapping, apk_icon: Callabl
+     try:
+         data = f.read_bytes()
+     except OSError:
+-        return None
+-    if meta.get("icon_version", 1) >= ICON_VERSION and data.startswith(_PNG_MAGIC):
++        data = b""
++    if meta.get("icon_version", 1) >= ICON_VERSION and (not data or data.startswith(_PNG_MAGIC)):
+         return None
+     new = apk_icon()
+     if new is not None and not new.startswith(_PNG_MAGIC):

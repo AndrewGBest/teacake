@@ -1,0 +1,112 @@
+From 9221f08eba99ff413346784086726be0e45490f6 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 13:52:58 +0000
+Subject: [PATCH] Icons: files without an extension, colors of the android
+ package
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/icons.py | 36 +++++++++++++++++++++++++++++-------
+ 1 file changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/src/apk_starter/icons.py b/src/apk_starter/icons.py
+index cf38fb8..e2cb7d6 100644
+--- a/src/apk_starter/icons.py
++++ b/src/apk_starter/icons.py
+@@ -20,6 +20,7 @@ MAX_DEPTH = 6
+ NONE = 0xFFFFFFFF
+ ANYDPI, NODPI = 0xFFFE, 0xFFFF
+ BITMAP_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
++XML_MAGIC = b"\x03\x00\x08\x00"         # RES_XML_TYPE and the size of its header
+ 
+ # android:attr IDs (frameworks/base core/res/res/values/public-final.xml); shrunk APKs have no attribute names
+ ATTRS = {0x01010199: "drawable", 0x01010405: "pathData", 0x01010404: "fillColor", 0x01010406: "strokeColor",
+@@ -52,6 +53,23 @@ def _read(z: zipfile.ZipFile, name: str, limit: int) -> bytes | None:
+         return None
+ 
+ 
++def _ext(z: zipfile.ZipFile, path: str | None) -> str:
++    """What a resource file is, as an extension; aapt2 can shorten the names (res/Qt), then its first bytes tell."""
++    if not path or path not in z.NameToInfo:
++        return ""
++    name = path[path.rfind("/") + 1:]
++    if "." in name:
++        return name[name.rfind("."):].lower()
++    try:
++        with z.open(path) as f:
++            head = f.read(12)
++    except (zipfile.BadZipFile, zlib.error, OSError, RuntimeError, EOFError, ValueError):
++        return ""
++    return (".xml" if head.startswith(XML_MAGIC) else ".png" if head.startswith(b"\x89PNG") else
++            ".jpg" if head.startswith(b"\xff\xd8") else
++            ".webp" if head[:4] == b"RIFF" and head[8:] == b"WEBP" else "")
++
++
+ def _values(sources: Sequence[Source], rid: int) -> list[tuple[zipfile.ZipFile, Config, int, int, str | None]]:
+     out = []
+     for z, table in sources:
+@@ -66,7 +84,7 @@ def app_icon(sources: Sequence[Source], icon_id: int | None) -> bytes | None:
+     values = _values(sources, icon_id)
+     best: tuple[int, bytes] | None = None
+     for z, cfg, _dt, _d, path in values:
+-        if not path or not path.lower().endswith(".png") or cfg.density in (ANYDPI, NODPI):
++        if cfg.density in (ANYDPI, NODPI) or _ext(z, path) != ".png":
+             continue
+         data = _read(z, path, MAX_ICON)
+         size = png_size(data) if data else None
+@@ -78,7 +96,7 @@ def app_icon(sources: Sequence[Source], icon_id: int | None) -> bytes | None:
+     if best:
+         return best[1]
+     for z, cfg, _dt, _d, path in sorted(values, key=lambda v: -v[1].sdk):
+-        if path and path.lower().endswith(".xml"):
++        if _ext(z, path) == ".xml":
+             svg = _Renderer(sources).adaptive(z, path)
+             if svg:
+                 return png_from_svg(svg) or svg
+@@ -197,6 +215,10 @@ def _num(x: float) -> str:
+     return f"{x:.4g}" if abs(x) < 1e4 else f"{x:.0f}"
+ 
+ 
++# of the android package, which no app contains: @android:color/white, black, transparent
++FRAMEWORK_COLORS = {0x0106000B: 0xFFFFFFFF, 0x0106000C: 0xFF000000, 0x0106000D: 0}
++
++
+ def _rgb(argb: int) -> tuple[str, float]:
+     return f"#{argb & 0xFFFFFF:06x}", ((argb >> 24) & 0xFF) / 255
+ 
+@@ -217,13 +239,13 @@ class _Renderer:
+ 
+     def _pick_file(self, rid: int) -> tuple[zipfile.ZipFile, str] | int | None:
+         """A drawable resource: its colour (int ARGB) or the file to draw (XML first, else the largest bitmap)."""
++        if rid in FRAMEWORK_COLORS:
++            return FRAMEWORK_COLORS[rid]
+         best = None
+         for z, cfg, dt, data, path in _values(self.sources, rid):
+             if 0x1C <= dt <= 0x1F:
+                 return data
+-            if not path or path not in z.NameToInfo:
+-                continue
+-            ext = path[path.rfind("."):].lower()
++            ext = _ext(z, path)
+             rank = 10000 + cfg.sdk if ext == ".xml" else (cfg.density or 160) if ext in BITMAP_TYPES else -1
+             if rank >= 0 and (best is None or rank > best[0]):
+                 best = (rank, z, path)
+@@ -266,7 +288,7 @@ class _Renderer:
+         if found is None:
+             return ""
+         z, path = found
+-        ext = path[path.rfind("."):].lower()
++        ext = _ext(z, path)
+         if ext in BITMAP_TYPES:
+             data = _read(z, path, MAX_ICON)
+             if not data:
+@@ -375,7 +397,7 @@ class _Renderer:
+         found = self._pick_file(val)
+         if isinstance(found, int):
+             return self.paint((0x1C, found, None), kids, name)
+-        if found is None or not found[1].lower().endswith(".xml"):
++        if found is None or _ext(*found) != ".xml":
+             return None
+         node = parse_xml(_read(found[0], found[1], MAX_XML) or b"")
+         if node is None:

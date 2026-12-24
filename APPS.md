@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 65 of 78 on x86 and 64 of 78 on ARM.
+Working now: 81 of 84 on x86 and 76 of 81 on ARM.
 
 ## Tools
 
@@ -17,36 +17,37 @@ Working now: 65 of 78 on x86 and 64 of 78 on ARM.
 | Aegis | 3.4.3 | works | works |
 | Amaze | 3.11.5 | works | works |
 | App Manager | 4.1.1 | works | works |
-| Aurora Store | 4.8.6 | **fails**: no “Next” to tap | **fails**: no “Next” to tap |
+| Aurora Store | 4.8.6 | works | works |
 | Breezy Weather | 6.2.3_freenet | works | works |
 | ConnectBot | 1.12.1-oss | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
 | Fossify Calendar | 1.12.2 | works | works |
 | Fossify Notes | 1.7.0 | works | works |
 | GitNex | 15.1.0 | works | works |
-| Home Assistant (with Google services) |  | not tested | not tested |
-| Joplin | 3.7.14 | **fails**: “note-taking/Joplin is a free” did not appear | **fails**: “note-taking/Joplin is a free” did not appear |
+| Home Assistant (with Google services) | 2026.12.3-full | works | works |
+| Joplin | 3.7.14 | works | works |
 | KDE Connect | 1.37.6 | works | works |
 | KeePassDX | 4.6.2 | works | works |
 | LocalSend | 1.19.1 | works | works |
+| LocalSend (in parts, for ARM only) | 1.19.1 | works | not tested |
 | Loop Habits | 2.3.2 | works | works |
 | Markor | 2026.10.0 | works | works |
 | Material Files | 1.7.5 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
-| Tasks | 15.14.2 | **fails**: “Buy milk” did not appear | **fails**: “Buy milk” did not appear |
+| Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
 
 ## Communication
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
-| Conversations | 2.21.5+free | **fails**: no “I already have an account” to tap | **fails**: no “I already have an account” to tap |
+| Conversations | 2.21.5+free | works | works |
 | Element | 1.6.62 | works | works |
 | FluffyChat | 2.11.6 | works | works |
 | Forkgram | 13.4.7.0 | works | works |
 | K-9 Mail | 26.1 | works | works |
-| Mastodon | 2.13.8 | **fails**: no “Learn more” to tap | **fails**: no “Learn more” to tap |
+| Mastodon | 2.13.8 | works | works |
 | SimpleX | 7.1.10 | works | works |
 | Telegram X | 0.28.11.1800 | works | works |
 | Tusky | 33.1 | works | works |
@@ -58,23 +59,24 @@ Working now: 65 of 78 on x86 and 64 of 78 on ARM.
 | Feeder | 2.26.0 | works | **fails**: “Feeder News/Search/URL” did not appear |
 | KOReader | v2026.07.1 | works | works |
 | Librera | 10.3.0-fdroid | works | works |
-| Wikipedia | r/50625-r-2026-12-14 | **fails**: no “Alan Turing” to tap | **fails**: no “Alan Turing” to tap |
+| Wikipedia | r/50625-r-2026-12-14 | **fails**: “English mathematician/computer scientist” did not appear | **fails**: “English mathematician/computer scientist” did not appear |
 
 ## Learning
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
-| AnkiDroid | 2.25.3 | works | works |
+| AnkiDroid | 2.25.3 | **fails**: “Front” did not appear | **fails**: the window is gone |
 
 ## Media
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
 | AntennaPod | 3.13.0 | works | works |
+| AntennaPod (in parts) | 3.13.0 | works | not tested |
 | Auxio | 4.1.5 | works | works |
 | Fossify Gallery | 1.14.3 | works | works |
 | Jellyfin | 2.7.3 | works | works |
-| LibreTube | 32.1 | **fails**: “music” did not appear | **fails**: “music” did not appear |
+| LibreTube | 32.1 | works | works |
 | NewPipe | 0.29.3 | works | works |
 | Open Camera | 1.57 | works | works |
 | Phonograph Plus | 1.12.1 | works | works |
@@ -86,7 +88,7 @@ Working now: 65 of 78 on x86 and 64 of 78 on ARM.
 |---|---|---|---|
 | Krita | 5.1.5 | works | works |
 | Saber | 1.37.1 | works | works |
-| Tux Paint | 0.9.35 | works | **fails**: nothing happened after a click at drag 30 30 60 70 |
+| Tux Paint | 0.9.35 | works | works |
 
 ## Maps
 
@@ -100,7 +102,7 @@ Working now: 65 of 78 on x86 and 64 of 78 on ARM.
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
-| Cromite |  | not tested | not tested |
+| Cromite | 153.0.8010.37 | **fails**: “JavaScript/Command Line/Revision” did not appear (works on a computer with a graphics card) | **fails**: no “Brave” to tap (works on a computer with a graphics card) |
 | DuckDuckGo | 5.307.0 | works | works |
 | Fennec | 162.0.0 | works | works |
 
@@ -120,23 +122,24 @@ Working now: 65 of 78 on x86 and 64 of 78 on ARM.
 | Antimine | 17.6.3 F | works | works |
 | Baby Dots | 1.10.0 | works | works |
 | Chess | v2.7.0 | works | works |
-| Dolphin | 2603a | **fails**: no “Add Games/Add” to tap | **fails**: no “No” to tap |
+| Dolphin | 2603a | works | works |
 | DroidFish | 1.90 | works | works |
 | Freedoom | 0.4.3 | works | works |
 | Godot Dice Roller | 1.5.3 | works | works |
-| Lexica | 3.13.1 | **fails**: no “New Game” to tap | **fails**: no “New Game” to tap |
-| Lichess | 0.32.4 | **fails**: “Sign in” did not appear | **fails**: “Sign in” did not appear |
+| Lexica | 3.13.1 | works | works |
+| Lichess | 0.32.4 | works | works |
 | Luanti | 5.18.1 | works | works |
 | Mindustry | 8-fdroid-160.8 | works | works |
-| Moonlight | 12.2 | **fails**: “IP address/Add PC” did not appear | **fails**: “IP address/Add PC” did not appear |
+| Moonlight | 12.2 | works | works |
 | Open Surge | 6.1.3.0-fdroid | works | works |
-| osu! |  | not tested | not tested |
+| osu! | 2026.1223.1-lazer | works | **fails**: “First-run setup/Welcome” did not appear |
 | Pixel Wheels | 1.0.1 | works | works |
 | PPSSPP | v2.0 | works | works |
 | Puzzles | 2025-09-12-1919-23762278-fdroid | works | works |
 | PySolFC | 3.7.0 | works | works |
-| RetroArch | 1.22.2 | **fails**: no “Information” to tap | works |
-| Shattered Pixel Dungeon | 4.0.4 | **fails**: no window | **fails**: no window |
+| RetroArch | 1.22.2 | works | works |
+| Shattered Pixel Dungeon | 4.0.4 | works | works |
 | SuperTuxKart | 1.4 | works | works |
 | Unciv | 5.0.8 | works | works |
+| Unciv (in parts) | 5.0.8 | works | not tested |
 | Wesnoth | 1.19.29 | works | works |

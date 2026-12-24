@@ -1,0 +1,25 @@
+From 8e87a5ad44643f457bb36d06c45d4d4328cc3b16 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 14:09:38 +0000
+Subject: [PATCH] WebView: a data load that ends before its page is shown left
+ a wild pointer
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/widgets/android_webkit_WebView.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 4176d41..b814e55 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -1875,7 +1875,7 @@ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1loadDataWithBaseURL(J
+ 		return;
+ 
+ 	WebKitWebView *webview = _PTR(widget_ptr);
+-	struct data_load *load = g_new(struct data_load, 1);
++	struct data_load *load = g_new0(struct data_load, 1);
+ 	jsize length = (*env)->GetArrayLength(env, data);
+ 	jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
+ 	load->data = g_bytes_new(bytes, length);

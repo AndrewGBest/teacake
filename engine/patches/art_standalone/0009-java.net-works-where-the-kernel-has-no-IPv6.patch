@@ -1,0 +1,103 @@
+From 6673bbf4e4c2c52d7e86ca2fd821cef06151e130 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 14:05:10 +0000
+Subject: [PATCH] java.net works where the kernel has no IPv6
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../luni/src/main/native/libcore_io_Linux.cpp | 49 ++++++++++++++++++-
+ 1 file changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/libcore/luni/src/main/native/libcore_io_Linux.cpp b/libcore/luni/src/main/native/libcore_io_Linux.cpp
+index f7eda210..3089400b 100644
+--- a/libcore/luni/src/main/native/libcore_io_Linux.cpp
++++ b/libcore/luni/src/main/native/libcore_io_Linux.cpp
+@@ -92,7 +92,22 @@ static bool isIPv4MappedAddress(const sockaddr *sa) {
+     const sockaddr_in6 *sin6 = reinterpret_cast<const sockaddr_in6*>(sa);
+     return sa != NULL && sa->sa_family == AF_INET6 &&
+            (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr) ||
+-            IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr));  // We map 0.0.0.0 to ::, so :: is mapped.
++            IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) ||  // We map 0.0.0.0 to ::, so :: is mapped.
++            IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr));
++}
++
++// Without IPv6 in the kernel, :: and ::1 stand for 0.0.0.0 and 127.0.0.1.
++static void anyOrLoopbackToIPv4(sockaddr_storage& ss, socklen_t& sa_len) {
++    if (ss.ss_family != AF_INET6) {
++        return;
++    }
++    const sockaddr_in6 sin6 = reinterpret_cast<const sockaddr_in6&>(ss);
++    sockaddr_in& sin = reinterpret_cast<sockaddr_in&>(ss);
++    memset(&ss, 0, sizeof(ss));
++    sin.sin_family = AF_INET;
++    sin.sin_port = sin6.sin6_port;
++    sin.sin_addr.s_addr = htonl(IN6_IS_ADDR_LOOPBACK(&sin6.sin6_addr) ? INADDR_LOOPBACK : INADDR_ANY);
++    sa_len = sizeof(sockaddr_in);
+ }
+ 
+ /**
+@@ -128,6 +143,7 @@ static bool isIPv4MappedAddress(const sockaddr *sa) {
+             if (!inetAddressToSockaddrVerbatim(jni_env, java_addr, port, _ss, _salen)) { \
+                 break; \
+             } \
++            anyOrLoopbackToIPv4(_ss, _salen); \
+             _sa = reinterpret_cast<sockaddr*>(&_ss); \
+             _rc = NET_FAILURE_RETRY(jni_env, return_type, syscall_name, java_fd, ##args, _sa, _salen); \
+         } \
+@@ -1408,10 +1424,29 @@ static jobject Linux_getsockoptInAddr(JNIEnv* env, jobject, jobject javaFd, jint
+     return sockaddrToInetAddress(env, ss, NULL);
+ }
+ 
++// IPv6 options of java.net on a socket that Linux_socket made for IPv4, as the kernel has no IPv6.
++static void toIPv4Option(int fd, jint& level, jint& option) {
++    int domain = 0;
++    socklen_t size = sizeof(domain);
++    if (level != IPPROTO_IPV6 || getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) == -1 ||
++        domain != AF_INET) {
++        return;
++    }
++    switch (option) {
++        case IPV6_UNICAST_HOPS: option = IP_TTL; break;
++        case IPV6_MULTICAST_HOPS: option = IP_MULTICAST_TTL; break;
++        case IPV6_MULTICAST_LOOP: option = IP_MULTICAST_LOOP; break;
++        case IPV6_TCLASS: option = IP_TOS; break;
++        default: return;
++    }
++    level = IPPROTO_IP;
++}
++
+ static jint Linux_getsockoptInt(JNIEnv* env, jobject, jobject javaFd, jint level, jint option) {
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
+     jint result = 0;
+     socklen_t size = sizeof(result);
++    toIPv4Option(fd, level, option);
+     throwIfMinusOne(env, "getsockopt", TEMP_FAILURE_RETRY(getsockopt(fd, level, option, &result, &size)));
+     return result;
+ }
+@@ -2205,6 +2240,7 @@ static void Linux_setsockoptIfreq(JNIEnv* env, jobject, jobject javaFd, jint lev
+ 
+ static void Linux_setsockoptInt(JNIEnv* env, jobject, jobject javaFd, jint level, jint option, jint value) {
+     int fd = jniGetFDFromFileDescriptor(env, javaFd);
++    toIPv4Option(fd, level, option);
+     throwIfMinusOne(env, "setsockopt", TEMP_FAILURE_RETRY(setsockopt(fd, level, option, &value, sizeof(value))));
+ }
+ 
+@@ -2345,7 +2381,16 @@ static jobject Linux_socket(JNIEnv* env, jobject, jint domain, jint type, jint p
+     if (domain == AF_PACKET) {
+         protocol = htons(protocol);  // Packet sockets specify the protocol in host byte order.
+     }
+-    int fd = throwIfMinusOne(env, "socket", TEMP_FAILURE_RETRY(socket(domain, type, protocol)));
++    int fd = TEMP_FAILURE_RETRY(socket(domain, type, protocol));
++    if (fd == -1 && errno == EAFNOSUPPORT && domain == AF_INET6) {
++        // java.net makes only IPv6 sockets, but on a desktop IPv6 may be switched off in the kernel.
++        // NET_IPV4_FALLBACK converts the addresses for an IPv4 socket.
++        fd = TEMP_FAILURE_RETRY(socket(AF_INET, type, protocol));
++        if (fd == -1) {
++            errno = EAFNOSUPPORT;
++        }
++    }
++    throwIfMinusOne(env, "socket", fd);
+     return fd != -1 ? jniCreateFileDescriptor(env, fd) : NULL;
+ }
+ 

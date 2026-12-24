@@ -62,15 +62,29 @@ fn data_folders() -> impl Iterator<Item = PathBuf> {
         .chain(env::split_paths(&system).collect::<Vec<_>>())
 }
 
-fn entry_path(package: &str) -> Option<PathBuf> {
-    Some(data_home()?.join(format!("applications/{}-{package}.desktop", brand::COMMAND)))
+/// Marks the entries that Teacake wrote, with the app's package.
+const PACKAGE_KEY: &str = "X-Teacake-Package";
+
+fn entry_folder() -> Option<PathBuf> {
+    Some(data_home()?.join("applications"))
+}
+
+fn is_entry_of(path: &Path, package: &str) -> bool {
+    let line = format!("{PACKAGE_KEY}={package}");
+    fs::read_to_string(path).is_ok_and(|text| text.lines().any(|l| l == line))
 }
 
 /// Puts an app into the desktop's menu. The app also runs without an entry,
 /// so a failure is no error.
+///
+/// The file has the name of the app's windows: GNOME gives a window from a
+/// Flatpak only an entry whose name starts with the Flatpak's.
 pub fn add_entry(package: &str, label: &str, entry: &MenuEntry) {
     let write = || {
-        let path = entry_path(package)?;
+        let path = entry_folder()?.join(format!("{}.desktop", entry.window_class));
+        if path.symlink_metadata().is_ok() && !is_entry_of(&path, package) {
+            return None; // the engine's own
+        }
         fs::create_dir_all(path.parent()?).ok()?;
         fs::write(
             path,
@@ -81,10 +95,14 @@ pub fn add_entry(package: &str, label: &str, entry: &MenuEntry) {
     write();
 }
 
+/// Removes an app's entry, if it has one from Teacake.
 pub fn remove_entry(package: &str) {
-    if let Some(path) = entry_path(package) {
-        // Not every app has one.
-        let _ = fs::remove_file(path);
+    let files = entry_folder().and_then(|folder| fs::read_dir(folder).ok());
+    for file in files.into_iter().flatten().flatten() {
+        let path = file.path();
+        if path.extension().is_some_and(|e| e == "desktop") && is_entry_of(&path, package) {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -113,7 +131,7 @@ fn entry_text(package: &str, label: &str, entry: &MenuEntry, program: &Path) -> 
     Some(format!(
         "[Desktop Entry]\nType=Application\nVersion=1.0\nName={name}\n\
          TryExec={program}\nExec=\"{quoted}\" --gui launch {}\nIcon={icon}\n\
-         StartupWMClass={}\nCategories=Utility;\n",
+         StartupWMClass={}\nCategories=Utility;\n{PACKAGE_KEY}={package}\n",
         package, entry.window_class
     ))
 }

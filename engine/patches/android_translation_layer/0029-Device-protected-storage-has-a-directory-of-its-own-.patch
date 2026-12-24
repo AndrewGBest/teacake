@@ -1,0 +1,126 @@
+From 6a17e9f3766f4fd10a1ffa8f62cfe4e816a1fba2 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 13:52:58 +0000
+Subject: [PATCH] Device-protected storage has a directory of its own;
+ setAdditionalInputMethodSubtypes; isActivityStartAllowedOnDisplay
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/ActivityManager.java |  5 +++++
+ .../android/atl/ATLLoadedAppManager.java      |  2 +-
+ src/api-impl/android/content/Context.java     | 20 ++++++++++++++-----
+ .../view/inputmethod/InputMethodManager.java  |  5 +++++
+ 4 files changed, 26 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl/android/app/ActivityManager.java b/src/api-impl/android/app/ActivityManager.java
+index 99e9624..c2ed601 100644
+--- a/src/api-impl/android/app/ActivityManager.java
++++ b/src/api-impl/android/app/ActivityManager.java
+@@ -660,4 +660,9 @@ public class ActivityManager {
+ 	public void setWatchHeapLimit(long pssSize) {}
+ 	public static void setVrThread(int tid) {}
+ 	public void dumpPackageState(java.io.FileDescriptor fd, String packageName) {}
++
++	/* AOSP asks the ActivityTaskManager; every activity can start on the one display there is */
++	public boolean isActivityStartAllowedOnDisplay(Context context, int displayId, android.content.Intent intent) {
++		return displayId == android.view.Display.DEFAULT_DISPLAY;
++	}
+ }
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+index edee25c..1b229df 100644
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -206,7 +206,7 @@ public final class ATLLoadedAppManager {
+ 		pkg.applicationInfo.sourceDir = apk.getPath();
+ 		pkg.applicationInfo.publicSourceDir = apk.getPath();
+ 		pkg.applicationInfo.dataDir = getDataDir(pkg.packageName).getPath();
+-		pkg.applicationInfo.deviceProtectedDataDir = pkg.applicationInfo.dataDir;
++		pkg.applicationInfo.deviceProtectedDataDir = pkg.applicationInfo.dataDir + "/user_de";
+ 		pkg.applicationInfo.nativeLibraryDir = ATLPaths.nativeLibraryDir(getDataDir(pkg.packageName)).getPath();
+ 	}
+ 
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index b3a8958..6a89c92 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -190,6 +190,7 @@ public abstract class Context {
+ 
+ 		ApplicationInfo application_info = primary_application.pkg.applicationInfo;
+ 		application_info.dataDir = Environment.getExternalStorageDirectory().getAbsolutePath();
++		application_info.deviceProtectedDataDir = application_info.dataDir + "/user_de";
+ 		application_info.nativeLibraryDir = android.atl.ATLPaths.app_lib_dir.getPath();
+ 		// like ActivityThread.handleBindApplication
+ 		if ((application_info.flags & ApplicationInfo.FLAG_LARGE_HEAP) != 0)
+@@ -478,11 +479,20 @@ public abstract class Context {
+ 	private File getDataDirFile() {
+ 		if (data_dir == null) {
+ 			ApplicationInfo info = getApplicationInfo();
+-			data_dir = info != null && info.dataDir != null ? new File(info.dataDir) : android.os.Environment.getExternalStorageDirectory();
++			if (isDeviceProtectedStorage() && info != null && info.deviceProtectedDataDir != null)
++				data_dir = ensurePrivateDirExists(new File(info.deviceProtectedDataDir));
++			else
++				data_dir = getSharedDataDirFile();
+ 		}
+ 		return data_dir;
+ 	}
+ 
++	/* the external directories are in the data directory, too; device-protected contexts have the same ones */
++	private File getSharedDataDirFile() {
++		ApplicationInfo info = getApplicationInfo();
++		return info != null && info.dataDir != null ? new File(info.dataDir) : android.os.Environment.getExternalStorageDirectory();
++	}
++
+ 	public File getDataDir() {
+ 		return getDataDirFile();
+ 	}
+@@ -515,7 +525,7 @@ public abstract class Context {
+ 	public File[] getExternalFilesDirs(String type) {
+ 		synchronized (mSync) {
+ 			/* Environment.buildExternalStorageAppFilesDirs() and buildPaths() */
+-			File[] dirs = {new File(getDataDirFile(), "Android/data/" + getPackageName() + "/files")};
++			File[] dirs = {new File(getSharedDataDirFile(), "Android/data/" + getPackageName() + "/files")};
+ 			if (type != null) {
+ 				dirs = new File[] {new File(dirs[0], type)};
+ 			}
+@@ -555,7 +565,7 @@ public abstract class Context {
+ 	public File[] getObbDirs() {
+ 		synchronized (mSync) {
+ 			if (obb_dir == null) {
+-				obb_dir = new File(getDataDirFile(), "Android/obb/" + getPackageName());
++				obb_dir = new File(getSharedDataDirFile(), "Android/obb/" + getPackageName());
+ 			}
+ 			return ensureExternalDirsExistOrFilter(new File[] {obb_dir});
+ 		}
+@@ -581,7 +591,7 @@ public abstract class Context {
+ 		synchronized (mSync) {
+ 			/* Environment.buildExternalStorageAppCacheDirs() */
+ 			return ensureExternalDirsExistOrFilter(
+-			    new File[] {new File(getDataDirFile(), "Android/data/" + getPackageName() + "/cache")});
++			    new File[] {new File(getSharedDataDirFile(), "Android/data/" + getPackageName() + "/cache")});
+ 		}
+ 	}
+ 
+@@ -609,7 +619,7 @@ public abstract class Context {
+ 		synchronized (mSync) {
+ 			/* Environment.buildExternalStorageAppMediaDirs() */
+ 			return ensureExternalDirsExistOrFilter(
+-			    new File[] {new File(getDataDirFile(), "Android/media/" + getPackageName())});
++			    new File[] {new File(getSharedDataDirFile(), "Android/media/" + getPackageName())});
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/view/inputmethod/InputMethodManager.java b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+index ac60164..4a8694d 100644
+--- a/src/api-impl/android/view/inputmethod/InputMethodManager.java
++++ b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+@@ -252,4 +252,9 @@ public class InputMethodManager {
+ 	private static native long nativeInit();
+ 	private native boolean nativeShowSoftInput(long im_context, long widget, InputConnection ic, int inputType);
+ 	private native void nativeHideSoftInput(long im_context);
++
++	/* AOSP asks InputMethodManagerService; the desktop's input method has no Android subtypes to change */
++	public void setAdditionalInputMethodSubtypes(String imiId, InputMethodSubtype[] subtypes) {}
++
++	public void setExplicitlyEnabledInputMethodSubtypes(String imiId, int[] subtypeHashCodes) {}
+ }

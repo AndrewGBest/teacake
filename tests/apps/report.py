@@ -54,7 +54,8 @@ def main():
             return "not tested"
         if result["result"] == "works":
             return "works"
-        return "**fails**: " + result["reason"].replace("|", "/")
+        note = f" ({app['note']})" if "note" in app else ""
+        return "**fails**: " + result["reason"].replace("|", "/") + note
 
     print(HEAD, end="")
     counts = []

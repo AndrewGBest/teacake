@@ -193,19 +193,16 @@ impl Engine for ApkStarter {
         .map(drop)
     }
 
-    /// A native build writes its own entry, as does an installation in APK
-    /// Starter's window.
+    /// A native build writes its own entry.
     fn menu_entry(&self, package: &str) -> Option<MenuEntry> {
-        let id = format!("{FLATPAK}.{package}");
-        let home = std::env::home_dir()?;
-        let exported = home.join(".local/share/applications");
-        if !self.flatpak || exported.join(format!("{id}.desktop")).exists() {
+        if !self.flatpak {
             return None;
         }
+        let home = std::env::home_dir()?;
         let icon = home.join(format!(".var/app/{FLATPAK}/data/apps/{package}.png"));
         Some(MenuEntry {
             icon: icon.is_file().then_some(icon),
-            window_class: id,
+            window_class: format!("{FLATPAK}.{package}"),
         })
     }
 

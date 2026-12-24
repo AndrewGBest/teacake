@@ -1,0 +1,36 @@
+From b24d3a99fbb97fedaf70cb8650c07f1fb595c39c Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 13:29:03 +0000
+Subject: [PATCH] ARM: thread slots start as 0, Go took the marker for a
+ pointer
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/main-executable/bionic_compat.c | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/src/main-executable/bionic_compat.c b/src/main-executable/bionic_compat.c
+index 85b89cf..dbee1f3 100644
+--- a/src/main-executable/bionic_compat.c
++++ b/src/main-executable/bionic_compat.c
+@@ -57,12 +57,14 @@ _Thread_local uintptr_t TLS[] = {
+ 	/* internal on glibc, seems to be unused on musl */
+ 	/* (tp + 1) =    0xXXXXXXXXXXXXXXXX */ // TLS_SLOT_THREAD_ID
+ 	/* PT_TLS of main executable gets copied here (so this array!) */
+-	/* (tp + 2) = */ 0x5555555555555555,   // TLS_SLOT_APP
+-	/* (tp + 3) = */ 0x5555555555555555,   // TLS_SLOT_OPENGL
+-	/* (tp + 4) = */ 0x5555555555555555,   // TLS_SLOT_OPENGL_API
++	/* like on Android the slots are 0 in a new thread: Go keeps its g in TLS_SLOT_APP, and its signal handler,
++	 * which runs in every thread, takes any other value for a pointer to one */
++	/* (tp + 2) = */ 0,                    // TLS_SLOT_APP
++	/* (tp + 3) = */ 0,                    // TLS_SLOT_OPENGL
++	/* (tp + 4) = */ 0,                    // TLS_SLOT_OPENGL_API
+ 	/* (tp + 5) = */ 0x5555555555555555,   // TLS_SLOT_STACK_GUARD
+-	/* (tp + 6) = */ 0x5555555555555555,   // TLS_SLOT_SANITIZER
+-	/* (tp + 7) = */ 0x5555555555555555,   // TLS_SLOT_ART_THREAD_SELF
++	/* (tp + 6) = */ 0,                    // TLS_SLOT_SANITIZER
++	/* (tp + 7) = */ 0,                    // TLS_SLOT_ART_THREAD_SELF
+ };
+ #elif defined(__i386__) || defined(__x86_64__)
+ 	/*

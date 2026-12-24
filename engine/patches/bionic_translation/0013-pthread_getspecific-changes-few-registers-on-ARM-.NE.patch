@@ -1,0 +1,63 @@
+From 8de515f79c8ecb836b896db30ec42711d480e112 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 14:19:08 +0000
+Subject: [PATCH] pthread_getspecific() changes few registers on ARM: .NET's
+ CoreCLR relies on it (osu!)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ pthread_wrapper/libpthread.c | 43 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
+index 2812aaf..6d8b541 100644
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -1121,3 +1121,46 @@ int bionic_pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*ch
+ {
+ 	return pthread_atfork(prepare, parent, child);
+ }
++
++#ifdef __aarch64__
++/* On Android this reads only the thread's own memory and changes few registers. Assembler code relies on that: the
++ * allocation helpers of .NET's CoreCLR call it through __emutls_get_address() and keep values in caller-saved
++ * registers. glibc's changes more, above all when the call first has to look for the symbol. */
++__asm__(
++	".text\n"
++	".balign 16\n"
++	".globl bionic_pthread_getspecific\n"
++	".type bionic_pthread_getspecific, %function\n"
++	"bionic_pthread_getspecific:\n"
++	"	hint #34\n" /* bti c */
++	"	stp x29, x30, [sp, #-272]!\n"
++	"	mov x29, sp\n"
++	"	stp x1, x2, [sp, #16]\n"
++	"	stp x3, x4, [sp, #32]\n"
++	"	stp x5, x6, [sp, #48]\n"
++	"	stp x7, x8, [sp, #64]\n"
++	"	stp x9, x10, [sp, #80]\n"
++	"	stp x11, x12, [sp, #96]\n"
++	"	stp x13, x14, [sp, #112]\n"
++	"	stp x15, x18, [sp, #128]\n"
++	"	stp q0, q1, [sp, #144]\n"
++	"	stp q2, q3, [sp, #176]\n"
++	"	stp q4, q5, [sp, #208]\n"
++	"	stp q6, q7, [sp, #240]\n"
++	"	bl pthread_getspecific\n"
++	"	ldp q6, q7, [sp, #240]\n"
++	"	ldp q4, q5, [sp, #208]\n"
++	"	ldp q2, q3, [sp, #176]\n"
++	"	ldp q0, q1, [sp, #144]\n"
++	"	ldp x15, x18, [sp, #128]\n"
++	"	ldp x13, x14, [sp, #112]\n"
++	"	ldp x11, x12, [sp, #96]\n"
++	"	ldp x9, x10, [sp, #80]\n"
++	"	ldp x7, x8, [sp, #64]\n"
++	"	ldp x5, x6, [sp, #48]\n"
++	"	ldp x3, x4, [sp, #32]\n"
++	"	ldp x1, x2, [sp, #16]\n"
++	"	ldp x29, x30, [sp], #272\n"
++	"	ret\n"
++	".size bionic_pthread_getspecific, .-bionic_pthread_getspecific\n");
++#endif
