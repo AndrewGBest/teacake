@@ -31,9 +31,9 @@ app.
 
 ## Install
 
-There is no release yet. `packaging/build.sh` makes these files, and every
-[build](https://github.com/AndrewGBest/teacake/actions/workflows/build.yml) keeps
-them as `packages`:
+Teacake is an early version. Take the file for your system from the
+[releases](https://github.com/AndrewGBest/teacake/releases), or make them
+yourself with `packaging/build.sh`:
 
 - Debian, Ubuntu, Mint: `sudo apt install ./teacake_*_amd64.deb`
 - Fedora, openSUSE: `sudo dnf install ./teacake-*.x86_64.rpm`
