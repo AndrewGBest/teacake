@@ -5,9 +5,9 @@
 use std::{
     env,
     ffi::OsStr,
-    fs::File,
+    fs::{self, File},
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -15,6 +15,7 @@ use std::{
 
 use super::{Engine, Installed, MenuEntry, abis, output, program, said};
 use crate::app::AppFile;
+use crate::desktop::Progress;
 use crate::error::{Code, Error, Result};
 
 const FLATPAK: &str = "io.github.Jimbambuli.ApkStarter";
@@ -150,6 +151,9 @@ impl Engine for ApkStarter {
 
     /// The command runs as long as the app does, so it is left running.
     fn launch(&self, package: &str, link: Option<&str>) -> Result<()> {
+        if self.flatpak {
+            graphics_driver();
+        }
         let mut command = self.command(&[]);
         if let Some(link) = link {
             command.args(["--uri", link]);
@@ -286,6 +290,46 @@ fn install(what: &[&OsStr]) -> Result<()> {
     }
 }
 
+/// NVIDIA's own driver needs its counterpart of the same version inside
+/// Flatpak. Flatpak gets it with an installation, but not after the driver was
+/// installed or updated; games would then be drawn by the processor.
+fn graphics_driver() {
+    let Ok(version) = fs::read_to_string("/sys/module/nvidia/version") else {
+        return; // another driver: Flatpak's runtime has it
+    };
+    let name = driver_extension(&version);
+    let user = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(env::home_dir()?.join(".local/share")))
+        .map(|data| data.join("flatpak"));
+    if [user, Some("/var/lib/flatpak".into())]
+        .into_iter()
+        .flatten()
+        .any(|folder| folder.join("runtime").join(&name).is_dir())
+    {
+        return;
+    }
+    let progress = Progress::show(
+        "Getting the NVIDIA driver for Android apps",
+        "Once for each version of the driver.",
+    );
+    // Without it, for example offline, the app still starts.
+    let _ = Command::new("flatpak")
+        .args(["remote-add", "--user", "--if-not-exists", "flathub"])
+        .arg("https://dl.flathub.org/repo/flathub.flatpakrepo")
+        .stderr(Stdio::null())
+        .status();
+    let _ = install(&["flathub".as_ref(), name.as_ref()]);
+    progress.close();
+}
+
+fn driver_extension(version: &str) -> String {
+    format!(
+        "org.freedesktop.Platform.GL.nvidia-{}",
+        version.trim().replace('.', "-")
+    )
+}
+
 /// Where the words of the engine and the app go: into the log, if one is wanted.
 fn words(log: Option<&File>) -> Result<Stdio> {
     log.map_or_else(
@@ -309,6 +353,14 @@ mod tests {
         assert!(!find_flatpak(official).unwrap().own);
         let both = format!("{official}io.github.Jimbambuli.ApkStarter\tteacake\n");
         assert!(find_flatpak(&both).unwrap().own);
+    }
+
+    #[test]
+    fn names_the_driver_as_flathub_does() {
+        assert_eq!(
+            driver_extension("595.112.07\n"),
+            "org.freedesktop.Platform.GL.nvidia-595-112-07"
+        );
     }
 
     #[test]
