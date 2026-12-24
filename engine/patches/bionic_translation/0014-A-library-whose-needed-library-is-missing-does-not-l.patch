@@ -1,0 +1,81 @@
+From 31f1930b6f9df46225dcca85a9caa33dc47aaac4 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 15:19:03 +0000
+Subject: [PATCH] A library whose needed library is missing does not load,
+ unless Android itself has that one
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ linker/linker.c | 50 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/linker/linker.c b/linker/linker.c
+index 5a8d4ed..0defdd4 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1134,6 +1134,47 @@ static int apkenv_open_library(const char *name, char *fullpath, off_t *file_off
+ 	return -1;
+ }
+ 
++static bool apkenv_library_exists(const char *name, soinfo *needed_by, const char *runpath)
++{
++	char fullpath[512];
++	off_t file_offset, file_size;
++	soinfo *outer_si = apkenv_runpath_si;
++	const char *outer_runpath = apkenv_runpath;
++	apkenv_runpath_si = needed_by;
++	apkenv_runpath = runpath;
++	int fd = apkenv_open_library(name, fullpath, &file_offset, &file_size);
++	apkenv_runpath_si = outer_si;
++	apkenv_runpath = outer_runpath;
++	if (fd >= 0)
++		close(fd);
++	return fd >= 0;
++}
++
++/* Libraries of Android itself: those of the NDK (public.libraries.android.txt), and private ones that apps from
++ * before Android 7 link to. */
++static bool apkenv_is_android_library(const char *name)
++{
++	static const char *const libraries[] = {
++		"libaaudio", "libamidi", "libandroid", "libbinder_ndk", "libc", "libcamera2ndk", "libdl", "libEGL",
++		"libGLESv1_CM", "libGLESv2", "libGLESv3", "libicu", "libicui18n", "libicuuc", "libjnigraphics", "liblog",
++		"libm", "libmediandk", "libnativehelper", "libnativewindow", "libneuralnetworks", "libOpenMAXAL",
++		"libOpenSLES", "libRS", "libstdc++", "libsync", "libvulkan", "libwebviewchromium_plat_support", "libz",
++		"libandroid_runtime", "libart", "libbinder", "libc++", "libcamera_client", "libcrypto", "libcutils",
++		"libdvm", "libexpat", "libft2", "libgui", "libhardware", "libharfbuzz_ng", "libhwui", "libjpeg",
++		"libmedia", "libnetd_client", "libnetutils", "libpng", "libRScpp", "libselinux", "libskia", "libsonivox",
++		"libsqlite", "libssl", "libstagefright", "libstagefright_foundation", "libsurfaceflinger_client", "libui",
++		"libusbhost", "libutils", "libwilhelm",
++	};
++	const char *base = strrchr(name, '/');
++	base = base ? base + 1 : name;
++	const char *end = strstr(base, ".so");
++	size_t length = end ? (size_t)(end - base) : strlen(base);
++	for (size_t i = 0; i < sizeof(libraries) / sizeof(*libraries); i++)
++		if (strlen(libraries[i]) == length && !strncmp(base, libraries[i], length))
++			return true;
++	return false;
++}
++
+ typedef struct {
+ 	long mmap_addr;
+ 	char tag[4]; /* 'P', 'R', 'E', ' ' */
+@@ -3375,7 +3416,16 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 				 * For libraries that are not found, simply use libdl's soinfo,
+ 				 * in order to not break downstream users of the library while
+ 				 * still allowing the application to start up.
++				 *
++				 * Only for libraries Android has: one that is in no place at all is missing on a phone too,
++				 * and apps rely on the failure. React Native's libjscexecutor.so without the libjsc.so it
++				 * needs is how an app says that it uses the other engine, Hermes (Bangumi).
+ 				 **/
++				const char *needed = si->strtab + d->d_un.d_val;
++				if (!apkenv_is_android_library(needed) && !apkenv_library_exists(needed, si, runpath)) {
++					DL_ERR("library \"%s\" not found: needed by %s", needed, si->fullpath);
++					goto fail;
++				}
+ 				lsi = &apkenv_libdl_info;
+ 				// apkenv_strlcpy(apkenv_tmp_err_buf, apkenv_linker_get_error(), sizeof(apkenv_tmp_err_buf));
+ 				// DL_ERR("%5d could not load needed library '%s' for '%s' (%s)",

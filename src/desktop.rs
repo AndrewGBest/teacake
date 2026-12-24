@@ -69,9 +69,29 @@ fn entry_folder() -> Option<PathBuf> {
     Some(data_home()?.join("applications"))
 }
 
+fn has_line(path: &Path, line: &str) -> bool {
+    path.extension().is_some_and(|e| e == "desktop")
+        && fs::read_to_string(path).is_ok_and(|text| text.lines().any(|l| l == line))
+}
+
 fn is_entry_of(path: &Path, package: &str) -> bool {
-    let line = format!("{PACKAGE_KEY}={package}");
-    fs::read_to_string(path).is_ok_and(|text| text.lines().any(|l| l == line))
+    has_line(path, &format!("{PACKAGE_KEY}={package}"))
+}
+
+/// The files in the user's menu entry folder.
+fn entries() -> impl Iterator<Item = PathBuf> {
+    entry_folder()
+        .and_then(|folder| fs::read_dir(folder).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|file| file.path())
+}
+
+/// Whether the user's menu has an entry for windows with this class.
+pub fn has_entry_for_window(class: &str) -> bool {
+    let line = format!("StartupWMClass={class}");
+    entries().any(|path| has_line(&path, &line))
 }
 
 /// Puts an app into the desktop's menu. The app also runs without an entry,
@@ -97,12 +117,8 @@ pub fn add_entry(package: &str, label: &str, entry: &MenuEntry) {
 
 /// Removes an app's entry, if it has one from Teacake.
 pub fn remove_entry(package: &str) {
-    let files = entry_folder().and_then(|folder| fs::read_dir(folder).ok());
-    for file in files.into_iter().flatten().flatten() {
-        let path = file.path();
-        if path.extension().is_some_and(|e| e == "desktop") && is_entry_of(&path, package) {
-            let _ = fs::remove_file(path);
-        }
+    for path in entries().filter(|path| is_entry_of(path, package)) {
+        let _ = fs::remove_file(path);
     }
 }
 

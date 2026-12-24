@@ -15,6 +15,7 @@ use serde_json::Value;
 
 use super::{Engine, Installed, abis, output, program, said};
 use crate::app::AppFile;
+use crate::desktop;
 use crate::error::{Code, Error, Result};
 
 /// The name `adb devices -l` shows, which outlives address changes.
@@ -151,6 +152,7 @@ impl Engine for Droidloom {
                 })?;
             }
         }
+        wait_for_menu_entry(&file.app.package);
         Ok(())
     }
 
@@ -175,6 +177,16 @@ impl Engine for Droidloom {
             c.arg("applications");
         })?;
         Ok(applications(&answer))
+    }
+}
+
+/// Droidloom writes the app's menu entry a moment after the installation. A
+/// window that opens before gets another app's name and icon in GNOME, since
+/// all windows come from one program, so give it that moment.
+fn wait_for_menu_entry(package: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !desktop::has_entry_for_window(package) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
     }
 }
 

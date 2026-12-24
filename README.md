@@ -73,18 +73,19 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| 84 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 81 pass on x86-64 and 76 of 81 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
+| 84 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 83 pass on x86-64 and 79 of 81 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
 | Apps with code for 64-bit ARM only, on x86-64 | Work through APK Starter's translator, for example the game osu! |
 | A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
 | First open of an app | 1.5 to 40 seconds until the window; large apps such as VLC take longest. The very first one also prepares the engine |
 | Opening it again | Under a second for the test app |
-| Installing APK Starter through Teacake | Works |
+| NVIDIA graphics (an RTX 2080 Ti on Ubuntu 26.04, GNOME and Wayland), with NVIDIA's own driver 595 | A race in SuperTuxKart, osu!, RetroArch, VLC and the browser Cromite work. Teacake fetches the driver's Flatpak part by itself |
+| Droidloom on the same NVIDIA computer | Fennec, Cromite, OsmAnd, NewPipe, Luanti, SuperTuxKart, Unciv, Breezy Weather and an ARM-only FreeCell open, each in its own window. A new app opens after 3 to 14 seconds, or 10 seconds for a small one when Android is not running yet |
+| Installing the engines through Teacake | Works for both |
 
 Not tested with the real thing yet:
 
-- **Droidloom.** The code follows its documentation and source, and has only
-  run against a stand-in.
-- **NVIDIA and AMD graphics**, with either engine.
+- **Droidloom on ARM**, and long use of apps in it.
+- **AMD graphics**, with either engine.
 - **Demanding 3D games.**
 
 Known not to work:

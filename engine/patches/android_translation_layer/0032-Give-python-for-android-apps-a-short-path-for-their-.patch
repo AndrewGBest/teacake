@@ -1,0 +1,188 @@
+From 4d7c35f561fb4534059c61b25b36bcc997fdc649 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 15:12:28 +0000
+Subject: [PATCH] Give python-for-android apps a short path for their data
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/main-executable/apk_abi.c | 79 +++++++++++++++++++++++++----------
+ src/main-executable/apk_abi.h |  3 ++
+ src/main-executable/main.c    | 27 ++++++++++++
+ 3 files changed, 88 insertions(+), 21 deletions(-)
+
+diff --git a/src/main-executable/apk_abi.c b/src/main-executable/apk_abi.c
+index 3614d2f..8e2a641 100644
+--- a/src/main-executable/apk_abi.c
++++ b/src/main-executable/apk_abi.c
+@@ -30,14 +30,13 @@ static int library_abi(const char *name, size_t len, const char **abi, size_t *a
+ 	return 1;
+ }
+ 
+-/* the best (lowest) index among `abis` that this APK has libraries for, or `best` if none is better */
+-static int scan_apk(const char *path, const char *const *abis, int n_abis, int best)
++/* the APK's zip central directory (to be freed), NULL if it cannot be read */
++static uint8_t *read_central_directory(const char *path, uint64_t *cd_size_out)
+ {
+ 	FILE *f = fopen(path, "rb");
+ 	if (!f)
+-		return -2;
+-	uint8_t *buf = NULL;
+-	int ret = -2;
++		return NULL;
++	uint8_t *buf = NULL, *ret = NULL;
+ 	if (fseeko(f, 0, SEEK_END))
+ 		goto out;
+ 	off_t size = ftello(f);
+@@ -63,33 +62,71 @@ static int scan_apk(const char *path, const char *const *abis, int n_abis, int b
+ 		cd_size = le64(z64 + 40);
+ 		cd_offset = le64(z64 + 48);
+ 	}
+-	if (cd_offset + cd_size > (uint64_t)size)
++	if (cd_offset > (uint64_t)size || cd_size > (uint64_t)size - cd_offset)
+ 		goto out;
+ 	free(buf);
+ 	buf = malloc(cd_size ? cd_size : 1);
+ 	if (!buf || fseeko(f, (off_t)cd_offset, SEEK_SET) || fread(buf, 1, cd_size, f) != cd_size)
+ 		goto out;
+-	ret = best;
+-	for (uint64_t p = 0; p + 46 <= cd_size && le32(buf + p) == 0x02014b50;) {
+-		uint16_t name_len = le16(buf + p + 28), extra_len = le16(buf + p + 30), comment_len = le16(buf + p + 32);
+-		if (p + 46 + name_len > cd_size)
+-			break;
+-		const char *abi;
+-		size_t abi_len;
+-		if (library_abi((const char *)buf + p + 46, name_len, &abi, &abi_len)) {
+-			for (int i = 0; i < n_abis && (ret < 0 || i < ret); i++) {
+-				if (strlen(abis[i]) == abi_len && !strncmp(abi, abis[i], abi_len))
+-					ret = i;
+-			}
+-		}
+-		p += 46 + name_len + extra_len + comment_len;
+-	}
++	ret = buf;
++	buf = NULL;
++	*cd_size_out = cd_size;
+ out:
+ 	free(buf);
+ 	fclose(f);
+ 	return ret;
+ }
+ 
++/* the name of the entry at *pos, which goes on to the next one; NULL at the end */
++static const char *next_entry(const uint8_t *cd, uint64_t cd_size, uint64_t *pos, uint16_t *name_len)
++{
++	const uint8_t *p = cd + *pos;
++	if (*pos + 46 > cd_size || le32(p) != 0x02014b50 || *pos + 46 + le16(p + 28) > cd_size)
++		return NULL;
++	*name_len = le16(p + 28);
++	*pos += 46 + *name_len + le16(p + 30) + le16(p + 32);
++	return (const char *)p + 46;
++}
++
++/* the best (lowest) index among `abis` that this APK has libraries for, or `best` if none is better */
++static int scan_apk(const char *path, const char *const *abis, int n_abis, int best)
++{
++	uint64_t cd_size, pos = 0;
++	uint8_t *cd = read_central_directory(path, &cd_size);
++	if (!cd)
++		return -2;
++	const char *name, *abi;
++	uint16_t name_len;
++	size_t abi_len;
++	while ((name = next_entry(cd, cd_size, &pos, &name_len))) {
++		if (!library_abi(name, name_len, &abi, &abi_len))
++			continue;
++		for (int i = 0; i < n_abis && (best < 0 || i < best); i++) {
++			if (strlen(abis[i]) == abi_len && !strncmp(abi, abis[i], abi_len))
++				best = i;
++		}
++	}
++	free(cd);
++	return best;
++}
++
++int apk_has_file(const char *apk_paths, const char *file)
++{
++	int found = 0;
++	char *paths = strdup(apk_paths), *save = NULL;
++	for (char *path = strtok_r(paths, ":", &save); path && !found; path = strtok_r(NULL, ":", &save)) {
++		uint64_t cd_size, pos = 0;
++		uint8_t *cd = read_central_directory(path, &cd_size);
++		const char *name;
++		uint16_t name_len;
++		while (cd && !found && (name = next_entry(cd, cd_size, &pos, &name_len)))
++			found = strlen(file) == name_len && !memcmp(name, file, name_len);
++		free(cd);
++	}
++	free(paths);
++	return found;
++}
++
+ int apk_find_supported_abi(const char *apk_paths, const char *const *abis, int n_abis)
+ {
+ 	int best = -1;
+diff --git a/src/main-executable/apk_abi.h b/src/main-executable/apk_abi.h
+index 91338df..6013e20 100644
+--- a/src/main-executable/apk_abi.h
++++ b/src/main-executable/apk_abi.h
+@@ -7,4 +7,7 @@
+  * APK cannot be read. */
+ int apk_find_supported_abi(const char *apk_paths, const char *const *abis, int n_abis);
+ 
++/* whether any of the APK files has the entry `file` */
++int apk_has_file(const char *apk_paths, const char *file);
++
+ #endif
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 3ea8b76..6918f78 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -24,6 +24,7 @@
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <libgen.h>
++#include <limits.h>
+ #include <locale.h>
+ #include <pthread.h>
+ #include <signal.h>
+@@ -218,6 +219,29 @@ gboolean app_exit(GtkWindow *self, JNIEnv *env) // TODO: do more cleanup?
+ char *app_data_dir = NULL;
+ static char *app_data_dir_base;
+ 
++/* python-for-android's start code (libmain.so) puts sys.path, "<files dir>/app/_python_bundle/stdlib.zip:<files
++ * dir>/app/_python_bundle/modules", into a buffer of 256 bytes, and Python can't start with what is cut off. That is
++ * enough for the paths of Android (/data/user/0/<package>), but not for those below a home directory: these apps get
++ * a short path too. Only within a Flatpak's sandbox, whose root directory is its own. */
++static void shorten_data_path(const char *apk_classpath)
++{
++	char *bundle = g_strdup_printf("lib/%s/libpybundle.so", app_abi);
++	if (apk_has_file(apk_classpath, bundle) && !access("/.flatpak-info", F_OK)) {
++		char target[PATH_MAX];
++		ssize_t len = -1;
++		mkdir("/data", 0755); // may be there: the launcher makes /data/data/<package>
++		if (!symlink(app_data_dir_base, "/data/atl") || (len = readlink("/data/atl", target, sizeof(target) - 1)) > 0) {
++			if (len > 0)
++				target[len] = '\0';
++			if (len < 0 || !strcmp(target, app_data_dir_base)) {
++				app_data_dir_base = "/data/atl";
++				setenv("ANDROID_APP_DATA_DIR", app_data_dir_base, 1); // ATLPaths.java
++			}
++		}
++	}
++	g_free(bundle);
++}
++
+ /* Android's public directories of the external storage are the user's folders on this system */
+ static void link_media_dirs(void)
+ {
+@@ -772,6 +796,9 @@ static JNIEnv *start_runtime(char *apk_classpath, char *apk_name, struct jni_cal
+ 		}
+ 	}
+ 
++	if (app_abi)
++		shorten_data_path(apk_classpath);
++
+ 	// TODO: we should possibly use the app id instead, but we don't currently have a way to get that soon enough
+ 	// arguably both the app id and the apk name might have an issue with duplicates, but if two apks use the same app id, chances are it's less of an issue than when two apks have the same name
+ 	// !IMPORTANT! Unity can't comprehend that a directory name could end in .apk, so we have to avoid that here by adding `_`

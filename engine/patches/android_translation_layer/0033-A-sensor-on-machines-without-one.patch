@@ -1,0 +1,54 @@
+From c85fcc50a3f83a82aff864c7134ccee9b733f554 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 15:19:04 +0000
+Subject: [PATCH] A sensor on machines without one
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android/hardware/SensorManager.java       | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/src/api-impl/android/hardware/SensorManager.java b/src/api-impl/android/hardware/SensorManager.java
+index 28c9aa5..3e7cd33 100644
+--- a/src/api-impl/android/hardware/SensorManager.java
++++ b/src/api-impl/android/hardware/SensorManager.java
+@@ -157,6 +157,11 @@ public class SensorManager {
+ 			addSensor(list, new ProxySource(Sensor.TYPE_LIGHT, PROXY_LIGHT), "iio-sensor-proxy light", "iio-sensor-proxy");
+ 		if ((proxy & PROXY_PROXIMITY) != 0)
+ 			addSensor(list, new ProxySource(Sensor.TYPE_PROXIMITY, PROXY_PROXIMITY), "iio-sensor-proxy proximity", "iio-sensor-proxy");
++		/* the way the window is held: always upright. Every Android device has some sensor, and apps that show a
++		 * list of them take its first entry without a check; this one steers nothing in games, unlike an
++		 * accelerometer that never moves. */
++		if (list.isEmpty())
++			addSensor(list, new UprightSource(), "Window orientation", "Android Translation Layer");
+ 		sFullSensorsList = Collections.unmodifiableList(list);
+ 		return sFullSensorsList;
+ 	}
+@@ -659,6 +664,26 @@ public class SensorManager {
+ 	static final int PROXY_LIGHT = 1;
+ 	static final int PROXY_PROXIMITY = 2;
+ 
++	/* TYPE_DEVICE_ORIENTATION, on-change: 0 is the natural orientation */
++	private static final class UprightSource extends Source {
++		UprightSource() {
++			super(Sensor.TYPE_DEVICE_ORIENTATION);
++			this.maxRange = 3;
++			this.resolution = 1;
++		}
++
++		@Override
++		boolean enable(Registration registration) {
++			registration.deliver(new float[] {0}, SystemClock.elapsedRealtimeNanos());
++			return true;
++		}
++
++		@Override
++		void disable(Registration registration) {
++			registration.active = false;
++		}
++	}
++
+ 	private static final class ProxySource extends Source {
+ 		final int which;
+ 		final ArrayList<Registration> registrations = new ArrayList<>();

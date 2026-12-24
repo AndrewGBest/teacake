@@ -93,6 +93,10 @@ pub fn open(
         && records.get(package) == Some(&Record::new(*id, file)?)
         && engine.launch(package, None).is_ok()
     {
+        // it may have been deleted
+        if let Some(entry) = engine.menu_entry(package) {
+            desktop::add_entry(package, &file.app.label, &entry);
+        }
         return Ok(opened(*id, false));
     }
 

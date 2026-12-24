@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 81 of 84 on x86 and 76 of 81 on ARM.
+Working now: 83 of 84 on x86 and 79 of 81 on ARM.
 
 ## Tools
 
@@ -56,16 +56,16 @@ Working now: 81 of 84 on x86 and 76 of 81 on ARM.
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
-| Feeder | 2.26.0 | works | **fails**: “Feeder News/Search/URL” did not appear |
+| Feeder | 2.26.0 | works | works |
 | KOReader | v2026.07.1 | works | works |
 | Librera | 10.3.0-fdroid | works | works |
-| Wikipedia | r/50625-r-2026-12-14 | **fails**: “English mathematician/computer scientist” did not appear | **fails**: “English mathematician/computer scientist” did not appear |
+| Wikipedia | r/50625-r-2026-12-14 | works | works |
 
 ## Learning
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
-| AnkiDroid | 2.25.3 | **fails**: “Front” did not appear | **fails**: the window is gone |
+| AnkiDroid | 2.25.3 | works | works |
 
 ## Media
 
@@ -88,7 +88,7 @@ Working now: 81 of 84 on x86 and 76 of 81 on ARM.
 |---|---|---|---|
 | Krita | 5.1.5 | works | works |
 | Saber | 1.37.1 | works | works |
-| Tux Paint | 0.9.35 | works | works |
+| Tux Paint | 0.9.35 | works | **fails**: “Brushes” did not appear |
 
 ## Maps
 
@@ -102,7 +102,7 @@ Working now: 81 of 84 on x86 and 76 of 81 on ARM.
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
-| Cromite | 153.0.8010.37 | **fails**: “JavaScript/Command Line/Revision” did not appear (works on a computer with a graphics card) | **fails**: no “Brave” to tap (works on a computer with a graphics card) |
+| Cromite | 153.0.8010.37 | **fails**: “JavaScript/Command Line/Revision” did not appear (works on a computer with a graphics card) | **fails**: “JavaScript/Command Line/Revision” did not appear (works on a computer with a graphics card) |
 | DuckDuckGo | 5.307.0 | works | works |
 | Fennec | 162.0.0 | works | works |
 
@@ -132,7 +132,7 @@ Working now: 81 of 84 on x86 and 76 of 81 on ARM.
 | Mindustry | 8-fdroid-160.8 | works | works |
 | Moonlight | 12.2 | works | works |
 | Open Surge | 6.1.3.0-fdroid | works | works |
-| osu! | 2026.1223.1-lazer | works | **fails**: “First-run setup/Welcome” did not appear |
+| osu! | 2026.1223.1-lazer | works | works |
 | Pixel Wheels | 1.0.1 | works | works |
 | PPSSPP | v2.0 | works | works |
 | Puzzles | 2025-09-12-1919-23762278-fdroid | works | works |

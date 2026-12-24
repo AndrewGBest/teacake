@@ -1,0 +1,1498 @@
+From 51184dd03e844dfd11f70a947fe7040047ac3bc5 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 14:56:53 +0000
+Subject: [PATCH] Add the missing API that 359 F-Droid apps use;
+ EXTRACT_NATIVE_LIBS flag for Qt 6; select all on focus; class names in lower
+ case
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_widget_EditText.c         |  46 ++++++++
+ src/api-impl/android/app/ActivityManager.java |  16 +++
+ src/api-impl/android/app/ActivityOptions.java |  17 +++
+ src/api-impl/android/app/KeyguardManager.java |   9 ++
+ src/api-impl/android/app/SearchManager.java   |  17 +++
+ src/api-impl/android/app/ZygotePreload.java   |   7 ++
+ .../android/app/backup/BackupDataOutput.java  |   8 ++
+ .../android/app/job/JobScheduler.java         |   5 +
+ src/api-impl/android/app/job/JobService.java  |   9 ++
+ .../android/appwidget/AppWidgetHostView.java  |  22 ++++
+ .../android/appwidget/AppWidgetManager.java   |  17 +++
+ .../appwidget/AppWidgetProviderInfo.java      |  15 +++
+ .../ReceiverCallNotAllowedException.java      |   9 ++
+ .../android/content/pm/ActivityInfo.java      |  28 +++++
+ .../android/content/pm/ApplicationInfo.java   |  25 +++++
+ .../android/content/pm/LauncherApps.java      |  12 ++
+ .../android/content/pm/PackageInfo.java       |   8 ++
+ .../android/content/pm/PackageInstaller.java  |   5 +
+ .../android/content/pm/PackageManager.java    | 103 ++++++++++++++++++
+ .../android/content/pm/PackageParser.java     |  26 ++++-
+ .../android/content/pm/ProviderInfo.java      |   2 +
+ .../android/content/pm/ServiceInfo.java       |   5 +
+ src/api-impl/android/graphics/Path.java       |  23 ++++
+ .../StrongBoxUnavailableException.java        |  17 +++
+ .../service/chooser/ChooserResult.java        |   4 +
+ .../android/speech/tts/TextToSpeech.java      |   4 +
+ .../speech/tts/UtteranceProgressListener.java |  12 ++
+ .../android/telecom/TelecomManager.java       |   8 ++
+ src/api-impl/android/text/Layout.java         |   5 +
+ .../android/text/format/DateUtils.java        |  12 ++
+ .../android/text/method/TextKeyListener.java  |   2 +
+ .../android/text/style/TabStopSpan.java       |  19 ++++
+ src/api-impl/android/view/Display.java        |   5 +
+ .../android/view/GestureDetector.java         |   5 +
+ .../android/view/MotionPredictor.java         |  21 ++++
+ src/api-impl/android/view/SurfaceControl.java |  48 +++++++-
+ src/api-impl/android/view/SurfaceHolder.java  |   5 +
+ src/api-impl/android/view/SurfaceView.java    |   3 +
+ src/api-impl/android/view/View.java           |  31 ++++++
+ src/api-impl/android/view/Window.java         |  11 ++
+ .../AccessibilityNodeProvider.java            |   2 +
+ .../view/autofill/AutofillManager.java        |  11 ++
+ .../view/autofill/VirtualViewFillInfo.java    |  27 +++++
+ .../view/inputmethod/InputMethodInfo.java     |   4 +
+ .../view/inputmethod/InputMethodManager.java  |  10 ++
+ src/api-impl/android/widget/Advanceable.java  |   7 ++
+ src/api-impl/android/widget/EditText.java     |  15 +++
+ .../android/widget/ExpandableListView.java    |  13 +++
+ src/api-impl/android/widget/RemoteViews.java  |   6 +
+ src/api-impl/android/widget/Spinner.java      |  11 ++
+ src/api-impl/android/widget/Switch.java       |  28 +++++
+ src/api-impl/android/widget/TextView.java     |   2 +
+ src/api-impl/android/widget/ViewFlipper.java  |  89 +++++++++++++++
+ .../android/widget/WrapperListAdapter.java    |   5 +
+ src/api-impl/meson.build                      |  14 +++
+ 55 files changed, 884 insertions(+), 6 deletions(-)
+ create mode 100644 src/api-impl/android/app/ZygotePreload.java
+ create mode 100644 src/api-impl/android/content/ReceiverCallNotAllowedException.java
+ create mode 100644 src/api-impl/android/security/keystore/StrongBoxUnavailableException.java
+ create mode 100644 src/api-impl/android/text/style/TabStopSpan.java
+ create mode 100644 src/api-impl/android/view/MotionPredictor.java
+ create mode 100644 src/api-impl/android/view/autofill/VirtualViewFillInfo.java
+ create mode 100644 src/api-impl/android/widget/Advanceable.java
+ create mode 100644 src/api-impl/android/widget/WrapperListAdapter.java
+
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index 4830488..e77dfac 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -11,6 +11,41 @@ static void changed_cb(GtkEditable *self, gpointer user_data);
+ static void selection_changed_cb(GObject *self, GParamSpec *pspec, gpointer user_data);
+ static void on_activate(GtkText *gtk_text, gpointer user_data);
+ 
++/* A click that gives the text the focus: what is selected then (setSelectAllOnFocus(), or the app itself, as Chromium's
++ * address bar does) stays selected, as AOSP does with Editor.mTouchFocusSelected. GTK puts the cursor where the click
++ * was after it has moved the focus, so the selection is set again after the click. */
++struct focus_click {
++	gboolean active;
++	int start, end;
++};
++
++static struct focus_click *focus_click_of(gpointer gtk_text)
++{
++	return g_object_get_data(G_OBJECT(gtk_text), "atl-focus-click");
++}
++
++static gboolean select_after_click(gpointer gtk_text)
++{
++	struct focus_click *click = focus_click_of(gtk_text);
++	if (click->active && click->start != click->end && !gtk_editable_get_selection_bounds(GTK_EDITABLE(gtk_text), NULL, NULL))
++		gtk_editable_select_region(GTK_EDITABLE(gtk_text), click->start, click->end);
++	click->active = FALSE;
++	return G_SOURCE_REMOVE;
++}
++
++static void click_pressed_cb(GtkGestureClick *gesture, int n_press, double x, double y, gpointer gtk_text)
++{
++	struct focus_click *click = focus_click_of(gtk_text);
++	click->active = n_press == 1 && !gtk_widget_has_focus(gtk_text);
++	click->start = click->end = 0;
++}
++
++static void click_released_cb(GtkGestureClick *gesture, int n_press, double x, double y, gpointer gtk_text)
++{
++	if (focus_click_of(gtk_text)->active)
++		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, select_after_click, g_object_ref(gtk_text), g_object_unref);
++}
++
+ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	GtkWidget *wrapper = g_object_ref_sink(wrapper_widget_new());
+@@ -26,6 +61,12 @@ JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv
+ 	g_signal_connect(gtk_text, "notify::cursor-position", G_CALLBACK(selection_changed_cb), NULL);
+ 	g_signal_connect(gtk_text, "notify::selection-bound", G_CALLBACK(selection_changed_cb), NULL);
+ 	g_signal_connect(gtk_text, "activate", G_CALLBACK(on_activate), NULL);
++	g_object_set_data_full(G_OBJECT(gtk_text), "atl-focus-click", g_new0(struct focus_click, 1), g_free);
++	GtkGesture *click = gtk_gesture_click_new();
++	gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
++	g_signal_connect(click, "pressed", G_CALLBACK(click_pressed_cb), gtk_text);
++	g_signal_connect(click, "released", G_CALLBACK(click_released_cb), gtk_text);
++	gtk_widget_add_controller(gtk_text, GTK_EVENT_CONTROLLER(click));
+ 	wrapper_widget_register_invalidation_listener(WRAPPER_WIDGET(wrapper));
+ 	return _INTPTR(gtk_text);
+ }
+@@ -90,6 +131,11 @@ JNIEXPORT jintArray JNICALL Java_android_widget_EditText_native_1getSelectionBou
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setSelectionBounds(JNIEnv *env, jobject this, jlong widget_ptr, jint start, jint end)
+ {
+ 	GtkEditable *editable = GTK_EDITABLE(_PTR(widget_ptr));
++	struct focus_click *click = focus_click_of(editable);
++	if (click && click->active) {
++		click->start = start;
++		click->end = end;
++	}
+ 	if (start == end)
+ 		gtk_editable_set_position(editable, start);
+ 	else
+diff --git a/src/api-impl/android/app/ActivityManager.java b/src/api-impl/android/app/ActivityManager.java
+index c2ed601..e19da3c 100644
+--- a/src/api-impl/android/app/ActivityManager.java
++++ b/src/api-impl/android/app/ActivityManager.java
+@@ -448,6 +448,10 @@ public class ActivityManager {
+ 		public void moveToFront() {}
+ 
+ 		public void setExcludeFromRecents(boolean exclude) {}
++
++		public void startActivity(Context context, android.content.Intent intent, android.os.Bundle options) {
++			context.startActivity(intent, options);
++		}
+ 	}
+ 	public List<ActivityManager.AppTask> getAppTasks() {
+ 		return new ArrayList<>();
+@@ -665,4 +669,16 @@ public class ActivityManager {
+ 	public boolean isActivityStartAllowedOnDisplay(Context context, int displayId, android.content.Intent intent) {
+ 		return displayId == android.view.Display.DEFAULT_DISPLAY;
+ 	}
++
++	/** AOSP: the density of the launcher's large icons; one step above that of the screen on tablets */
++	public int getLauncherLargeIconDensity() {
++		android.content.res.Configuration config = android.content.res.Resources.getSystem().getConfiguration();
++		int density = android.content.res.Resources.getSystem().getDisplayMetrics().densityDpi;
++		if (config.smallestScreenWidthDp < 600)
++			return density;
++		for (int step : new int[] {120, 160, 240, 320, 480, 640})
++			if (density < step)
++				return step;
++		return density * 3 / 2;
++	}
+ }
+diff --git a/src/api-impl/android/app/ActivityOptions.java b/src/api-impl/android/app/ActivityOptions.java
+index 6918e32..fc98419 100644
+--- a/src/api-impl/android/app/ActivityOptions.java
++++ b/src/api-impl/android/app/ActivityOptions.java
+@@ -242,4 +242,21 @@ public class ActivityOptions {
+ 	public Rect getLaunchBounds() {
+ 		return mLaunchBounds;
+ 	}
++
++	/* AOSP: only the launcher's splash screen style; ATL shows none */
++	private int mSplashScreenStyle;
++
++	public ActivityOptions setSplashScreenStyle(int style) {
++		mSplashScreenStyle = style;
++		return this;
++	}
++
++	public int getSplashScreenStyle() {
++		return mSplashScreenStyle;
++	}
++
++	/* AOSP: the activity starts as picture in picture; it opens as an ordinary window here */
++	public static ActivityOptions makeLaunchIntoPip(PictureInPictureParams pictureInPictureParams) {
++		return new ActivityOptions();
++	}
+ }
+diff --git a/src/api-impl/android/app/KeyguardManager.java b/src/api-impl/android/app/KeyguardManager.java
+index b03848d..c9d316c 100644
+--- a/src/api-impl/android/app/KeyguardManager.java
++++ b/src/api-impl/android/app/KeyguardManager.java
+@@ -71,4 +71,13 @@ public class KeyguardManager {
+ 		public void disableKeyguard() {}
+ 		public void reenableKeyguard() {}
+ 	}
++
++	/* AOSP: told when the lock screen comes and goes; ATL shows none */
++	public interface KeyguardLockedStateListener {
++		void onKeyguardLockedStateChanged(boolean isKeyguardLocked);
++	}
++
++	public void addKeyguardLockedStateListener(java.util.concurrent.Executor executor, KeyguardLockedStateListener listener) {}
++
++	public void removeKeyguardLockedStateListener(KeyguardLockedStateListener listener) {}
+ }
+diff --git a/src/api-impl/android/app/SearchManager.java b/src/api-impl/android/app/SearchManager.java
+index 2dc4844..ffc7fb2 100644
+--- a/src/api-impl/android/app/SearchManager.java
++++ b/src/api-impl/android/app/SearchManager.java
+@@ -88,4 +88,21 @@ public class SearchManager {
+ 
+ 	/* AOSP SearchManager.launchAssist(): returns when the search service (mService) is missing, as it is here */
+ 	public void launchAssist(android.os.Bundle args) {}
++
++	/* AOSP: the search dialog of the system; ATL has none */
++	public interface OnDismissListener {
++		void onDismiss();
++	}
++
++	public interface OnCancelListener {
++		void onCancel();
++	}
++
++	public void setOnDismissListener(OnDismissListener listener) {}
++
++	public void setOnCancelListener(OnCancelListener listener) {}
++
++	public ComponentName getGlobalSearchActivity() {
++		return null;
++	}
+ }
+diff --git a/src/api-impl/android/app/ZygotePreload.java b/src/api-impl/android/app/ZygotePreload.java
+new file mode 100644
+index 0000000..f952595
+--- /dev/null
++++ b/src/api-impl/android/app/ZygotePreload.java
+@@ -0,0 +1,7 @@
++package android.app;
++
++import android.content.pm.ApplicationInfo;
++
++public interface ZygotePreload {
++	void doPreload(ApplicationInfo appInfo);
++}
+diff --git a/src/api-impl/android/app/backup/BackupDataOutput.java b/src/api-impl/android/app/backup/BackupDataOutput.java
+index 04c2f00..0002782 100644
+--- a/src/api-impl/android/app/backup/BackupDataOutput.java
++++ b/src/api-impl/android/app/backup/BackupDataOutput.java
+@@ -5,4 +5,12 @@ package android.app.backup;
+  * instance is ever handed to an app. The class is here for the type. */
+ public class BackupDataOutput {
+ 	BackupDataOutput() {}
++
++	public int writeEntityHeader(String key, int dataSize) throws java.io.IOException {
++		return 0;
++	}
++
++	public int writeEntityData(byte[] data, int size) throws java.io.IOException {
++		return 0;
++	}
+ }
+diff --git a/src/api-impl/android/app/job/JobScheduler.java b/src/api-impl/android/app/job/JobScheduler.java
+index 83daa1d..41a3444 100644
+--- a/src/api-impl/android/app/job/JobScheduler.java
++++ b/src/api-impl/android/app/job/JobScheduler.java
+@@ -324,4 +324,9 @@ public class JobScheduler {
+ 			return null;
+ 		}
+ 	}
++
++	/** AOSP: why a job does not run yet: PENDING_JOB_REASON_UNDEFINED (0), or _INVALID_JOB_ID (-2) for an unknown one */
++	public int getPendingJobReason(int jobId) {
++		return getPendingJob(jobId) != null ? 0 : -2;
++	}
+ }
+diff --git a/src/api-impl/android/app/job/JobService.java b/src/api-impl/android/app/job/JobService.java
+index 694e0ee..14d84fe 100644
+--- a/src/api-impl/android/app/job/JobService.java
++++ b/src/api-impl/android/app/job/JobService.java
+@@ -60,4 +60,13 @@ public abstract class JobService extends Service {
+ 			JobScheduler.pendingJobs(params.namespace).remove(params.jobInfo.getId());
+ 		}
+ 	}
++
++	/* AOSP: progress of a data transfer, for the system's job display; ATL has none */
++	public final void updateEstimatedNetworkBytes(JobParameters params, long downloadBytes, long uploadBytes) {}
++
++	public final void updateEstimatedNetworkBytes(JobParameters params, android.app.job.JobWorkItem item, long downloadBytes, long uploadBytes) {}
++
++	public final void updateTransferredNetworkBytes(JobParameters params, long transferredDownloadBytes, long transferredUploadBytes) {}
++
++	public final void updateTransferredNetworkBytes(JobParameters params, android.app.job.JobWorkItem item, long transferredDownloadBytes, long transferredUploadBytes) {}
+ }
+diff --git a/src/api-impl/android/appwidget/AppWidgetHostView.java b/src/api-impl/android/appwidget/AppWidgetHostView.java
+index 7fc1d59..f5d4d8f 100644
+--- a/src/api-impl/android/appwidget/AppWidgetHostView.java
++++ b/src/api-impl/android/appwidget/AppWidgetHostView.java
+@@ -70,4 +70,26 @@ public class AppWidgetHostView extends FrameLayout {
+ 		requested.gravity = android.view.Gravity.CENTER;
+ 		view.setLayoutParams(requested);
+ 	}
++
++	/* AOSP: the size goes to the provider as widget options; ATL has no providers of other apps */
++	public void updateAppWidgetSize(android.os.Bundle newOptions, int minWidth, int minHeight, int maxWidth, int maxHeight) {}
++
++	public void updateAppWidgetSize(android.os.Bundle newOptions, java.util.List<android.util.SizeF> sizes) {}
++
++	/* AOSP inflates the provider's initial layout, or the error view when there is none */
++	protected View getDefaultView() {
++		return getErrorView();
++	}
++
++	protected View getErrorView() {
++		return new android.widget.TextView(getContext());
++	}
++
++	public void setColorResources(android.util.SparseIntArray colorMapping) {}
++
++	public void resetColorResources() {}
++
++	public void setExecutor(java.util.concurrent.Executor executor) {}
++
++	public void setOnLightBackground(boolean onLightBackground) {}
+ }
+diff --git a/src/api-impl/android/appwidget/AppWidgetManager.java b/src/api-impl/android/appwidget/AppWidgetManager.java
+index 05362e3..489ae16 100644
+--- a/src/api-impl/android/appwidget/AppWidgetManager.java
++++ b/src/api-impl/android/appwidget/AppWidgetManager.java
+@@ -88,4 +88,21 @@ public class AppWidgetManager {
+ 
+ 	/* AOSP: "If the provider does not have a preview for the specified widget category, this is a no-op." */
+ 	public void removeWidgetPreview(ComponentName provider, int widgetCategories) {}
++
++	/* AOSP: false when the caller may not bind widgets, and always without the widget service */
++	public boolean bindAppWidgetIdIfAllowed(int appWidgetId, ComponentName provider) {
++		return false;
++	}
++
++	public boolean bindAppWidgetIdIfAllowed(int appWidgetId, ComponentName provider, android.os.Bundle options) {
++		return false;
++	}
++
++	public boolean bindAppWidgetIdIfAllowed(int appWidgetId, android.os.UserHandle user, ComponentName provider, android.os.Bundle options) {
++		return false;
++	}
++
++	public java.util.List<AppWidgetProviderInfo> getInstalledProvidersForProfile(android.os.UserHandle profile) {
++		return new java.util.ArrayList<>();
++	}
+ }
+diff --git a/src/api-impl/android/appwidget/AppWidgetProviderInfo.java b/src/api-impl/android/appwidget/AppWidgetProviderInfo.java
+index 314b81d..c99adf1 100644
+--- a/src/api-impl/android/appwidget/AppWidgetProviderInfo.java
++++ b/src/api-impl/android/appwidget/AppWidgetProviderInfo.java
+@@ -177,4 +177,19 @@ public class AppWidgetProviderInfo implements Parcelable {
+ 	public String toString() {
+ 		return "AppWidgetProviderInfo(" + getProfile() + '/' + provider + ')';
+ 	}
++
++	public int generatedPreviewCategories;
++
++	/* AOSP loads the resources of the provider's package; ATL lists no providers */
++	public final android.graphics.drawable.Drawable loadIcon(android.content.Context context, int density) {
++		return null;
++	}
++
++	public final android.graphics.drawable.Drawable loadPreviewImage(android.content.Context context, int density) {
++		return null;
++	}
++
++	public final CharSequence loadDescription(android.content.Context context) {
++		return null;
++	}
+ }
+diff --git a/src/api-impl/android/content/ReceiverCallNotAllowedException.java b/src/api-impl/android/content/ReceiverCallNotAllowedException.java
+new file mode 100644
+index 0000000..98b36bb
+--- /dev/null
++++ b/src/api-impl/android/content/ReceiverCallNotAllowedException.java
+@@ -0,0 +1,9 @@
++package android.content;
++
++import android.util.AndroidRuntimeException;
++
++public class ReceiverCallNotAllowedException extends AndroidRuntimeException {
++	public ReceiverCallNotAllowedException(String msg) {
++		super(msg);
++	}
++}
+diff --git a/src/api-impl/android/content/pm/ActivityInfo.java b/src/api-impl/android/content/pm/ActivityInfo.java
+index 5834ec1..db12d43 100644
+--- a/src/api-impl/android/content/pm/ActivityInfo.java
++++ b/src/api-impl/android/content/pm/ActivityInfo.java
+@@ -656,4 +656,32 @@ public class ActivityInfo extends ComponentInfo implements android.os.Parcelable
+ 			return new ActivityInfo[size];
+ 		}
+ 	};
++
++	/* AOSP fields that ATL's PackageParser does not fill; the values are those of a manifest without the attributes */
++	public int colorMode = 0; // COLOR_MODE_DEFAULT
++	public int documentLaunchMode;
++	public int maxRecents;
++	public int persistableMode;
++	public WindowLayout windowLayout;
++
++	/** AOSP ActivityInfo.WindowLayout: the layout element of an activity */
++	public static final class WindowLayout {
++		public final int width;
++		public final float widthFraction;
++		public final int height;
++		public final float heightFraction;
++		public final int gravity;
++		public final int minWidth;
++		public final int minHeight;
++
++		public WindowLayout(int width, float widthFraction, int height, float heightFraction, int gravity, int minWidth, int minHeight) {
++			this.width = width;
++			this.widthFraction = widthFraction;
++			this.height = height;
++			this.heightFraction = heightFraction;
++			this.gravity = gravity;
++			this.minWidth = minWidth;
++			this.minHeight = minHeight;
++		}
++	}
+ }
+diff --git a/src/api-impl/android/content/pm/ApplicationInfo.java b/src/api-impl/android/content/pm/ApplicationInfo.java
+index 171921e..6964efb 100644
+--- a/src/api-impl/android/content/pm/ApplicationInfo.java
++++ b/src/api-impl/android/content/pm/ApplicationInfo.java
+@@ -952,4 +952,29 @@ public class ApplicationInfo extends PackageItemInfo implements android.os.Parce
+ 		default: return null;
+ 		}
+ 	}
++
++	/* AOSP: what the manifest does not say has these values (ATL's PackageParser does not read the attributes) */
++	public int getGwpAsanMode() {
++		return GWP_ASAN_DEFAULT;
++	}
++
++	public int getMemtagMode() {
++		return MEMTAG_DEFAULT;
++	}
++
++	public int getNativeHeapZeroInitialized() {
++		return ZEROINIT_DEFAULT;
++	}
++
++	public int getRequestRawExternalStorageAccess() {
++		return RAW_EXTERNAL_STORAGE_ACCESS_DEFAULT;
++	}
++
++	public boolean areAttributionsUserVisible() {
++		return false;
++	}
++
++	public boolean isVirtualPreload() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/content/pm/LauncherApps.java b/src/api-impl/android/content/pm/LauncherApps.java
+index b1aa026..6076dde 100644
+--- a/src/api-impl/android/content/pm/LauncherApps.java
++++ b/src/api-impl/android/content/pm/LauncherApps.java
+@@ -346,4 +346,16 @@ public class LauncherApps {
+         public void onShortcutsChanged(@NonNull String packageName, @NonNull List<ShortcutInfo> shortcuts, @NonNull UserHandle user) {}
+         public void onPackageLoadingProgressChanged(@NonNull String packageName, @NonNull UserHandle user, float progress) {}
+     }
++
++    /* AOSP: the activities with which an app creates shortcuts; ATL's launcher API knows no other apps */
++    public List<LauncherActivityInfo> getShortcutConfigActivityList(@Nullable String packageName, @NonNull UserHandle user) {
++        return Collections.emptyList();
++    }
++
++    @Nullable
++    public IntentSender getShortcutConfigActivityIntent(@NonNull LauncherActivityInfo info) {
++        return null;
++    }
++
++    public void startPackageInstallerSessionDetailsActivity(@NonNull PackageInstaller.SessionInfo sessionInfo, @Nullable android.graphics.Rect sourceBounds, @Nullable Bundle opts) {}
+ }
+diff --git a/src/api-impl/android/content/pm/PackageInfo.java b/src/api-impl/android/content/pm/PackageInfo.java
+index 9795446..ebc5488 100644
+--- a/src/api-impl/android/content/pm/PackageInfo.java
++++ b/src/api-impl/android/content/pm/PackageInfo.java
+@@ -291,4 +291,12 @@ public class PackageInfo implements Parcelable {
+ 	public boolean isStaticOverlayPackage() {
+ 		return overlayTarget != null && mOverlayIsStatic;
+ 	}
++
++	public FeatureGroupInfo[] featureGroups;
++	public Attribution[] attributions;
++
++	/* AOSP: 0 for an app that is not archived; ATL archives none */
++	public long getArchiveTimeMillis() {
++		return 0;
++	}
+ }
+diff --git a/src/api-impl/android/content/pm/PackageInstaller.java b/src/api-impl/android/content/pm/PackageInstaller.java
+index 6da4e1d..a5b7476 100644
+--- a/src/api-impl/android/content/pm/PackageInstaller.java
++++ b/src/api-impl/android/content/pm/PackageInstaller.java
+@@ -741,6 +741,11 @@ public class PackageInstaller {
+ 		public static final int INVALID_ID = -1;
+ 
+ 		public int sessionId;
++
++		public boolean isUnarchival() {
++			return false;
++		}
++
+ 		public String installerPackageName;
+ 		public float progress;
+ 		public boolean sealed;
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 2eafa9d..a4a9561 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -5235,4 +5235,107 @@ public class PackageManager {
+ 			    ApkChecksums.getChecksums(filesToChecksum, DEFAULT_CHECKSUMS, required));
+ 		}, "ApkChecksums").start();
+ 	}
++
++	/* ---- AOSP methods about things that ATL does not have (instant apps, archived and suspended apps, restricted
++	 * permissions, MIME groups, properties of other apps): the answer of a device without them ---- */
++
++	/** AOSP: null when no package changed since the sequence number */
++	public ChangedPackages getChangedPackages(int sequenceNumber) {
++		return null;
++	}
++
++	public boolean canPackageQuery(String sourcePackageName, String targetPackageName) throws NameNotFoundException {
++		getPackageInfo(sourcePackageName, 0);
++		getPackageInfo(targetPackageName, 0);
++		return true;
++	}
++
++	public int getTargetSdkVersion(String packageName) throws NameNotFoundException {
++		return getApplicationInfo(packageName, 0).targetSdkVersion;
++	}
++
++	public android.graphics.drawable.Drawable getActivityBanner(ComponentName activityName) throws NameNotFoundException {
++		return null;
++	}
++
++	public android.graphics.drawable.Drawable getApplicationBanner(String packageName) throws NameNotFoundException {
++		return null;
++	}
++
++	public int getInstantAppCookieMaxBytes() {
++		return 16384;
++	}
++
++	public byte[] getInstantAppCookie() {
++		return new byte[0];
++	}
++
++	public void clearInstantAppCookie() {}
++
++	public void updateInstantAppCookie(byte[] cookie) {}
++
++	public android.os.Bundle getSuspendedPackageAppExtras() {
++		return null;
++	}
++
++	public boolean getSyntheticAppDetailsActivityEnabled(String packageName) {
++		return false;
++	}
++
++	public java.util.Set<String> getWhitelistedRestrictedPermissions(String packageName, int whitelistFlag) {
++		return java.util.Collections.emptySet();
++	}
++
++	public boolean addWhitelistedRestrictedPermission(String packageName, String permName, int whitelistFlags) {
++		return false;
++	}
++
++	public boolean removeWhitelistedRestrictedPermission(String packageName, String permName, int whitelistFlags) {
++		return false;
++	}
++
++	public boolean setAutoRevokeWhitelisted(String packageName, boolean whitelisted) {
++		return false;
++	}
++
++	/* AOSP: IllegalArgumentException for a group that the manifest does not declare (ATL's parser keeps none) */
++	public java.util.Set<String> getMimeGroup(String mimeGroup) {
++		throw new IllegalArgumentException("Unknown MIME group " + mimeGroup);
++	}
++
++	public void setMimeGroup(String mimeGroup, java.util.Set<String> mimeTypes) {
++		throw new IllegalArgumentException("Unknown MIME group " + mimeGroup);
++	}
++
++	public List<Property> queryApplicationProperty(String propertyName) {
++		return java.util.Collections.emptyList();
++	}
++
++	public List<Property> queryActivityProperty(String propertyName) {
++		return java.util.Collections.emptyList();
++	}
++
++	public List<Property> queryProviderProperty(String propertyName) {
++		return java.util.Collections.emptyList();
++	}
++
++	public List<Property> queryReceiverProperty(String propertyName) {
++		return java.util.Collections.emptyList();
++	}
++
++	public List<Property> queryServiceProperty(String propertyName) {
++		return java.util.Collections.emptyList();
++	}
++
++	public void setApplicationCategoryHint(String packageName, int categoryHint) {}
++
++	public boolean isAppArchivable(String packageName) throws NameNotFoundException {
++		getPackageInfo(packageName, 0);
++		return false;
++	}
++
++	public void getPlatformPermissionsForGroup(String permissionGroupName, java.util.concurrent.Executor executor,
++			java.util.function.Consumer<List<String>> callback) {
++		executor.execute(() -> callback.accept(new ArrayList<>()));
++	}
+ }
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index a445ccc..5b5da89 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -1509,11 +1509,8 @@ public class PackageParser {
+ 			b.append(cls);
+ 			return b.toString().intern();
+ 		}
+-		if (c >= 'a' && c <= 'z') {
+-			return cls.intern();
+-		}
+-		outError[0] = "Bad class name " + cls + " in package " + pkg;
+-		return null;
++		// newer Android versions (ParsingUtils.buildClassName()) take any name, also one that starts with a capital
++		return cls.intern();
+ 	}
+ 
+ 	private static String buildCompoundName(String pkg,
+@@ -2020,6 +2017,25 @@ public class PackageParser {
+ 			ai.flags |= ApplicationInfo.FLAG_SUPPORTS_RTL;
+ 		}
+ 
++		/* newer Qt apps look for their main library in the APK without this flag */
++		if (sa.getBoolean(
++			com.android.internal.R.styleable.AndroidManifestApplication_extractNativeLibs,
++			true)) {
++			ai.flags |= ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS;
++		}
++
++		if (sa.getBoolean(
++			com.android.internal.R.styleable.AndroidManifestApplication_usesCleartextTraffic,
++			owner.applicationInfo.targetSdkVersion < Build.VERSION_CODES.P)) {
++			ai.flags |= ApplicationInfo.FLAG_USES_CLEARTEXT_TRAFFIC;
++		}
++
++		if (sa.getBoolean(
++			com.android.internal.R.styleable.AndroidManifestApplication_hardwareAccelerated,
++			owner.applicationInfo.targetSdkVersion >= Build.VERSION_CODES.ICE_CREAM_SANDWICH)) {
++			ai.flags |= ApplicationInfo.FLAG_HARDWARE_ACCELERATED;
++		}
++
+ 		String str;
+ 		str = sa.getNonConfigurationString(
+ 		    com.android.internal.R.styleable.AndroidManifestApplication_permission, 0);
+diff --git a/src/api-impl/android/content/pm/ProviderInfo.java b/src/api-impl/android/content/pm/ProviderInfo.java
+index 2679e96..7ccb787 100644
+--- a/src/api-impl/android/content/pm/ProviderInfo.java
++++ b/src/api-impl/android/content/pm/ProviderInfo.java
+@@ -172,4 +172,6 @@ public final class ProviderInfo extends ComponentInfo implements android.os.Parc
+ 			return new ProviderInfo[size];
+ 		}
+ 	};
++
++	public boolean forceUriPermissions = false;
+ }
+diff --git a/src/api-impl/android/content/pm/ServiceInfo.java b/src/api-impl/android/content/pm/ServiceInfo.java
+index 3a1d0f1..14016b6 100644
+--- a/src/api-impl/android/content/pm/ServiceInfo.java
++++ b/src/api-impl/android/content/pm/ServiceInfo.java
+@@ -108,4 +108,9 @@ public class ServiceInfo extends ComponentInfo implements android.os.Parcelable
+ 			return new ServiceInfo[size];
+ 		}
+ 	};
++
++	/* AOSP: the types of android:foregroundServiceType; ATL's PackageParser does not keep them */
++	public int getForegroundServiceType() {
++		return 0; // FOREGROUND_SERVICE_TYPE_NONE
++	}
+ }
+diff --git a/src/api-impl/android/graphics/Path.java b/src/api-impl/android/graphics/Path.java
+index ab98563..bd7eb2c 100644
+--- a/src/api-impl/android/graphics/Path.java
++++ b/src/api-impl/android/graphics/Path.java
+@@ -464,4 +464,27 @@ public class Path {
+ 	private static native boolean native_is_convex(long path);
+ 	private static native long native_op(long path1, int fill_rule1, long path2, int fill_rule2, int op);
+ 	private static native long native_set_last_point(long path, float x, float y);
++
++	/** AOSP SkPath::isRect(): whether the path is one rectangle, and its bounds */
++	public boolean isRect(RectF rect) {
++		float[] points = approximate(0.5f);
++		RectF bounds = new RectF();
++		computeBounds(bounds, true);
++		int corners = 0;
++		if (points.length < 12 || bounds.isEmpty())
++			return false;
++		for (int i = 0; i < points.length; i += 3) {
++			float x = points[i + 1], y = points[i + 2];
++			boolean onX = x == bounds.left || x == bounds.right, onY = y == bounds.top || y == bounds.bottom;
++			if (!onX && !onY)
++				return false;
++			if (onX && onY)
++				corners++;
++		}
++		if (corners < 4)
++			return false;
++		if (rect != null)
++			rect.set(bounds);
++		return true;
++	}
+ }
+diff --git a/src/api-impl/android/security/keystore/StrongBoxUnavailableException.java b/src/api-impl/android/security/keystore/StrongBoxUnavailableException.java
+new file mode 100644
+index 0000000..206e7ed
+--- /dev/null
++++ b/src/api-impl/android/security/keystore/StrongBoxUnavailableException.java
+@@ -0,0 +1,17 @@
++package android.security.keystore;
++
++import java.security.ProviderException;
++
++public class StrongBoxUnavailableException extends ProviderException {
++	public StrongBoxUnavailableException() {
++		super("No StrongBox available");
++	}
++
++	public StrongBoxUnavailableException(String message) {
++		super(message, new java.security.KeyStoreException("No StrongBox available"));
++	}
++
++	public StrongBoxUnavailableException(String message, Throwable cause) {
++		super(message, cause);
++	}
++}
+diff --git a/src/api-impl/android/service/chooser/ChooserResult.java b/src/api-impl/android/service/chooser/ChooserResult.java
+index 0a24954..c1d77df 100644
+--- a/src/api-impl/android/service/chooser/ChooserResult.java
++++ b/src/api-impl/android/service/chooser/ChooserResult.java
+@@ -74,4 +74,8 @@ public final class ChooserResult implements Parcelable {
+ 	public int hashCode() {
+ 		return Objects.hash(mType, mSelectedComponent, mIsShortcut);
+ 	}
++
++	public int getType() {
++		return mType;
++	}
+ }
+diff --git a/src/api-impl/android/speech/tts/TextToSpeech.java b/src/api-impl/android/speech/tts/TextToSpeech.java
+index ac7846c..0b96a07 100644
+--- a/src/api-impl/android/speech/tts/TextToSpeech.java
++++ b/src/api-impl/android/speech/tts/TextToSpeech.java
+@@ -271,4 +271,8 @@ public class TextToSpeech {
+ 	public static interface OnUtteranceCompletedListener {
+ 		public abstract void onUtteranceCompleted(String utteranceId);
+ 	}
++
++	public Voice getDefaultVoice() {
++		return notBound(null, "getDefaultVoice");
++	}
+ }
+diff --git a/src/api-impl/android/speech/tts/UtteranceProgressListener.java b/src/api-impl/android/speech/tts/UtteranceProgressListener.java
+index 512b720..c57a931 100644
+--- a/src/api-impl/android/speech/tts/UtteranceProgressListener.java
++++ b/src/api-impl/android/speech/tts/UtteranceProgressListener.java
+@@ -1,4 +1,16 @@
+ package android.speech.tts;
+ 
+ public class UtteranceProgressListener {
++
++	/* AOSP: called by the engine; ATL has none installed (TextToSpeech), so nothing calls them. onStart(), onDone() and
++	 * onError(String) are abstract there, every app has them */
++	public void onError(String utteranceId, int errorCode) {}
++
++	public void onStop(String utteranceId, boolean interrupted) {}
++
++	public void onBeginSynthesis(String utteranceId, int sampleRateInHz, int audioFormat, int channelCount) {}
++
++	public void onAudioAvailable(String utteranceId, byte[] audio) {}
++
++	public void onRangeStart(String utteranceId, int start, int end, int frame) {}
+ }
+diff --git a/src/api-impl/android/telecom/TelecomManager.java b/src/api-impl/android/telecom/TelecomManager.java
+index 7d6bc99..92727d1 100644
+--- a/src/api-impl/android/telecom/TelecomManager.java
++++ b/src/api-impl/android/telecom/TelecomManager.java
+@@ -93,4 +93,12 @@ public class TelecomManager {
+ 
+ 	/* AOSP TelecomManager.PRESENTATION_UNKNOWN */
+ 	public static final int PRESENTATION_UNKNOWN = 3;
++
++	public void acceptRingingCall() {}
++
++	public void acceptRingingCall(int videoState) {}
++
++	public boolean isInManagedCall() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 1cb88e2..395bf47 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -1388,4 +1388,9 @@ public class Layout {
+ 	protected native int native_get_offset_for_horizontal(long layout, int line, float x);
+ 	protected static native float native_get_desired_width(long layout);
+ 	protected static native void native_free(long layout);
++
++	/** AOSP: whether the line spacing takes the fallback fonts into account; the layouts that can say so override it */
++	public boolean isFallbackLineSpacingEnabled() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/text/format/DateUtils.java b/src/api-impl/android/text/format/DateUtils.java
+index 10f5e25..eecfc3a 100644
+--- a/src/api-impl/android/text/format/DateUtils.java
++++ b/src/api-impl/android/text/format/DateUtils.java
+@@ -220,4 +220,16 @@ public class DateUtils {
+ 
+ 	private static Time sNowTime;
+ 	private static Time sThenTime;
++
++	/** AOSP: the time if it is the same day, else the date */
++	public static final CharSequence formatSameDayTime(long then, long now, int dateStyle, int timeStyle) {
++		java.util.Calendar thenCal = new java.util.GregorianCalendar();
++		thenCal.setTimeInMillis(then);
++		java.util.Calendar nowCal = java.util.Calendar.getInstance();
++		nowCal.setTimeInMillis(now);
++		boolean sameDay = thenCal.get(java.util.Calendar.YEAR) == nowCal.get(java.util.Calendar.YEAR)
++		                  && thenCal.get(java.util.Calendar.DAY_OF_YEAR) == nowCal.get(java.util.Calendar.DAY_OF_YEAR);
++		java.text.DateFormat f = sameDay ? java.text.DateFormat.getTimeInstance(timeStyle) : java.text.DateFormat.getDateInstance(dateStyle);
++		return f.format(thenCal.getTime());
++	}
+ }
+diff --git a/src/api-impl/android/text/method/TextKeyListener.java b/src/api-impl/android/text/method/TextKeyListener.java
+index f8a17fe..4273a82 100644
+--- a/src/api-impl/android/text/method/TextKeyListener.java
++++ b/src/api-impl/android/text/method/TextKeyListener.java
+@@ -98,4 +98,6 @@ public class TextKeyListener extends BaseKeyListener implements SpanWatcher {
+ 		WORDS,
+ 		CHARACTERS,
+ 	}
++
++	public void release() {}
+ }
+diff --git a/src/api-impl/android/text/style/TabStopSpan.java b/src/api-impl/android/text/style/TabStopSpan.java
+new file mode 100644
+index 0000000..7786e5d
+--- /dev/null
++++ b/src/api-impl/android/text/style/TabStopSpan.java
+@@ -0,0 +1,19 @@
++package android.text.style;
++
++/** AOSP TabStopSpan; ATL's layouts put tabs at the default distance */
++public interface TabStopSpan extends ParagraphStyle {
++	int getTabStop();
++
++	class Standard implements TabStopSpan {
++		private final int mTabOffset;
++
++		public Standard(int offset) {
++			mTabOffset = offset;
++		}
++
++		@Override
++		public int getTabStop() {
++			return mTabOffset;
++		}
++	}
++}
+diff --git a/src/api-impl/android/view/Display.java b/src/api-impl/android/view/Display.java
+index b66362f..3063cf5 100644
+--- a/src/api-impl/android/view/Display.java
++++ b/src/api-impl/android/view/Display.java
+@@ -433,4 +433,9 @@ public final class Display {
+ 	public Mode[] getSupportedModes() {
+ 		return new Mode[] {getMode()};
+ 	}
++
++	/** AOSP: the rate for FRAME_RATE_CATEGORY_NORMAL or _HIGH; the display has only one here */
++	public float getSuggestedFrameRate(int category) {
++		return getRefreshRate();
++	}
+ }
+diff --git a/src/api-impl/android/view/GestureDetector.java b/src/api-impl/android/view/GestureDetector.java
+index 4fd6fe6..0730546 100644
+--- a/src/api-impl/android/view/GestureDetector.java
++++ b/src/api-impl/android/view/GestureDetector.java
+@@ -832,4 +832,9 @@ public class GestureDetector {
+ 		mInLongPress = true;
+ 		mListener.onLongPress(mCurrentDownEvent);
+ 	}
++
++	/* AOSP: the context click of a mouse or stylus button */
++	public boolean onGenericMotionEvent(MotionEvent ev) {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/view/MotionPredictor.java b/src/api-impl/android/view/MotionPredictor.java
+new file mode 100644
+index 0000000..c32bcd9
+--- /dev/null
++++ b/src/api-impl/android/view/MotionPredictor.java
+@@ -0,0 +1,21 @@
++package android.view;
++
++import android.content.Context;
++
++/** AOSP MotionPredictor: AOSP predicts only for a stylus on devices whose configuration enables it; none here */
++public final class MotionPredictor {
++	public MotionPredictor(Context context) {
++		if (context == null)
++			throw new NullPointerException("context");
++	}
++
++	public void record(MotionEvent event) {}
++
++	public MotionEvent predict(long predictionTimeNanos) {
++		return null;
++	}
++
++	public boolean isPredictionAvailable(int deviceId, int source) {
++		return false;
++	}
++}
+diff --git a/src/api-impl/android/view/SurfaceControl.java b/src/api-impl/android/view/SurfaceControl.java
+index 65d3c88..9fbf266 100644
+--- a/src/api-impl/android/view/SurfaceControl.java
++++ b/src/api-impl/android/view/SurfaceControl.java
+@@ -227,9 +227,55 @@ public final class SurfaceControl implements android.os.Parcelable {
+ 			return this;
+ 		}
+ 
+-		public void apply() {}
++		/* what the compositor would do with the frames of the layer: nothing to do here */
++		public Transaction setFrameRate(SurfaceControl sc, float frameRate, int compatibility) {
++			return this;
++		}
++
++		public Transaction setFrameRate(SurfaceControl sc, float frameRate, int compatibility, int changeFrameRateStrategy) {
++			return this;
++		}
++
++		public Transaction clearFrameRate(SurfaceControl sc) {
++			return this;
++		}
++
++		public Transaction setBufferTransform(SurfaceControl sc, int transform) {
++			return this;
++		}
++
++		/* AOSP calls it on the executor when the compositor has taken over the transaction; apply() does it here */
++		private java.util.ArrayList<Runnable> committed;
++
++		public Transaction addTransactionCommittedListener(java.util.concurrent.Executor executor, TransactionCommittedListener listener) {
++			if (committed == null)
++				committed = new java.util.ArrayList<>();
++			committed.add(() -> executor.execute(listener::onTransactionCommitted));
++			return this;
++		}
++
++		public void apply() {
++			if (committed != null) {
++				java.util.ArrayList<Runnable> listeners = committed;
++				committed = null;
++				for (Runnable listener : listeners)
++					listener.run();
++			}
++		}
+ 
+ 		@Override
+ 		public void close() {}
+ 	}
++
++	/** AOSP SurfaceControl.TransactionCommittedListener */
++	public interface TransactionCommittedListener {
++		void onTransactionCommitted();
++	}
++
++	public void readFromParcel(android.os.Parcel in) {
++		if (in == null)
++			throw new IllegalArgumentException("source must not be null");
++		in.readString();
++		endpoint = in.readStrongBinder();
++	}
+ }
+diff --git a/src/api-impl/android/view/SurfaceHolder.java b/src/api-impl/android/view/SurfaceHolder.java
+index 4560ec9..a8e6885 100644
+--- a/src/api-impl/android/view/SurfaceHolder.java
++++ b/src/api-impl/android/view/SurfaceHolder.java
+@@ -257,6 +257,11 @@ public interface SurfaceHolder {
+ 	 */
+ 	public Canvas lockCanvas(Rect dirty);
+ 
++	/** AOSP: a canvas drawn with the GPU; every canvas of a surface is the same kind here */
++	default Canvas lockHardwareCanvas() {
++		return lockCanvas();
++	}
++
+ 	/**
+ 	 * Finish editing pixels in the surface.  After this call, the surface's
+ 	 * current pixels will be shown on the screen, but its content is lost,
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index dbbeebb..38286e9 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -382,4 +382,7 @@ public class SurfaceView extends View {
+ 	/* AOSP: keeps the surface out of screenshots and non-secure displays; there are none to keep it from here */
+ 	public void setSecure(boolean isSecure) {
+ 	}
++
++	/** AOSP: the HDR headroom wanted for the surface; ATL shows SDR */
++	public void setDesiredHdrHeadroom(float desiredHeadroom) {}
+ }
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 2f464f6..6772f4d 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -8388,4 +8388,35 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	public int getHandwritingDelegateFlags() {
+ 		return mHandwritingDelegateFlags;
+ 	}
++
++	/** AOSP: where the view is in the surface of its window; one surface per window here */
++	public void getLocationInSurface(int[] location) {
++		getLocationInWindow(location);
++	}
++
++	/** AOSP: true if the window behind the view cannot be seen through it (SurfaceViews cut their hole so) */
++	public boolean gatherTransparentRegion(android.graphics.Region region) {
++		return true;
++	}
++
++	private boolean mHasForcedOverlappingRendering, mForcedOverlappingRendering;
++
++	public void forceHasOverlappingRendering(boolean hasOverlappingRendering) {
++		mHasForcedOverlappingRendering = true;
++		mForcedOverlappingRendering = hasOverlappingRendering;
++	}
++
++	public final boolean getHasOverlappingRendering() {
++		return mHasForcedOverlappingRendering ? mForcedOverlappingRendering : hasOverlappingRendering();
++	}
++
++	private CharSequence mSupplementalDescription;
++
++	public CharSequence getSupplementalDescription() {
++		return mSupplementalDescription;
++	}
++
++	public void setSupplementalDescription(CharSequence supplementalDescription) {
++		mSupplementalDescription = supplementalDescription;
++	}
+ }
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 2a73559..0c923ee 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -2331,4 +2331,15 @@ public class Window {
+ 			cb.onPanelClosed(FEATURE_ACTION_BAR, menu);
+ 		mClosingActionMenu = false;
+ 	}
++
++	/** AOSP: the shade of the caption buttons of a free window; the desktop draws them here */
++	public void setDecorCaptionShade(int decorCaptionShade) {}
++
++	public void setLocalFocus(boolean hasFocus, boolean inTouchMode) {}
++
++	public interface OnRestrictedCaptionAreaChangedListener {
++		void onRestrictedCaptionAreaChanged(Rect rect);
++	}
++
++	public final void setRestrictedCaptionAreaListener(OnRestrictedCaptionAreaChangedListener listener) {}
+ }
+diff --git a/src/api-impl/android/view/accessibility/AccessibilityNodeProvider.java b/src/api-impl/android/view/accessibility/AccessibilityNodeProvider.java
+index aa31041..3a2c572 100644
+--- a/src/api-impl/android/view/accessibility/AccessibilityNodeProvider.java
++++ b/src/api-impl/android/view/accessibility/AccessibilityNodeProvider.java
+@@ -23,4 +23,6 @@ public class AccessibilityNodeProvider {
+ 	public AccessibilityNodeInfo findFocus(int focus) {
+ 		return null;
+ 	}
++
++	public void addExtraDataToAccessibilityNodeInfo(int virtualViewId, AccessibilityNodeInfo info, String extraDataKey, Bundle arguments) {}
+ }
+diff --git a/src/api-impl/android/view/autofill/AutofillManager.java b/src/api-impl/android/view/autofill/AutofillManager.java
+index 9f23740..0d9ee51 100644
+--- a/src/api-impl/android/view/autofill/AutofillManager.java
++++ b/src/api-impl/android/view/autofill/AutofillManager.java
+@@ -74,4 +74,15 @@ public class AutofillManager {
+ 
+ 	/* AOSP AutofillManager.ANY_HINT (@hide) */
+ 	public static final String ANY_HINT = "any";
++
++	public void notifyVirtualViewsReady(View view, android.util.SparseArray<VirtualViewFillInfo> infos) {}
++
++	/* AOSP: false when there is nothing to fill */
++	public boolean showAutofillDialog(View view) {
++		return false;
++	}
++
++	public boolean showAutofillDialog(View view, int virtualId) {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/view/autofill/VirtualViewFillInfo.java b/src/api-impl/android/view/autofill/VirtualViewFillInfo.java
+new file mode 100644
+index 0000000..11de1d8
+--- /dev/null
++++ b/src/api-impl/android/view/autofill/VirtualViewFillInfo.java
+@@ -0,0 +1,27 @@
++package android.view.autofill;
++
++/** AOSP VirtualViewFillInfo: the autofill hints of a virtual view */
++public final class VirtualViewFillInfo {
++	private final String[] mAutofillHints;
++
++	private VirtualViewFillInfo(String[] autofillHints) {
++		mAutofillHints = autofillHints;
++	}
++
++	public String[] getAutofillHints() {
++		return mAutofillHints;
++	}
++
++	public static final class Builder {
++		private String[] mAutofillHints;
++
++		public Builder setAutofillHints(String... autofillHints) {
++			mAutofillHints = autofillHints;
++			return this;
++		}
++
++		public VirtualViewFillInfo build() {
++			return new VirtualViewFillInfo(mAutofillHints);
++		}
++	}
++}
+diff --git a/src/api-impl/android/view/inputmethod/InputMethodInfo.java b/src/api-impl/android/view/inputmethod/InputMethodInfo.java
+index 86c52e1..cd81bb1 100644
+--- a/src/api-impl/android/view/inputmethod/InputMethodInfo.java
++++ b/src/api-impl/android/view/inputmethod/InputMethodInfo.java
+@@ -98,4 +98,8 @@ public final class InputMethodInfo {
+ 	public String toString() {
+ 		return "InputMethodInfo{" + getId() + ", settings: " + mSettingsActivity + "}";
+ 	}
++
++	public boolean supportsStylusHandwriting() {
++		return false;
++	}
+ }
+diff --git a/src/api-impl/android/view/inputmethod/InputMethodManager.java b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+index 4a8694d..22bc54a 100644
+--- a/src/api-impl/android/view/inputmethod/InputMethodManager.java
++++ b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+@@ -257,4 +257,14 @@ public class InputMethodManager {
+ 	public void setAdditionalInputMethodSubtypes(String imiId, InputMethodSubtype[] subtypes) {}
+ 
+ 	public void setExplicitlyEnabledInputMethodSubtypes(String imiId, int[] subtypeHashCodes) {}
++
++	/* AOSP: the selected input method; the first (and only) one that ATL lists */
++	public InputMethodInfo getCurrentInputMethodInfo() {
++		List<InputMethodInfo> list = getEnabledInputMethodList();
++		return list.isEmpty() ? null : list.get(0);
++	}
++
++	public void invalidateInput(View view) {
++		restartInput(view);
++	}
+ }
+diff --git a/src/api-impl/android/widget/Advanceable.java b/src/api-impl/android/widget/Advanceable.java
+new file mode 100644
+index 0000000..a527c90
+--- /dev/null
++++ b/src/api-impl/android/widget/Advanceable.java
+@@ -0,0 +1,7 @@
++package android.widget;
++
++public interface Advanceable {
++	void advance();
++
++	void fyiWillBeAdvancedByHostKThx();
++}
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index a00f54c..7b44874 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -467,6 +467,21 @@ public class EditText extends TextView {
+ 		setSelection(0, nativeText().length());
+ 	}
+ 
++	private boolean mSelectAllOnFocus; // no initializer, TextView's constructor may set it
++
++	@Override
++	public void setSelectAllOnFocus(boolean selectAllOnFocus) {
++		mSelectAllOnFocus = selectAllOnFocus;
++	}
++
++	/* AOSP Editor.onFocusChanged(): android:selectAllOnFocus */
++	@Override
++	protected void onFocusChanged(boolean gainFocus, int direction, android.graphics.Rect previouslyFocusedRect) {
++		if (gainFocus && mSelectAllOnFocus)
++			selectAll();
++		super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
++	}
++
+ 	/* the cursor moved with a text change that sendTextChanged() has not passed on yet */
+ 	private boolean mSelectionChangePending;
+ 
+diff --git a/src/api-impl/android/widget/ExpandableListView.java b/src/api-impl/android/widget/ExpandableListView.java
+index 08b792a..f59fe56 100644
+--- a/src/api-impl/android/widget/ExpandableListView.java
++++ b/src/api-impl/android/widget/ExpandableListView.java
+@@ -1430,4 +1430,17 @@ public class ExpandableListView extends ListView {
+ 	public CharSequence getAccessibilityClassName() {
+ 		return ExpandableListView.class.getName();
+ 	}
++
++	/** AOSP: which item the context menu is for */
++	public static class ExpandableListContextMenuInfo implements android.view.ContextMenu.ContextMenuInfo {
++		public View targetView;
++		public long packedPosition;
++		public long id;
++
++		public ExpandableListContextMenuInfo(View targetView, long packedPosition, long id) {
++			this.targetView = targetView;
++			this.packedPosition = packedPosition;
++			this.id = id;
++		}
++	}
+ }
+diff --git a/src/api-impl/android/widget/RemoteViews.java b/src/api-impl/android/widget/RemoteViews.java
+index 659e36b..c0de82f 100644
+--- a/src/api-impl/android/widget/RemoteViews.java
++++ b/src/api-impl/android/widget/RemoteViews.java
+@@ -1777,4 +1777,10 @@ public class RemoteViews implements Parcelable, Cloneable {
+ 			}
+ 		}
+ 	}
++
++	/** AOSP: marks the view classes that a RemoteViews may inflate */
++	@java.lang.annotation.Target({java.lang.annotation.ElementType.TYPE})
++	@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
++	public @interface RemoteView {
++	}
+ }
+diff --git a/src/api-impl/android/widget/Spinner.java b/src/api-impl/android/widget/Spinner.java
+index a53498b..ff44ff5 100644
+--- a/src/api-impl/android/widget/Spinner.java
++++ b/src/api-impl/android/widget/Spinner.java
+@@ -268,4 +268,15 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 		setSelection(which);
+ 		dialog.dismiss();
+ 	}
++
++	private int mGravity = android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL;
++
++	/* AOSP: where the selected item sits in the spinner; kept, the item fills it here */
++	public int getGravity() {
++		return mGravity;
++	}
++
++	public void setGravity(int gravity) {
++		mGravity = gravity;
++	}
+ }
+diff --git a/src/api-impl/android/widget/Switch.java b/src/api-impl/android/widget/Switch.java
+index ea45214..4effda4 100644
+--- a/src/api-impl/android/widget/Switch.java
++++ b/src/api-impl/android/widget/Switch.java
+@@ -342,4 +342,32 @@ public class Switch extends CompoundButton {
+ 		if (mTrackDrawable != null)
+ 			mTrackDrawable.jumpToCurrentState();
+ 	}
++
++	private android.content.res.ColorStateList mThumbTint, mTrackTint;
++
++	public void setThumbTintList(android.content.res.ColorStateList tint) {
++		mThumbTint = tint;
++		if (mThumbDrawable != null) {
++			mThumbDrawable = mThumbDrawable.mutate();
++			mThumbDrawable.setTintList(tint);
++			invalidate();
++		}
++	}
++
++	public android.content.res.ColorStateList getThumbTintList() {
++		return mThumbTint;
++	}
++
++	public void setTrackTintList(android.content.res.ColorStateList tint) {
++		mTrackTint = tint;
++		if (mTrackDrawable != null) {
++			mTrackDrawable = mTrackDrawable.mutate();
++			mTrackDrawable.setTintList(tint);
++			invalidate();
++		}
++	}
++
++	public android.content.res.ColorStateList getTrackTintList() {
++		return mTrackTint;
++	}
+ }
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 9aaf848..9bf56da 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -181,6 +181,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 				setMaxHeight(a.getDimensionPixelSize(com.android.internal.R.styleable.TextView_maxHeight, -1));
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_minHeight))
+ 				setMinHeight(a.getDimensionPixelSize(com.android.internal.R.styleable.TextView_minHeight, -1));
++			if (a.getBoolean(com.android.internal.R.styleable.TextView_selectAllOnFocus, false))
++				setSelectAllOnFocus(true);
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_maxLines))
+ 				setMaxLines(a.getInt(com.android.internal.R.styleable.TextView_maxLines, -1));
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_lines))
+diff --git a/src/api-impl/android/widget/ViewFlipper.java b/src/api-impl/android/widget/ViewFlipper.java
+index 3487c15..1b6bfe5 100644
+--- a/src/api-impl/android/widget/ViewFlipper.java
++++ b/src/api-impl/android/widget/ViewFlipper.java
+@@ -1,9 +1,28 @@
+ package android.widget;
+ 
+ import android.content.Context;
++import android.content.res.TypedArray;
+ import android.util.AttributeSet;
+ 
++/** AOSP ViewFlipper: shows its children in turn */
+ public class ViewFlipper extends ViewAnimator {
++	private static final int DEFAULT_INTERVAL = 3000;
++
++	private int mFlipInterval = DEFAULT_INTERVAL;
++	private boolean mAutoStart = false;
++	private boolean mRunning = false;
++	private boolean mStarted = false;
++	private boolean mVisible = false;
++
++	private final Runnable mFlipRunnable = new Runnable() {
++		@Override
++		public void run() {
++			if (mRunning) {
++				showNext();
++				postDelayed(mFlipRunnable, mFlipInterval);
++			}
++		}
++	};
+ 
+ 	public ViewFlipper(Context context) {
+ 		this(context, null);
+@@ -11,5 +30,75 @@ public class ViewFlipper extends ViewAnimator {
+ 
+ 	public ViewFlipper(Context context, AttributeSet attrs) {
+ 		super(context, attrs);
++		if (attrs != null) {
++			TypedArray a = context.obtainStyledAttributes(attrs, new int[] {android.R.attr.flipInterval, android.R.attr.autoStart});
++			mFlipInterval = a.getInt(0, DEFAULT_INTERVAL);
++			mAutoStart = a.getBoolean(1, false);
++			a.recycle();
++		}
++	}
++
++	@Override
++	protected void onAttachedToWindow() {
++		super.onAttachedToWindow();
++		mVisible = getWindowVisibility() == VISIBLE;
++		if (mAutoStart)
++			startFlipping();
++		else
++			updateRunning();
++	}
++
++	@Override
++	protected void onDetachedFromWindow() {
++		super.onDetachedFromWindow();
++		mVisible = false;
++		updateRunning();
++	}
++
++	@Override
++	protected void onWindowVisibilityChanged(int visibility) {
++		super.onWindowVisibilityChanged(visibility);
++		mVisible = visibility == VISIBLE;
++		updateRunning();
++	}
++
++	public void setFlipInterval(int milliseconds) {
++		mFlipInterval = milliseconds;
++	}
++
++	public int getFlipInterval() {
++		return mFlipInterval;
++	}
++
++	public void startFlipping() {
++		mStarted = true;
++		updateRunning();
++	}
++
++	public void stopFlipping() {
++		mStarted = false;
++		updateRunning();
++	}
++
++	public boolean isFlipping() {
++		return mStarted;
++	}
++
++	public void setAutoStart(boolean autoStart) {
++		mAutoStart = autoStart;
++	}
++
++	public boolean isAutoStart() {
++		return mAutoStart;
++	}
++
++	private void updateRunning() {
++		boolean running = mVisible && mStarted;
++		if (running != mRunning) {
++			mRunning = running;
++			removeCallbacks(mFlipRunnable);
++			if (running)
++				postDelayed(mFlipRunnable, mFlipInterval);
++		}
+ 	}
+ }
+diff --git a/src/api-impl/android/widget/WrapperListAdapter.java b/src/api-impl/android/widget/WrapperListAdapter.java
+new file mode 100644
+index 0000000..94ebfbb
+--- /dev/null
++++ b/src/api-impl/android/widget/WrapperListAdapter.java
+@@ -0,0 +1,5 @@
++package android.widget;
++
++public interface WrapperListAdapter extends ListAdapter {
++	ListAdapter getWrappedAdapter();
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 2c99284..d626b8e 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -56,11 +56,25 @@ srcs = [
+ 	'android/adservices/topics/GetTopicsResponse.java',
+ 	'android/adservices/topics/Topic.java',
+ 	'android/adservices/topics/TopicsManager.java',
++	'android/app/ZygotePreload.java',
+ 	'android/app/appsearch/AppSearchManager.java',
+ 	'android/app/blob/BlobHandle.java',
+ 	'android/app/blob/BlobStoreManager.java',
+ 	'android/companion/virtual/VirtualDevice.java',
+ 	'android/companion/virtual/VirtualDeviceManager.java',
++	'android/content/ReceiverCallNotAllowedException.java',
++	'android/hardware/SensorAdditionalInfo.java',
++	'android/hardware/SensorEventCallback.java',
++	'android/media/MediaSync.java',
++	'android/provider/SearchRecentSuggestions.java',
++	'android/security/keystore/StrongBoxUnavailableException.java',
++	'android/text/style/TabStopSpan.java',
++	'android/util/MonthDisplayHelper.java',
++	'android/util/PrintWriterPrinter.java',
++	'android/view/MotionPredictor.java',
++	'android/view/autofill/VirtualViewFillInfo.java',
++	'android/widget/Advanceable.java',
++	'android/widget/WrapperListAdapter.java',
+ 	'com/android/adservices/AdServicesParcelableUtil.java',
+ 	'com/android/adservices/LogUtil.java',
+ 	'com/android/adservices/flags/Flags.java',
