@@ -1,6 +1,6 @@
 #!/bin/bash
 # An experiment: which input Tux Paint gets
-flatpak override --user --env=SDL_EVENT_LOGGING=2 --env=APK_STARTER_CONFINE=0 io.github.Jimbambuli.ApkStarter
+flatpak override --user --env=MESA_DEBUG=1 --env=EGL_LOG_LEVEL=debug --env=APK_STARTER_CONFINE=0 io.github.Jimbambuli.ApkStarter
 python3 - <<'P'
 import sys; sys.path.insert(0,'tests/apps')
 import urllib.request, json
@@ -39,31 +39,41 @@ for i in range(40):
 print()
 G
 
-B=0x$(grep -a "libtuxpaint.so" /proc/$P/maps | head -1 | cut -d- -f1); S=0x$(grep -a "libSDL2.so" /proc/$P/maps | head -1 | cut -d- -f1)
-tool(){ sudo gdb -p $P -batch -ex "printf \"TOOL %d\n\", *(int*)($B+0x95a00)" 2>/dev/null | grep -a TOOL; }
-echo "before"; tool
-xdotool mousemove $(at 6 27) sleep 0.2 click 1; sleep 2; echo "after a click at Lines"; tool; shot lines2 5
-xdotool mousemove $(at 6 41) sleep 0.2 click 1; sleep 2; echo "after a click at Fill"; tool; shot fill 5
-cat > /tmp/bp.gdb <<G
-set pagination off
-set breakpoint pending off
-handle all nostop noprint pass
-break *($S+0xd7590)
-commands
-silent
-echo HIT-PRESENT\n
-continue
-end
-break *($S+0xd15f4)
-commands
-silent
-echo HIT-UPDATE\n
-continue
-end
-continue
+cat > /tmp/fr.py <<'G'
+import gdb
+gdb.execute("set pagination off"); gdb.execute("set breakpoint pending off"); gdb.execute("handle all nostop noprint pass")
+W,H=1100,740
+F="((%s)%s)"
+class B(gdb.Breakpoint):
+    n=0
+    def stop(self):
+        B.n+=1; print("SWAP",B.n,gdb.selected_thread().name); return B.n in (3,8)
+b=B("bionic_eglSwapBuffers")
+class C(gdb.Breakpoint):
+    n=0
+    def stop(self):
+        C.n+=1; print(self.location, C.n, gdb.selected_thread().name); return False
+for f in ("glEGLImageTargetTexture2DOES","gdk_gl_texture_builder_build","surface_view_widget_set_texture","glTexSubImage2D","glDrawArrays"):
+    try: C(f)
+    except Exception as e: print("no",f,e)
+def ev(x):
+    try: r=gdb.parse_and_eval(x); print(x[:90],"=",r); return r
+    except Exception as e: print(x[:90],"!!",e)
+for shot in (1,2):
+    gdb.execute("continue")
+    b.enabled=False
+    ev("((unsigned(*)(void))glGetError)()")
+    p=int(ev("((unsigned long(*)(unsigned long))malloc)(%d)"%(W*H*4)))
+    ev("((void(*)(int,int,int,int,unsigned,unsigned,unsigned long))glReadPixels)(0,0,%d,%d,0x1908,0x1401,%d)"%(W,H,p))
+    ev("((unsigned(*)(void))glGetError)()")
+    open("/tmp/fr%d.rgba"%shot,"wb").write(bytes(gdb.selected_inferior().read_memory(p,W*H*4)))
+    b.enabled=True
+gdb.execute("detach")
 G
-(sleep 5; xdotool mousemove $(at 6 20) sleep 0.2 click 1 sleep 1 mousemove $(at 30 30) mousedown 1; for i in $(seq 30 60); do xdotool mousemove $(at $i $((i+5))) sleep 0.05; done; xdotool mouseup 1) &
-sudo timeout -s INT 15 gdb -p $P -batch -x /tmp/bp.gdb 2>&1 | tail -400 | sort | uniq -c | sort -rn | cut -c1-150 | head -20
-W2=$(xdotool search --onlyvisible --name "Tux" | tail -1); xdotool windowsize $W2 1000 700; sleep 4; shot resized 10
+(sleep 20; for k in 1 2 3; do xdotool mousemove $(at 6 $((13+k*14))) sleep 0.3 click 1; sleep 3; done; xdotool mousemove $(at 6 20) sleep 0.2 click 1 sleep 1 mousemove $(at 30 30) mousedown 1; for i in $(seq 30 60); do xdotool mousemove $(at $i $((i+5))) sleep 0.05; done; xdotool mouseup 1) &
+sudo timeout -s INT 80 gdb -p $P -iex "set auto-load off" -ex "set sysroot /proc/$P/root" -batch -x /tmp/fr.py 2>&1 | grep -av "^\[New\|warning\|^Reading" | cut -c1-200 | tail -90
+for n in 1 2; do test -s /tmp/fr$n.rgba && { convert -size 1100x740 -depth 8 rgba:/tmp/fr$n.rgba -alpha off -flip -resize 640x -quality 60 /tmp/s.jpg; echo "SCREEN frame$n $(base64 -w0 /tmp/s.jpg)"; }; done
+sleep 3; shot after 30
+grep -a "Mesa\|MESA\|libEGL" /tmp/e.log | sort | uniq -c | sort -rn | head -20
 grep -a "r-xp" /proc/$P/maps | cut -c1-240 | sed 's/ .* / /'
 echo ENDMAPS
