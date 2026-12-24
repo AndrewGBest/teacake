@@ -34,7 +34,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q flatpak xvfb openbox imagemagick dbus-x11 x11-utils xdotool \
-            tesseract-ocr ffmpeg xdg-user-dirs xdg-utils
+            tesseract-ocr ffmpeg pulseaudio xdg-user-dirs xdg-utils
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive --bundle engine.flatpak
           tests/apps/media.sh
@@ -42,5 +42,8 @@ jobs:
         env:
           NAMES: ${{ inputs.names }}
         run: |
+          # Desktops always have a sound output, if only a silent one; players wait for it.
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$(mktemp -d)}"
+          pulseaudio -n --daemonize=yes --exit-idle-time=-1 -L module-native-protocol-unix -L module-null-sink
           xvfb-run --server-args="-screen 0 1280x900x24" dbus-run-session -- sh -c 'openbox & exec "$@"' - \
             tests/apps/use.py --part ${{ matrix.part }}/6 --log $NAMES

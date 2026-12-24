@@ -6,7 +6,7 @@
 name = "VLC"
 package = "org.videolan.vlc"
 kind = "media"
-steps = ["try SKIP", "try No thanks", "tap testclip", "moves"]
+steps = ["try SKIP", "try No thanks", "tap testclip", "see Video player tips", "wait 1", "tap 50 72.5", "wait 1", "tap 50 72.5", "wait 1", "tap 50 72.5", "wait 1", "tap 50 72.5", "wait 1", "tap 50 72.5", "wait 1", "tap 50 72.5", "wait 1", "tap 50 72.5", "wait 6", "moves"]
 
 [[app]]
 name = "Wikipedia"
@@ -286,7 +286,7 @@ steps = ["wait 30", "see New File|New Image|Open"]
 name = "Tux Paint"
 package = "org.tuxpaint"
 kind = "drawing"
-steps = ["wait 100", "see Brushes", "changes drag 30 30 60 70"]
+steps = ["wait 100", "see Brushes", "wait 5", "changes drag 30 30 60 70"]
 
 [[app]]
 name = "Chess"
