@@ -102,7 +102,10 @@ pub fn open(
 
     installing(&file.app);
     let mut failures: Vec<(EngineId, Error)> = Vec::new();
-    for (id, engine) in &engines {
+    for (index, (id, engine)) in engines.iter().enumerate() {
+        let last = index + 1 == engines.len();
+        // Asked before the installation: an app that was there has data.
+        let was_there = !last && has(engine.as_ref(), package);
         match engine.install(file) {
             Ok(()) => {
                 let record = Record::new(*id, file)?;
@@ -112,8 +115,38 @@ pub fn open(
                 if let Some(entry) = engine.menu_entry(package) {
                     desktop::add_entry(package, &file.app.label, &entry);
                 }
-                if launch {
-                    engine.launch(package, None)?;
+                let started = if launch {
+                    engine.launch(package, None)
+                } else {
+                    Ok(())
+                };
+                match started {
+                    Ok(()) => {}
+                    // The app closes as it starts here; try the next engine.
+                    Err(error) if !last && error.code == Code::Launch => {
+                        if !was_there {
+                            let _ = engine.uninstall(package);
+                        }
+                        desktop::remove_entry(package);
+                        store.update(|records| {
+                            records.remove(package);
+                        })?;
+                        failures.push((*id, error));
+                        continue;
+                    }
+                    Err(error) => {
+                        // It never started, so nothing ties it to this engine.
+                        if !records.contains_key(package) {
+                            store.update(|records| {
+                                records.remove(package);
+                            })?;
+                        }
+                        if failures.is_empty() {
+                            return Err(error);
+                        }
+                        failures.push((*id, error));
+                        break;
+                    }
                 }
                 return Ok(opened(*id, true));
             }
@@ -125,15 +158,35 @@ pub fn open(
             Err(error) => return Err(error),
         }
     }
-    let code = failures[0].1.code;
+    // An engine that could install the app tells more than one that could not.
+    let code = if failures.iter().any(|(_, error)| error.code == Code::Launch) {
+        Code::Launch
+    } else {
+        failures[0].1.code
+    };
     let reasons: Vec<String> = failures
         .iter()
         .map(|(id, error)| format!("{}: {error}", id.label()))
         .collect();
     Err(Error::new(
         code,
-        format!("{} did not install. {}", file.app.label, reasons.join("\n")),
+        format!(
+            "{} did not {}. {}",
+            file.app.label,
+            if code == Code::Launch {
+                "start"
+            } else {
+                "install"
+            },
+            reasons.join("\n")
+        ),
     ))
+}
+
+fn has(engine: &dyn Engine, package: &str) -> bool {
+    engine
+        .installed()
+        .is_ok_and(|apps| apps.iter().any(|app| app.package == package))
 }
 
 /// The desktop's language, as "de"; none for the C locale.

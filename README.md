@@ -12,8 +12,8 @@ that Teacake finds, drives and can install:
 | [APK Starter](https://github.com/Jimbambuli/apk-starter) | A Flatpak around Android Translation Layer, no Android system | A light start without an administrator |
 
 Teacake uses Droidloom when it is installed and APK Starter otherwise. If an
-app does not suit one engine, it tries the other, and you can choose for each
-app.
+app cannot be installed in one engine, or closes as it starts there, Teacake
+moves it to the other. You can also choose for each app.
 
 > **Status: early, not ready for everyday use.** See
 > [what works and what does not](#what-works-and-what-does-not).
@@ -79,7 +79,7 @@ an X11 display, as of December 2026:
 | First open of an app | 1.5 to 40 seconds until the window; large apps such as VLC take longest. The very first one also prepares the engine |
 | Opening it again | Under a second for the test app |
 | NVIDIA graphics (an RTX 2080 Ti on Ubuntu 26.04, GNOME and Wayland), with NVIDIA's own driver 595 | A race in SuperTuxKart, osu!, RetroArch, VLC and the browser Cromite work. Teacake fetches the driver's Flatpak part by itself |
-| Droidloom on the same NVIDIA computer | Fennec, Cromite, OsmAnd, NewPipe, Luanti, SuperTuxKart, Unciv, Breezy Weather and an ARM-only FreeCell open, each in its own window. A new app opens after 3 to 14 seconds, or 10 seconds for a small one when Android is not running yet |
+| Droidloom on the same NVIDIA computer | A script opened the 81 apps of a list much like the one in APPS.md: 80 show their first screen, each in its own window. The last one, the emulator Dolphin, needs USB support that Droidloom lacks; Teacake opens it in APK Starter instead. A new app opens after 2 to 19 seconds, or 10 seconds for a small one when Android is not running yet |
 | Installing the engines through Teacake | Works for both |
 
 Not tested with the real thing yet:

@@ -120,6 +120,14 @@ fn sort_install_error(error: Error) -> Error {
     }
 }
 
+/// Droidloom reports a failure when the app's first screen closes itself at
+/// once, as splash screens that hand over to another screen do.
+fn first_screen_closed(error: &Error) -> bool {
+    ["Task publication failed", "no attached application task"]
+        .iter()
+        .any(|reason| error.message.contains(reason))
+}
+
 impl Engine for Droidloom {
     fn install(&self, file: &AppFile) -> Result<()> {
         let files = file.files_for(abis());
@@ -157,10 +165,27 @@ impl Engine for Droidloom {
     }
 
     fn launch(&self, package: &str, link: Option<&str>) -> Result<()> {
-        self.ctl(Code::Launch, |c| {
-            c.args(["launch", "--", package]).args(link);
-        })
-        .map(drop)
+        let launch = || {
+            self.ctl(Code::Launch, |c| {
+                c.args(["launch", "--", package]).args(link);
+            })
+            .map(drop)
+        };
+        match launch() {
+            // Launching again brings the app's second screen to the front, as
+            // a tap on its icon does; it fails again if the app has closed.
+            Err(error) if first_screen_closed(&error) => {
+                thread::sleep(Duration::from_secs(1));
+                launch().map_err(|error| {
+                    if first_screen_closed(&error) {
+                        Error::new(Code::Launch, "the app closed right after its start")
+                    } else {
+                        error
+                    }
+                })
+            }
+            other => other,
+        }
     }
 
     fn uninstall(&self, package: &str) -> Result<()> {

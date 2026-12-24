@@ -1,0 +1,24 @@
+From 478b8b2946ad21ff60823d4f7d2d067495c47f4b Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 15:41:41 +0000
+Subject: [PATCH] art: accept dex files with short paths
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ art/runtime/oat_file_assistant.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/art/runtime/oat_file_assistant.cc b/art/runtime/oat_file_assistant.cc
+index 2ab5b9b8..35e381e0 100644
+--- a/art/runtime/oat_file_assistant.cc
++++ b/art/runtime/oat_file_assistant.cc
+@@ -206,7 +206,7 @@ bool OatFileAssistant::IsUpToDate() {
+ 
+ std::unique_ptr<OatFile> OatFileAssistant::GetBestOatFile(ClassLoaderContext* context) {
+   // framework-res.apk contains no dex files.
+-  bool is_framework_res = dex_location_.compare(dex_location_.size() - (sizeof("framework-res.apk")-1), sizeof("framework-res.apk")-1, "framework-res.apk") == 0;
++  bool is_framework_res = EndsWith(dex_location_, "framework-res.apk");
+   // Like installd on Android, compile for the class loader context the dex file is loaded
+   // with. The runtime then verifies the context and takes the oat file, instead of falling
+   // back to a duplicate class check against the parent class loaders, which rejects the oat

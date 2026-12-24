@@ -1,0 +1,206 @@
+From 02919124cc35d4e9e722c1817f42df1c687c03e2 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 15:41:40 +0000
+Subject: [PATCH] linker: unload everything a failed dlopen loaded, and keep
+ the debug map and dl_iterate_phdr consistent
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ linker/linker.c | 100 +++++++++++++++++++++++++++++++++++++++---------
+ linker/linker.h |   1 +
+ 2 files changed, 83 insertions(+), 18 deletions(-)
+
+diff --git a/linker/linker.c b/linker/linker.c
+index 0defdd4..1e711a4 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -269,6 +269,8 @@ static void apkenv_remove_soinfo_from_debug_map(soinfo *info)
+ 
+ 	if (apkenv_r_debug_tail == map)
+ 		apkenv_r_debug_tail = map->l_prev;
++	if (apkenv_r_debug_head == map)
++		apkenv_r_debug_head = map->l_next;
+ 
+ 	if (map->l_prev)
+ 		map->l_prev->l_next = map->l_next;
+@@ -278,6 +280,9 @@ static void apkenv_remove_soinfo_from_debug_map(soinfo *info)
+ 
+ void apkenv_notify_gdb_of_libraries(void);
+ 
++/* libraries that this linker has loaded and unloaded */
++static unsigned long long apkenv_loads, apkenv_unloads;
++
+ static void apkenv_notify_gdb_of_load(soinfo *info)
+ {
+ 	if (info->flags & FLAG_EXE) {
+@@ -301,6 +306,7 @@ static void apkenv_notify_gdb_of_load(soinfo *info)
+ 
+ static void apkenv_notify_gdb_of_unload(soinfo *info)
+ {
++	apkenv_unloads++;
+ 	if (info->flags & FLAG_EXE) {
+ 		// GDB already knows about the main executable
+ 		return;
+@@ -322,6 +328,8 @@ static void apkenv_notify_gdb_of_unload(soinfo *info)
+ 
+ void apkenv_notify_gdb_of_libraries(void)
+ {
++	if (!apkenv_r_debug_head)
++		return;
+ 	struct link_map *tmap = _r_debug_ptr->r_map;
+ 	while (tmap->l_next != NULL)
+ 		tmap = tmap->l_next;
+@@ -336,8 +344,9 @@ void apkenv_notify_gdb_of_libraries(void)
+ 	_r_debug_ptr->r_state = RT_CONSISTENT;
+ 	rtld_db_dlactivity();
+ 
+-	/* restore so that ld-linux doesn't freak out */
++	/* restore so that ld-linux doesn't freak out: neither now nor when our first library is removed from its list */
+ 	tmap->l_next = NULL;
++	apkenv_r_debug_head->l_prev = NULL;
+ }
+ 
+ static soinfo *apkenv_alloc_info(const char *name)
+@@ -437,24 +446,56 @@ _Unwind_Ptr bionic_dl_unwind_find_exidx(_Unwind_Ptr pc, int *pcount)
+ /* Here, we only have to provide a callback to iterate across all the
+  * loaded libraries. gcc_eh does the rest. We also use this ourselves,
+  * so compile this even on 32bit arm */
++struct host_phdr_cb {
++	int (*cb)(struct dl_phdr_info *info, size_t size, void *data);
++	void *data;
++};
++
++static int apkenv_host_phdr(struct dl_phdr_info *info, size_t size, void *data)
++{
++	struct host_phdr_cb *host = data;
++	struct dl_phdr_info dl_info = {0};
++	memcpy(&dl_info, info, size < sizeof(dl_info) ? size : sizeof(dl_info));
++	dl_info.dlpi_adds += apkenv_loads;
++	dl_info.dlpi_subs += apkenv_unloads;
++	return host->cb(&dl_info, sizeof(dl_info), host->data);
++}
++
++static int apkenv_host_counts(struct dl_phdr_info *info, size_t size, void *data)
++{
++	struct dl_phdr_info *counts = data;
++	if (size >= offsetof(struct dl_phdr_info, dlpi_subs) + sizeof(info->dlpi_subs)) {
++		counts->dlpi_adds = info->dlpi_adds;
++		counts->dlpi_subs = info->dlpi_subs;
++	}
++	return 1;
++}
++
+ int bionic_dl_iterate_phdr(int (*cb)(struct dl_phdr_info *info, size_t size, void *data),
+ 			   void *data)
+ {
+-	soinfo *si;
+-	struct dl_phdr_info dl_info;
+-	int rv = 0;
+-	for (si = apkenv_solist; si != NULL; si = si->next) {
+-		dl_info.dlpi_addr = si->linkmap.l_addr;
+-		dl_info.dlpi_name = si->linkmap.l_name;
+-		dl_info.dlpi_phdr = (void *)si->phdr;
+-		dl_info.dlpi_phnum = si->phnum;
+-		if ((rv = cb(&dl_info, sizeof(struct dl_phdr_info), data)) != 0)
+-			break;
++	/* The counters tell unwinders when to forget what they know about the libraries (LLVM's FrameHeaderCache), so they
++	 * are the sums for both linkers. */
++	struct dl_phdr_info counts = {0};
++	dl_iterate_phdr(apkenv_host_counts, &counts);
++	for (soinfo *si = apkenv_solist, *next; si != NULL; si = next) {
++		next = si->next;
++		/* not one that is being loaded, or could not be: its program headers can be unmapped */
++		if (!(si->flags & FLAG_LINKED) || (si->flags & FLAG_ERROR) || !si->phdr)
++			continue;
++		struct dl_phdr_info dl_info = {
++			.dlpi_addr = si->base,
++			.dlpi_name = si->fullpath,
++			.dlpi_phdr = (void *)si->phdr,
++			.dlpi_phnum = si->phnum,
++			.dlpi_adds = counts.dlpi_adds + apkenv_loads,
++			.dlpi_subs = counts.dlpi_subs + apkenv_unloads,
++		};
++		int rv = cb(&dl_info, sizeof(struct dl_phdr_info), data);
++		if (rv)
++			return rv;
+ 	}
+-	if (rv)
+-		return rv;
+-	else
+-		return dl_iterate_phdr(cb, data);
++	return dl_iterate_phdr(apkenv_host_phdr, &(struct host_phdr_cb){ cb, data });
+ }
+ 
+ static inline bool is_gnu_hash(soinfo *si)
+@@ -1155,8 +1196,8 @@ static bool apkenv_library_exists(const char *name, soinfo *needed_by, const cha
+ static bool apkenv_is_android_library(const char *name)
+ {
+ 	static const char *const libraries[] = {
+-		"libaaudio", "libamidi", "libandroid", "libbinder_ndk", "libc", "libcamera2ndk", "libdl", "libEGL",
+-		"libGLESv1_CM", "libGLESv2", "libGLESv3", "libicu", "libicui18n", "libicuuc", "libjnigraphics", "liblog",
++		"libaaudio", "libamidi", "libandroid", "libbinder_ndk", "libc", "libcamera2ndk", "libdl", "libdl_android",
++		"libEGL", "libGLESv1_CM", "libGLESv2", "libGLESv3", "libicu", "libicui18n", "libicuuc", "libjnigraphics", "liblog",
+ 		"libm", "libmediandk", "libnativehelper", "libnativewindow", "libneuralnetworks", "libOpenMAXAL",
+ 		"libOpenSLES", "libRS", "libstdc++", "libsync", "libvulkan", "libwebviewchromium_plat_support", "libz",
+ 		"libandroid_runtime", "libart", "libbinder", "libc++", "libcamera_client", "libcrypto", "libcutils",
+@@ -1908,6 +1949,25 @@ apkenv_init_library(soinfo *si)
+ 	return si;
+ }
+ 
++/* The end of a dlopen(). When it fails, all that it loaded goes, as in bionic: these libraries can have symbols from
++ * the one that failed, and none has run yet. What was there before keeps the references it got. */
++static void apkenv_close_group(bool failed)
++{
++	for (soinfo *si = apkenv_solist, *next; si; si = next) {
++		next = si->next;
++		if (!(si->flags & FLAG_IN_GROUP))
++			continue;
++		si->flags &= ~FLAG_IN_GROUP;
++		if (!failed)
++			continue;
++		if (!(si->flags & FLAG_ERROR)) { // unmapped by apkenv_init_library() otherwise
++			munmap((void *)(si->base & ~PAGE_MASK), si->size);
++			apkenv_notify_gdb_of_unload(si);
++		}
++		apkenv_free_info(si);
++	}
++}
++
+ extern struct override_map lib_override_map;
+ 
+ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_flag, void **glibc_handle)
+@@ -1979,9 +2039,12 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 	const bool heads_group = !apkenv_group_root;
+ 	if (heads_group)
+ 		apkenv_group_root = si;
++	si->flags |= FLAG_IN_GROUP;
+ 	si = apkenv_init_library(si);
+-	if (heads_group)
++	if (heads_group) {
+ 		apkenv_group_root = NULL;
++		apkenv_close_group(!si);
++	}
+ 	if (!si)
+ 		return NULL;
+ 
+@@ -3486,6 +3549,7 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 	apkenv_create_latehook_wrappers(si);
+ 
+ 	si->flags |= FLAG_LINKED;
++	apkenv_loads++;
+ 	DEBUG("[ %5d finished linking %s ]\n", apkenv_pid, si->name);
+ 
+ #if 0
+diff --git a/linker/linker.h b/linker/linker.h
+index 978f4a7..67c3cdd 100644
+--- a/linker/linker.h
++++ b/linker/linker.h
+@@ -150,6 +150,7 @@ typedef struct soinfo soinfo;
+ #define FLAG_GNU_HASH   0x00000040 // uses gnu hash
+ #define FLAG_16K_COMPAT 0x00000080 // loaded in 16 KiB app compat mode (p_align below the page size)
+ #define FLAG_16K_COMPAT_RWX 0x00000100 // ... and its code and data could not be separated: RWX
++#define FLAG_IN_GROUP	0x00000200 // loaded by the dlopen() that is going on
+ 
+ #define SOINFO_NAME_LEN 512
+ 

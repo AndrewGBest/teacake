@@ -12,14 +12,18 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 /// Answers as `droidloomctl --json` does. `$HOME/no-app` makes a launch fail
-/// once; `$HOME/refuse` makes an installation fail with its text.
+/// once; `$HOME/crash` makes a new app close at every start; `$HOME/refuse`
+/// makes an installation fail with its text.
 const DROIDLOOMCTL: &str = r#"#!/bin/sh
 echo "droidloomctl $*" >>"$HOME/calls"
 fail() { printf '{"ok":false,"state":"running","message":"%s"}\n' "$1"; echo "droidloomctl: $1" >&2; exit 1; }
 case "$2" in
 install) [ ! -f "$HOME/refuse" ] || fail "$(cat "$HOME/refuse")" ;;
-launch) if [ -f "$HOME/no-app" ]; then rm "$HOME/no-app"; fail "no such package"; fi ;;
+launch)
+    [ ! -f "$HOME/crash" ] || fail "IllegalStateException: Launch has no attached application task"
+    if [ -f "$HOME/no-app" ]; then rm "$HOME/no-app"; fail "no such package"; fi ;;
 applications)
+    [ ! -f "$HOME/crash" ] || { echo '{"ok":true,"state":"running","message":"","applications":[]}'; exit; }
     echo '{"ok":true,"state":"running","message":"","applications":[{"name":"Hello","package":"org.example.hello","component":"org.example.hello/.Hello","icon_key":""}]}'
     exit ;;
 esac
@@ -282,6 +286,35 @@ fn falls_back_to_the_other_engine_and_stays_there() {
     );
     let (_, answer) = computer.json(&["open", &file]);
     assert_eq!(answer["data"]["engine"], "droidloom");
+}
+
+#[test]
+fn an_app_that_closes_at_once_moves_to_the_other_engine() {
+    let both = Computer::new(&[
+        ("droidloomctl", DROIDLOOMCTL),
+        ("adb", ADB),
+        ("apk-starter", APK_STARTER),
+    ]);
+    fs::write(both.path("crash"), "").unwrap();
+    let file = fixture("hello.apk");
+    let (status, answer) = both.json(&["open", &file]);
+    assert_eq!(
+        (status, &answer["data"]["engine"]),
+        (0, &"apk-starter".into()),
+        "{answer}"
+    );
+    let calls = both.calls();
+    let removed = "adb -s device:droidloom uninstall org.example.hello".to_owned();
+    assert!(calls.contains(&removed), "{calls:?}");
+
+    let alone = droidloom();
+    fs::write(alone.path("crash"), "").unwrap();
+    let (status, answer) = alone.json(&["open", &file]);
+    assert_eq!(status, 8, "{answer}");
+    assert_eq!(
+        answer["error"]["message"],
+        "the app closed right after its start"
+    );
 }
 
 #[test]
