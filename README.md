@@ -21,8 +21,7 @@ moves it to the other. You can also choose for each app.
 ## What it does
 
 - Opens `.apk` files, and the bundles `.apks`, `.xapk` and `.apkm`: it picks
-  the parts for your processor and puts extra game data in place (with
-  Droidloom).
+  the parts for your processor and puts extra game data in place.
 - Installs a file the first time you open it. After that a double-click only
   starts the app, and a newer file updates it.
 - Starts Droidloom when an app needs it.
@@ -92,7 +91,6 @@ Not tested with the real thing yet:
 Known not to work:
 
 - Apps with 32-bit code only, in either engine.
-- Game data (OBB) with APK Starter.
 
 ## Limits
 

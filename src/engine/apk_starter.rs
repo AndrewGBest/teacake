@@ -108,11 +108,11 @@ impl ApkStarter {
 
 impl Engine for ApkStarter {
     fn install(&self, file: &AppFile) -> Result<()> {
-        if !file.game_data.is_empty() {
+        if !file.game_data.is_empty() && !self.flatpak {
             return Err(Error::new(
                 Code::Incompatible,
                 format!(
-                    "{} comes with extra game data, which APK Starter does not support",
+                    "{} comes with extra game data, which needs APK Starter as a Flatpak",
                     file.app.label
                 ),
             ));
@@ -144,14 +144,13 @@ impl Engine for ApkStarter {
                         let mut fields = line.split('\t');
                         fields.next() == Some(&file.app.package) && fields.nth(1) == Some(version)
                     });
-                if there && error.message.contains("without a menu entry") {
-                    Ok(())
-                } else {
-                    Err(error)
+                if !(there && error.message.contains("without a menu entry")) {
+                    return Err(error);
                 }
             }
-            other => other.map(drop),
+            other => other.map(drop)?,
         }
+        add_game_data(file)
     }
 
     /// The command runs as long as the app does, so it is left running.
@@ -207,8 +206,7 @@ impl Engine for ApkStarter {
         if !self.flatpak {
             return None;
         }
-        let home = std::env::home_dir()?;
-        let icon = home.join(format!(".var/app/{FLATPAK}/data/apps/{package}.png"));
+        let icon = data()?.join(format!("apps/{package}.png"));
         Some(MenuEntry {
             icon: icon.is_file().then_some(icon),
             window_class: format!("{FLATPAK}.{package}"),
@@ -221,6 +219,36 @@ impl Engine for ApkStarter {
         })?;
         Ok(parse_list(&list))
     }
+}
+
+/// Where the Flatpak keeps the apps and their data.
+fn data() -> Option<PathBuf> {
+    Some(env::home_dir()?.join(format!(".var/app/{FLATPAK}/data")))
+}
+
+/// Puts the game data where the app finds it as `Android/obb/PACKAGE` in its
+/// shared storage, which APK Starter keeps in the app's own data folder.
+fn add_game_data(file: &AppFile) -> Result<()> {
+    if file.game_data.is_empty() {
+        return Ok(());
+    }
+    let package = &file.app.package;
+    let fail = || Error::with(Code::Install, "cannot store the game data");
+    let folder = data()
+        .ok_or_else(|| Error::new(Code::Install, "there is no home folder"))?
+        .join(format!(
+            "data/{package}/{package}.apk_/Android/obb/{package}"
+        ));
+    fs::create_dir_all(&folder).map_err(fail())?;
+    for (name, path) in &file.game_data {
+        let target = folder.join(name);
+        let _ = fs::remove_file(&target);
+        // Gigabytes at times, and usually on the same disk.
+        if fs::hard_link(path, &target).is_err() {
+            fs::copy(path, &target).map_err(fail())?;
+        }
+    }
+    Ok(())
 }
 
 /// Lines of package, label and version, separated by tabs.
