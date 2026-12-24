@@ -38,3 +38,25 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" --clobber dist/*
         env:
           GH_TOKEN: ${{ github.token }}
+
+  # The engine with Teacake's fixes, which `teacake setup` downloads.
+  engine:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: packages
+    uses: ./.github/workflows/engine.yml
+
+  engine-files:
+    needs: engine
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: engine-*
+      - run: |
+          mv engine-X64/engine.flatpak teacake-engine-x86_64.flatpak
+          mv engine-ARM64/engine.flatpak teacake-engine-aarch64.flatpak
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber teacake-engine-*.flatpak
+        env:
+          GH_TOKEN: ${{ github.token }}

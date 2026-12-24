@@ -3,6 +3,9 @@
 //! or an AppImage on `PATH`.
 
 use std::{
+    env,
+    ffi::OsStr,
+    fs::File,
     os::unix::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
@@ -15,30 +18,50 @@ use crate::app::AppFile;
 use crate::error::{Code, Error, Result};
 
 const FLATPAK: &str = "io.github.Jimbambuli.ApkStarter";
+/// Without Teacake's own build, the official one.
 const FLATPAK_REF: &str =
     "https://jimbambuli.github.io/apk-starter/io.github.Jimbambuli.ApkStarter.flatpakref";
+/// The branch of the build with Teacake's fixes (`engine/`), preferred when it
+/// is installed. The other one can stay next to it.
+const BRANCH: &str = "teacake";
 /// An app that ends with an error this soon after its start did not start.
 const EARLY: Duration = Duration::from_secs(3);
 
 pub struct ApkStarter {
     flatpak: bool,
+    /// Whether the Flatpak is Teacake's own build.
+    own: bool,
 }
 
 pub fn find() -> Option<ApkStarter> {
     if program("apk-starter").is_some() {
-        return Some(ApkStarter { flatpak: false });
+        return Some(ApkStarter {
+            flatpak: false,
+            own: false,
+        });
     }
     program("flatpak")?;
     // Not `flatpak info`: it refuses to answer when two branches are installed.
     let list = output(
-        Command::new("flatpak").args(["list", "--app", "--columns=application"]),
+        Command::new("flatpak").args(["list", "--app", "--columns=application,branch"]),
         Code::NoEngine,
     )
     .ok()?;
-    String::from_utf8_lossy(&list.stdout)
+    find_flatpak(&String::from_utf8_lossy(&list.stdout))
+}
+
+/// The engine in Flatpak's list of applications and branches.
+fn find_flatpak(list: &str) -> Option<ApkStarter> {
+    let branches: Vec<&str> = list
         .lines()
-        .any(|line| line.trim() == FLATPAK)
-        .then_some(ApkStarter { flatpak: true })
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(id, _)| id.trim() == FLATPAK)
+        .map(|(_, branch)| branch.trim())
+        .collect();
+    (!branches.is_empty()).then(|| ApkStarter {
+        flatpak: true,
+        own: branches.contains(&BRANCH),
+    })
 }
 
 impl ApkStarter {
@@ -47,6 +70,7 @@ impl ApkStarter {
             let mut command = Command::new("flatpak");
             command
                 .args(["run", "--file-forwarding"])
+                .args(self.own.then(|| format!("--branch={BRANCH}")))
                 .args(options)
                 .arg(FLATPAK);
             command
@@ -130,11 +154,18 @@ impl Engine for ApkStarter {
         if let Some(link) = link {
             command.args(["--uri", link]);
         }
+        let log = match env::var_os("TEACAKE_LOG") {
+            Some(path) => Some(
+                File::create(path)
+                    .map_err(Error::with(Code::Launch, "cannot write TEACAKE_LOG"))?,
+            ),
+            None => None,
+        };
         let mut app = command
             .arg(package)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(words(log.as_ref())?)
+            .stderr(words(log.as_ref())?)
             .process_group(0)
             .spawn()
             .map_err(Error::with(Code::Launch, "cannot run APK Starter"))?;
@@ -199,6 +230,8 @@ fn parse_list(list: &str) -> Vec<Installed> {
         .collect()
 }
 
+/// Installs the build with Teacake's fixes that belongs to this version, or the
+/// official one when there is none.
 pub fn setup() -> Result<()> {
     if program("flatpak").is_none() {
         return Err(Error::new(
@@ -206,14 +239,44 @@ pub fn setup() -> Result<()> {
             "APK Starter needs Flatpak. Install the package flatpak first",
         ));
     }
+    let folder =
+        tempfile::tempdir().map_err(Error::with(Code::NoEngine, "cannot make a folder"))?;
+    let bundle = folder.path().join("engine.flatpak");
+    if download(&own_build(), &bundle) {
+        install(&["--bundle".as_ref(), bundle.as_os_str()])
+    } else {
+        install(&[FLATPAK_REF.as_ref()])
+    }
+}
+
+fn own_build() -> String {
+    format!(
+        "{}/releases/download/v{}/teacake-engine-{}.flatpak",
+        env!("CARGO_PKG_REPOSITORY"),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH
+    )
+}
+
+/// Whether the file could be downloaded.
+fn download(url: &str, path: &Path) -> bool {
+    let mut command = if program("curl").is_some() {
+        let mut curl = Command::new("curl");
+        curl.args(["-fsSL", "--retry", "3", "-o"]);
+        curl
+    } else {
+        let mut wget = Command::new("wget");
+        wget.args(["-q", "-O"]);
+        wget
+    };
+    output(command.arg(path).arg(url), Code::NoEngine).is_ok_and(|output| output.status.success())
+}
+
+fn install(what: &[&OsStr]) -> Result<()> {
     let output = output(
-        Command::new("flatpak").args([
-            "install",
-            "--user",
-            "--noninteractive",
-            "--or-update",
-            FLATPAK_REF,
-        ]),
+        Command::new("flatpak")
+            .args(["install", "--user", "--noninteractive", "--or-update"])
+            .args(what),
         Code::NoEngine,
     )?;
     if output.status.success() {
@@ -226,9 +289,30 @@ pub fn setup() -> Result<()> {
     }
 }
 
+/// Where the words of the engine and the app go: into the log, if one is wanted.
+fn words(log: Option<&File>) -> Result<Stdio> {
+    log.map_or_else(
+        || Ok(Stdio::null()),
+        |log| {
+            log.try_clone()
+                .map(Stdio::from)
+                .map_err(Error::with(Code::Launch, "cannot write TEACAKE_LOG"))
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_the_own_build() {
+        let official = "org.gimp.GIMP\tstable\nio.github.Jimbambuli.ApkStarter\tstable\n";
+        assert!(find_flatpak("org.gimp.GIMP\tteacake\n").is_none());
+        assert!(!find_flatpak(official).unwrap().own);
+        let both = format!("{official}io.github.Jimbambuli.ApkStarter\tteacake\n");
+        assert!(find_flatpak(&both).unwrap().own);
+    }
 
     #[test]
     fn reads_the_list() {

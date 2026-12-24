@@ -1,0 +1,31 @@
+From 9f11d6a4ba8b3f5d9160fee13b89fca7240eae2e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 12:05:26 +0000
+Subject: [PATCH] Detach a native thread that ends attached, instead of an
+ abort
+
+---
+ art/runtime/thread.cc | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/art/runtime/thread.cc b/art/runtime/thread.cc
+index 0e0aa0e7..2404e245 100644
+--- a/art/runtime/thread.cc
++++ b/art/runtime/thread.cc
+@@ -2207,7 +2207,15 @@ void Thread::ThreadExitCallback(void* arg) {
+ #endif
+     self->tls32_.thread_exit_check_count = 1;
+   } else {
+-    LOG(FATAL) << "Native thread exited without calling DetachCurrentThread: " << *self;
++    // Android aborts here. ATL detaches the thread instead: of an app whose code runs through a native
++    // bridge, the threads can end without the destructors that would have done it (.NET).
++    LOG(WARNING) << "Native thread exited without calling DetachCurrentThread: " << *self;
++#ifdef ART_TARGET_ANDROID
++    __get_tls()[TLS_SLOT_ART_THREAD_SELF] = self;
++#else
++    CHECK_PTHREAD_CALL(pthread_setspecific, (Thread::pthread_key_self_, self), "reattach self");
++#endif
++    Runtime::Current()->DetachCurrentThread();
+   }
+ }
+ 

@@ -46,10 +46,10 @@ def main():
             _, found, text = line.partition("RESULT {")
             if found:
                 result = json.loads("{" + text)
-                results[result["package"], result["machine"]] = result
+                results[result["name"], result["machine"]] = result
 
     def cell(app, machine):
-        result = results.get((app["package"], machine))
+        result = results.get((app["name"], machine))
         if not result or result["result"] in ("not tested", "skipped"):
             return "not tested"
         if result["result"] == "works":
@@ -66,7 +66,7 @@ def main():
     for kind, title in KINDS.items():
         print(f"\n## {title}\n\n| App | Version | {' | '.join(MACHINES.values())} |\n|---|---|{'---|' * len(MACHINES)}")
         for app in sorted((app for app in apps if app["kind"] == kind), key=lambda app: app["name"].lower()):
-            versions = [results.get((app["package"], machine), {}).get("version_name") for machine in MACHINES]
+            versions = [results.get((app["name"], machine), {}).get("version_name") for machine in MACHINES]
             version = next(filter(None, versions), "")
             print(f"| {app['name']} | {version} | {' | '.join(cell(app, machine) for machine in MACHINES)} |")
 

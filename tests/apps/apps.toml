@@ -12,7 +12,7 @@ steps = ["try SKIP", "try No thanks", "tap testclip", "moves"]
 name = "Wikipedia"
 package = "org.wikipedia"
 kind = "reading"
-steps = ["tap 97.5 96.5", "wait 2", "tap 97.5 96.5", "wait 2", "tap 97.5 96.5", "wait 2", "tap Skip", "wait 3", "tap Search", "wait 2", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
+steps = ["tap 97.5 96.5", "wait 2", "tap 97.5 96.5", "wait 2", "tap 97.5 96.5", "wait 2", "tap Skip", "wait 3", "tap Search", "wait 3", "try Got it", "wait 1", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
 
 [[app]]
 name = "NewPipe"
@@ -364,19 +364,19 @@ steps = ["tap Sign in", "see server|matrix.org"]
 name = "Lichess"
 package = "org.lichess.mobileV2"
 kind = "game"
-steps = ["see Sign in", "tap Learn", "see Coordinates|Coordinate training"]
+steps = ["see Time control|Variant|libre", "tap Learn", "see Coordinates|Coordinate training"]
 
 [[app]]
 name = "Joplin"
 package = "net.cozic.joplin"
 kind = "tool"
-steps = ["tap Welcome to Joplin", "see note-taking|Joplin is a free"]
+steps = ["tap Welcome to Joplin", "see note taking|Joplin is a free"]
 
 [[app]]
 name = "Moonlight"
 package = "com.limelight"
 kind = "game"
-steps = ["see Searching for", "tap 4.8 21.5", "see IP address|Add PC"]
+steps = ["see Searching for", "tap 4.8 27", "see IP address|Add PC"]
 
 [[app]]
 name = "KDE Connect"
@@ -388,7 +388,7 @@ steps = ["tap Settings", "see Device name|Theme"]
 name = "Tasks"
 package = "org.tasks"
 kind = "tool"
-steps = ["tap Continue without sync", "wait 4", "tap 95 92", "wait 2", "type Buy milk", "see Buy milk"]
+steps = ["tap Continue without sync", "wait 4", "tap 26.8 94.8", "wait 3", "type Buy milk", "see Buy milk"]
 
 [[app]]
 name = "ConnectBot"
@@ -400,7 +400,7 @@ steps = ["tap Add host", "see Protocol|Username|Hostname"]
 name = "LibreTube"
 package = "com.github.libretube"
 kind = "media"
-steps = ["tap 91.5 10", "wait 2", "type music", "see music"]
+steps = ["tap 93.5 9.7", "wait 3", "type music", "see music"]
 
 [[app]]
 name = "GitNex"
@@ -418,25 +418,25 @@ steps = ["moves"]
 name = "Dolphin"
 package = "org.dolphinemu.dolphinemu"
 kind = "game"
-steps = ["tap No", "wait 2", "tap Add Games|Add", "wait 2"]
+steps = ["tap 61.3 65.3", "wait 2", "tap 93 96", "wait 3", "see Dolphin|Select|Folder|Open|Name"]
 
 [[app]]
 name = "Lexica"
 package = "com.serwylo.lexica"
 kind = "game"
-steps = ["tap New Game", "wait 3", "changes drag 20 50 40 50"]
+steps = ["wait 5", "tap 35 83", "wait 4", "changes drag 20 50 40 50"]
 
 [[app]]
 name = "Conversations"
 package = "eu.siacs.conversations"
 kind = "communication"
-steps = ["tap I already have an account", "see XMPP address|Password"]
+steps = ["see Conversation", "tap 90.6 95.4", "see XMPP address|Password"]
 
 [[app]]
 name = "Mastodon"
 package = "org.joinmastodon.android"
 kind = "communication"
-steps = ["tap Learn more", "see Mastodon|server"]
+steps = ["wait 5", "tap 25 96.5", "see decentralized|server|social"]
 
 [[app]]
 name = "Phonograph Plus"
@@ -466,10 +466,31 @@ steps = ["see December|January|Sun", "tap 95.5 92", "see Event|Task|Title"]
 name = "Aurora Store"
 package = "com.aurora.store"
 kind = "tool"
-steps = ["tap Next", "see Permissions|Installer|External"]
+steps = ["see Welcome", "tap 89.2 95.3", "see Permissions|Installer|External"]
 
 [[app]]
 name = "App Manager"
 package = "io.github.muntashirakon.AppManager"
 kind = "tool"
-steps = ["tap Close", "wait 4", "see App Manager|Settings"]
+steps = ["tap Close", "wait 4", "tap I Agree", "wait 2", "see Contains|System"]
+
+[[app]]
+name = "osu!"
+package = "sh.ppy.osulazer"
+kind = "game"
+url = "https://github.com/ppy/osu/releases/latest/download/sh.ppy.osulazer.apk"
+steps = ["wait 100", "see First-run setup|Welcome", "tap 62 94", "wait 5", "see Obtaining Beatmaps|Next"]
+
+[[app]]
+name = "Home Assistant (with Google services)"
+package = "io.homeassistant.companion.android"
+kind = "tool"
+url = "https://github.com/home-assistant/android/releases/latest/download/app-full-release.apk"
+steps = ["see Welcome|Companion app", "tap 50 88", "see Searching|home network", "tap Enter address manually", "see address|http"]
+
+[[app]]
+name = "Cromite"
+package = "org.cromite.cromite"
+kind = "browser"
+url = { x86_64 = "https://github.com/uazo/cromite/releases/latest/download/x64_ChromePublic.apk", arm64-v8a = "https://github.com/uazo/cromite/releases/latest/download/arm64_ChromePublic.apk" }
+steps = ["wait 5", "tap Continue", "wait 5", "tap Brave", "wait 1", "tap 83.5 93.5", "wait 5", "tap 50 14", "wait 1", "type chrome://version", "key Return", "see JavaScript|Command Line|Revision"]

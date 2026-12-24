@@ -1,0 +1,541 @@
+From d451ced3d4610727451786260cd3492e91a4b015 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 12:04:11 +0000
+Subject: [PATCH] Pointer capture: games turn the view with the mouse
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                |   1 +
+ protocol/meson.build                       |   2 +
+ src/api-impl-jni/views/android_view_View.c |   2 +-
+ src/api-impl-jni/views/pointer_capture.c   | 281 +++++++++++++++++++++
+ src/api-impl/android/view/MotionEvent.java |  11 +-
+ src/api-impl/android/view/View.java        |  55 +++-
+ src/api-impl/android/view/ViewGroup.java   |  15 ++
+ src/api-impl/android/view/Window.java      |  37 +++
+ 8 files changed, 396 insertions(+), 8 deletions(-)
+ create mode 100644 src/api-impl-jni/views/pointer_capture.c
+
+diff --git a/meson.build b/meson.build
+index ea008ab..c6ec665 100644
+--- a/meson.build
++++ b/meson.build
+@@ -332,6 +332,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/input/com_android_server_input_EventHub.c',
+                                                                   	'src/api-impl-jni/input/com_android_server_input_InputDispatcher.c',
+                                                                   	'src/api-impl-jni/views/android_view_View.c',
++                                                                  	'src/api-impl-jni/views/pointer_capture.c',
+                                                                   	'src/api-impl-jni/views/android_view_ViewGroup.c',
+                                                                   	'src/api-impl-jni/views/android_view_ViewTreeObserver.c',
+                                                                   	'src/api-impl-jni/views/android_view_WindowManagerImpl.c',
+diff --git a/protocol/meson.build b/protocol/meson.build
+index 089645b..85bd9c7 100644
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -9,6 +9,8 @@ wayland_scanner = find_program('wayland-scanner')
+ wl_protos = [
+   ['input-method-unstable-v2.xml'],
+   ['virtual-keyboard-unstable-v1.xml'],
++  [wl_protocol_dir, 'unstable/pointer-constraints/pointer-constraints-unstable-v1.xml'],
++  [wl_protocol_dir, 'unstable/relative-pointer/relative-pointer-unstable-v1.xml'],
+ ]
+ 
+ wl_proto_sources = []
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index e9123f7..fea646e 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -317,7 +317,7 @@ void remove_pointer_fast(GPtrArray *pointer_indices, struct pointer *pointer)
+ static GdkEvent *action_up_already_handled = NULL;
+ 
+ /* the MotionEvent.BUTTON_* bit of a GDK button number */
+-static int32_t mouse_button(guint button)
++int32_t mouse_button(guint button)
+ {
+ 	switch (button) {
+ 		case GDK_BUTTON_PRIMARY:
+diff --git a/src/api-impl-jni/views/pointer_capture.c b/src/api-impl-jni/views/pointer_capture.c
+new file mode 100644
+index 0000000..4f85cda
+--- /dev/null
++++ b/src/api-impl-jni/views/pointer_capture.c
+@@ -0,0 +1,281 @@
++/*
++ * Pointer capture (AOSP View.requestPointerCapture(), InputManagerService and CursorInputMapper): the pointer of the
++ * window is hidden and stays where it is, and the window gets its movements as ACTION_MOVE of SOURCE_MOUSE_RELATIVE.
++ * Games turn the view with it.
++ * On Wayland the compositor locks the pointer (pointer-constraints) and tells the movements (relative-pointer). X11
++ * has no lock: the pointer is moved back to the middle of the window, as SDL and others do (XWayland turns this into
++ * a lock).
++ */
++
++#include <gtk/gtk.h>
++#include <gdk/wayland/gdkwayland.h>
++#include <gdk/x11/gdkx.h>
++#include <math.h>
++#include <stdbool.h>
++
++#include "../defines.h"
++#include "../util.h"
++
++#include "../generated_headers/android_view_Window.h"
++#include "pointer-constraints-unstable-v1-client-protocol.h"
++#include "relative-pointer-unstable-v1-client-protocol.h"
++
++/* android/input.h */
++enum {
++	ACTION_DOWN = 0,
++	ACTION_UP = 1,
++	ACTION_MOVE = 2,
++	ACTION_SCROLL = 8,
++	ACTION_BUTTON_PRESS = 11,
++	ACTION_BUTTON_RELEASE = 12,
++};
++
++/* android_view_View.c */
++int32_t mouse_button(guint button);
++
++static struct {
++	jobject window; /* android.view.Window, global reference; NULL: nothing is captured */
++	GtkWidget *toplevel;
++	GtkEventController *controller;
++	int32_t buttons;
++	/* X11 */
++	double last_x, last_y;
++	/* Wayland */
++	struct zwp_locked_pointer_v1 *locked_pointer;
++	struct zwp_relative_pointer_v1 *relative_pointer;
++} capture;
++
++static struct zwp_pointer_constraints_v1 *pointer_constraints;
++static struct zwp_relative_pointer_manager_v1 *relative_pointer_manager;
++
++static void send_event(int action, int action_button, guint32 time, double x, double y, double scroll_x, double scroll_y)
++{
++	JNIEnv *env = get_jni_env();
++	jobject window = (*env)->NewLocalRef(env, capture.window); // the app may give up the capture meanwhile
++	J__Window__dispatchCapturedPointer(env, window, action, time, x, y, scroll_x, scroll_y, capture.buttons, action_button);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++	}
++	(*env)->DeleteLocalRef(env, window);
++}
++
++/* CursorInputMapper::sync(): ACTION_DOWN with the first button, ACTION_UP with the last one, and around them
++ * ACTION_BUTTON_PRESS and ACTION_BUTTON_RELEASE for each */
++static void button_event(GdkEvent *event, bool pressed)
++{
++	int32_t button = mouse_button(gdk_button_event_get_button(event));
++	if (!button)
++		return;
++	guint32 time = gdk_event_get_time(event);
++	int32_t before = capture.buttons;
++	if (pressed) {
++		capture.buttons |= button;
++		send_event(before ? ACTION_MOVE : ACTION_DOWN, 0, time, 0, 0, 0, 0);
++		if (capture.window)
++			send_event(ACTION_BUTTON_PRESS, button, time, 0, 0, 0, 0);
++	} else {
++		capture.buttons &= ~button;
++		send_event(ACTION_BUTTON_RELEASE, button, time, 0, 0, 0, 0);
++		if (capture.window)
++			send_event(capture.buttons ? ACTION_MOVE : ACTION_UP, 0, time, 0, 0, 0, 0);
++	}
++}
++
++G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++
++/* the middle of the window in whole device pixels, where XWarpPointer() can put the pointer */
++static void window_middle(GdkSurface *surface, int *x, int *y)
++{
++	int scale = gdk_surface_get_scale_factor(surface);
++	*x = gdk_surface_get_width(surface) * scale / 2;
++	*y = gdk_surface_get_height(surface) * scale / 2;
++}
++
++static void x11_motion(GdkSurface *surface, double x, double y, guint32 time)
++{
++	int middle_x, middle_y;
++	int scale = gdk_surface_get_scale_factor(surface);
++	window_middle(surface, &middle_x, &middle_y);
++	double dx = x - capture.last_x, dy = y - capture.last_y;
++	capture.last_x = x;
++	capture.last_y = y;
++	if (x * scale == middle_x && y * scale == middle_y) // the pointer was put here
++		return;
++	/* only when it is far from the middle: each time would cost a request per event */
++	if (fabs(x * scale - middle_x) > middle_x / 2.0 || fabs(y * scale - middle_y) > middle_y / 2.0) {
++		Display *display = gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
++		XWarpPointer(display, None, gdk_x11_surface_get_xid(surface), 0, 0, 0, 0, middle_x, middle_y);
++		XFlush(display);
++	}
++	if (dx || dy)
++		send_event(ACTION_MOVE, 0, time, dx * scale, dy * scale, 0, 0);
++}
++
++static gboolean on_event(GtkEventControllerLegacy *controller, GdkEvent *event, gpointer user_data)
++{
++	double x, y;
++	if (!capture.window)
++		return FALSE;
++	switch (gdk_event_get_event_type(event)) {
++		case GDK_MOTION_NOTIFY:
++			if (GDK_IS_X11_DISPLAY(gdk_event_get_display(event)) && gdk_event_get_time(event) != GDK_CURRENT_TIME && gdk_event_get_position(event, &x, &y))
++				x11_motion(gdk_event_get_surface(event), x, y, gdk_event_get_time(event));
++			return TRUE;
++		case GDK_BUTTON_PRESS:
++			button_event(event, true);
++			return TRUE;
++		case GDK_BUTTON_RELEASE:
++			button_event(event, false);
++			return TRUE;
++		case GDK_SCROLL:
++			if (gdk_scroll_event_get_direction(event) == GDK_SCROLL_SMOOTH) {
++				gdk_scroll_event_get_deltas(event, &x, &y);
++			} else {
++				GdkScrollDirection direction = gdk_scroll_event_get_direction(event);
++				x = direction == GDK_SCROLL_RIGHT ? 1 : direction == GDK_SCROLL_LEFT ? -1 : 0;
++				y = direction == GDK_SCROLL_DOWN ? 1 : direction == GDK_SCROLL_UP ? -1 : 0;
++			}
++			if (x || y)
++				send_event(ACTION_SCROLL, 0, gdk_event_get_time(event), 0, 0, x, -y);
++			return TRUE;
++		default:
++			return FALSE;
++	}
++}
++
++static void on_relative_motion(void *data, struct zwp_relative_pointer_v1 *relative_pointer, uint32_t utime_hi, uint32_t utime_lo,
++                               wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel)
++{
++	/* a captured pointer has no acceleration on Android (CursorInputMapper::configureOnChangePointerSpeed()) */
++	if (capture.window && capture.locked_pointer)
++		send_event(ACTION_MOVE, 0, (((uint64_t)utime_hi << 32) | utime_lo) / 1000, wl_fixed_to_double(dx_unaccel), wl_fixed_to_double(dy_unaccel), 0, 0);
++}
++
++static const struct zwp_relative_pointer_v1_listener relative_pointer_listener = {
++	.relative_motion = on_relative_motion,
++};
++
++static void on_locked(void *data, struct zwp_locked_pointer_v1 *locked_pointer) {}
++
++static const struct zwp_locked_pointer_v1_listener locked_pointer_listener = {
++	.locked = on_locked,
++	.unlocked = on_locked, // persistent: the compositor locks it again with the focus
++};
++
++static void on_global(void *data, struct wl_registry *registry, uint32_t name, const char *interface, uint32_t version)
++{
++	if (!strcmp(interface, zwp_pointer_constraints_v1_interface.name))
++		pointer_constraints = wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, 1);
++	else if (!strcmp(interface, zwp_relative_pointer_manager_v1_interface.name))
++		relative_pointer_manager = wl_registry_bind(registry, name, &zwp_relative_pointer_manager_v1_interface, 1);
++}
++
++static void on_global_remove(void *data, struct wl_registry *registry, uint32_t name) {}
++
++static const struct wl_registry_listener registry_listener = {
++	.global = on_global,
++	.global_remove = on_global_remove,
++};
++
++/* the globals are asked for on a queue of their own, so that no event of GTK is handled here */
++static bool have_wayland_protocols(struct wl_display *display)
++{
++	static bool asked;
++	if (!asked) {
++		asked = true;
++		struct wl_event_queue *queue = wl_display_create_queue(display);
++		struct wl_display *wrapper = wl_proxy_create_wrapper(display);
++		wl_proxy_set_queue((struct wl_proxy *)wrapper, queue);
++		struct wl_registry *registry = wl_display_get_registry(wrapper);
++		wl_proxy_wrapper_destroy(wrapper);
++		wl_registry_add_listener(registry, &registry_listener, NULL);
++		wl_display_roundtrip_queue(display, queue);
++		if (pointer_constraints)
++			wl_proxy_set_queue((struct wl_proxy *)pointer_constraints, NULL);
++		if (relative_pointer_manager)
++			wl_proxy_set_queue((struct wl_proxy *)relative_pointer_manager, NULL);
++		wl_registry_destroy(registry);
++		wl_event_queue_destroy(queue);
++	}
++	return pointer_constraints && relative_pointer_manager;
++}
++
++static void set_cursor(GtkWidget *toplevel, GdkCursor *cursor)
++{
++	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(toplevel));
++	GdkDevice *pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(gtk_widget_get_display(toplevel)));
++	gtk_widget_set_cursor(toplevel, cursor);
++	if (surface && pointer)
++		gdk_surface_set_device_cursor(surface, pointer, cursor);
++}
++
++static void on_toplevel_unrealize(GtkWidget *toplevel, gpointer user_data)
++{
++	JNIEnv *env = get_jni_env();
++	Java_android_view_Window_native_1release_1pointer(env, NULL);
++}
++
++JNIEXPORT jboolean JNICALL Java_android_view_Window_native_1capture_1pointer(JNIEnv *env, jobject this, jlong decor_widget)
++{
++	GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(_PTR(decor_widget)));
++	GdkSurface *surface = root ? gtk_native_get_surface(GTK_NATIVE(root)) : NULL;
++	GdkSeat *seat = root ? gdk_display_get_default_seat(gtk_root_get_display(root)) : NULL;
++	GdkDevice *pointer = seat ? gdk_seat_get_pointer(seat) : NULL;
++	if (!surface || !pointer)
++		return JNI_FALSE;
++	if (capture.window)
++		Java_android_view_Window_native_1release_1pointer(env, NULL);
++
++	if (GDK_IS_WAYLAND_DISPLAY(gtk_root_get_display(root))) {
++		struct wl_pointer *wl_pointer = gdk_wayland_device_get_wl_pointer(pointer);
++		if (!wl_pointer || !have_wayland_protocols(gdk_wayland_display_get_wl_display(gtk_root_get_display(root))))
++			return JNI_FALSE;
++		capture.locked_pointer = zwp_pointer_constraints_v1_lock_pointer(pointer_constraints, gdk_wayland_surface_get_wl_surface(surface),
++		                                                                 wl_pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
++		zwp_locked_pointer_v1_add_listener(capture.locked_pointer, &locked_pointer_listener, NULL);
++		capture.relative_pointer = zwp_relative_pointer_manager_v1_get_relative_pointer(relative_pointer_manager, wl_pointer);
++		zwp_relative_pointer_v1_add_listener(capture.relative_pointer, &relative_pointer_listener, NULL);
++	} else if (GDK_IS_X11_DISPLAY(gtk_root_get_display(root))) {
++		int x, y;
++		int scale = gdk_surface_get_scale_factor(surface);
++		Display *display = gdk_x11_display_get_xdisplay(gtk_root_get_display(root));
++		window_middle(surface, &x, &y);
++		XWarpPointer(display, None, gdk_x11_surface_get_xid(surface), 0, 0, 0, 0, x, y);
++		XFlush(display);
++		capture.last_x = (double)x / scale;
++		capture.last_y = (double)y / scale;
++	} else {
++		return JNI_FALSE;
++	}
++
++	capture.window = _REF(this);
++	capture.toplevel = GTK_WIDGET(root);
++	capture.buttons = 0;
++	capture.controller = gtk_event_controller_legacy_new();
++	gtk_event_controller_set_propagation_phase(capture.controller, GTK_PHASE_CAPTURE);
++	g_signal_connect(capture.controller, "event", G_CALLBACK(on_event), NULL);
++	gtk_widget_add_controller(capture.toplevel, capture.controller);
++	g_signal_connect(capture.toplevel, "unrealize", G_CALLBACK(on_toplevel_unrealize), NULL);
++	GdkCursor *none = gdk_cursor_new_from_name("none", NULL);
++	set_cursor(capture.toplevel, none);
++	g_object_unref(none);
++	return JNI_TRUE;
++}
++
++JNIEXPORT void JNICALL Java_android_view_Window_native_1release_1pointer(JNIEnv *env, jclass class)
++{
++	if (!capture.window)
++		return;
++	g_clear_pointer(&capture.relative_pointer, zwp_relative_pointer_v1_destroy);
++	g_clear_pointer(&capture.locked_pointer, zwp_locked_pointer_v1_destroy);
++	g_signal_handlers_disconnect_by_func(capture.toplevel, on_toplevel_unrealize, NULL);
++	set_cursor(capture.toplevel, NULL);
++	gtk_widget_remove_controller(capture.toplevel, capture.controller);
++	capture.controller = NULL;
++	capture.toplevel = NULL;
++	_UNREF(capture.window);
++	capture.window = NULL;
++}
++
++G_GNUC_END_IGNORE_DEPRECATIONS
+diff --git a/src/api-impl/android/view/MotionEvent.java b/src/api-impl/android/view/MotionEvent.java
+index 341d770..ff183a3 100644
+--- a/src/api-impl/android/view/MotionEvent.java
++++ b/src/api-impl/android/view/MotionEvent.java
+@@ -2371,7 +2371,7 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 	 */
+ 	public final int getToolType(int pointerIndex) {
+ 		/* hover and wheel events come from the mouse; button presses are reported as touch */
+-		return (source & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ? TOOL_TYPE_MOUSE : TOOL_TYPE_FINGER;
++		return (source & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE || source == InputDevice.SOURCE_MOUSE_RELATIVE ? TOOL_TYPE_MOUSE : TOOL_TYPE_FINGER;
+ 	}
+ 
+ 	/**
+@@ -2583,6 +2583,15 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 				if (axes == null)
+ 					return pointerIndex == 0 ? scroll_dy : 0;
+ 				break;
++			/* a captured pointer: its movement is both X and RELATIVE_X (CursorInputMapper::sync()) */
++			case AXIS_RELATIVE_X:
++				if (axes == null)
++					return source == InputDevice.SOURCE_MOUSE_RELATIVE ? getX(pointerIndex) : 0;
++				break;
++			case AXIS_RELATIVE_Y:
++				if (axes == null)
++					return source == InputDevice.SOURCE_MOUSE_RELATIVE ? getY(pointerIndex) : 0;
++				break;
+ 		}
+ 		if (axes != null)
+ 			return axes[pointerIndex].getAxisValue(axis);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 52e338d..2f464f6 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1191,6 +1191,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		OnKeyListener mOnKeyListener;
+ 		OnGenericMotionListener mOnGenericMotionListener;
+ 		OnHoverListener mOnHoverListener;
++		OnCapturedPointerListener mOnCapturedPointerListener;
+ 		OnDragListener mOnDragListener;
+ 		OnCreateContextMenuListener mOnCreateContextMenuListener;
+ 		OnSystemUiVisibilityChangeListener mOnSystemUiVisibilityChangeListener;
+@@ -6532,24 +6533,66 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		if (!hasIdentityMatrix())
+ 			matrix.postConcat(getInverseMatrix());
+ 	}
+-	/* AOSP View.requestPointerCapture()/releasePointerCapture()/hasPointerCapture(): through ViewRootImpl to the
+-	 * input system; ATL has no pointer capture (no GTK pointer lock), so a request is never granted */
+-	public void requestPointerCapture() {}
++	/* AOSP View.OnCapturedPointerListener */
++	public interface OnCapturedPointerListener {
++		boolean onCapturedPointer(View view, MotionEvent event);
++	}
++
++	public void setOnCapturedPointerListener(OnCapturedPointerListener l) {
++		getListenerInfo().mOnCapturedPointerListener = l;
++	}
++
++	/* AOSP View.requestPointerCapture()/releasePointerCapture()/hasPointerCapture(): the capture is the window's
++	 * (Window.requestPointerCapture()); its events go to the focused view */
++	public void requestPointerCapture() {
++		Window window = getAttachedWindow();
++		if (window != null)
++			window.requestPointerCapture(true);
++	}
+ 
+ 	/* AOSP View.POINTER_CAPTURE_MODE_*: the capture modes of requestPointerCapture(int) */
+ 	public static final int POINTER_CAPTURE_MODE_UNCAPTURED = 0;
+ 	public static final int POINTER_CAPTURE_MODE_ABSOLUTE = 1;
+ 	public static final int POINTER_CAPTURE_MODE_RELATIVE = 2;
+ 
+-	/* AOSP View.requestPointerCapture(int): as requestPointerCapture(), never granted in ATL */
+-	public void requestPointerCapture(int mode) {}
++	/* AOSP View.requestPointerCapture(int): the mode is about touchpads; a mouse is relative in both */
++	public void requestPointerCapture(int mode) {
++		if (mode == POINTER_CAPTURE_MODE_UNCAPTURED)
++			releasePointerCapture();
++		else
++			requestPointerCapture();
++	}
+ 
+-	public void releasePointerCapture() {}
++	public void releasePointerCapture() {
++		Window window = getAttachedWindow();
++		if (window != null)
++			window.requestPointerCapture(false);
++	}
+ 
+ 	public boolean hasPointerCapture() {
++		Window window = getAttachedWindow();
++		return window != null && window.hasPointerCapture();
++	}
++
++	public void onPointerCaptureChange(boolean hasCapture) {}
++
++	public void dispatchPointerCaptureChanged(boolean hasCapture) {
++		onPointerCaptureChange(hasCapture);
++	}
++
++	public boolean onCapturedPointerEvent(MotionEvent event) {
+ 		return false;
+ 	}
+ 
++	public boolean dispatchCapturedPointerEvent(MotionEvent event) {
++		if (!hasPointerCapture())
++			return false;
++		ListenerInfo li = mListenerInfo;
++		if (li != null && li.mOnCapturedPointerListener != null && li.mOnCapturedPointerListener.onCapturedPointer(this, event))
++			return true;
++		return onCapturedPointerEvent(event);
++	}
++
+ 	/* AOSP View.setAnimationMatrix()/getAnimationMatrix(): RenderNode keeps a copy, applied outside the view's own
+ 	 * transform (RenderNodeDrawable::setViewProperties()); native_layout() hands it to GTK. As in AOSP, getMatrix()
+ 	 * and so the touch mapping ignore it (GTK's picking does follow it) */
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index e9525d4..7437607 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -1654,6 +1654,21 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		return false;
+ 	}
+ 
++	@Override
++	public boolean dispatchCapturedPointerEvent(MotionEvent event) {
++		if (isFocused() && isLaidOut())
++			return super.dispatchCapturedPointerEvent(event);
++		final View focused = getFocusedChild();
++		return focused != null && focused.isLaidOut() && focused.dispatchCapturedPointerEvent(event);
++	}
++
++	@Override
++	public void dispatchPointerCaptureChanged(boolean hasCapture) {
++		super.dispatchPointerCaptureChanged(hasCapture);
++		for (int i = 0; i < children.size(); i++)
++			children.get(i).dispatchPointerCaptureChanged(hasCapture);
++	}
++
+ 	@Override
+ 	public boolean onNestedFling(View target, float velocityX, float velocityY, boolean consumed) {
+ 		return false;
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 6958b7e..188862d 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -441,8 +441,43 @@ public class Window {
+ 		return v != null && v.requestFocus(direction);
+ 	}
+ 
++	/* AOSP ViewRootImpl.mPointerCapture; volatile: hasPointerCapture() is asked for on other threads (SDL's) */
++	private volatile boolean pointerCapture;
++
++	boolean hasPointerCapture() {
++		return pointerCapture;
++	}
++
++	/* AOSP ViewRootImpl.requestPointerCapture(): the answer comes later, as from the input system. Only the window
++	 * with the focus can have the pointer */
++	void requestPointerCapture(boolean enabled) {
++		decorView.post(() -> setPointerCapture(enabled));
++	}
++
++	private void setPointerCapture(boolean enabled) {
++		if (enabled == pointerCapture || enabled && !(decorView.hasWindowFocus() && native_capture_pointer(decorView.widget)))
++			return;
++		if (!enabled)
++			native_release_pointer();
++		pointerCapture = enabled;
++		decorView.dispatchPointerCaptureChanged(enabled);
++		if (callback != null)
++			callback.onPointerCaptureChanged(enabled);
++	}
++
++	/* a movement, a button or the wheel of the captured pointer: x and y are how far it moved */
++	@Export
++	private void dispatchCapturedPointer(int action, long eventTime, float x, float y, float scrollX, float scrollY, int buttonState, int actionButton) {
++		MotionEvent event = new MotionEvent(InputDevice.SOURCE_MOUSE_RELATIVE, action, eventTime, x, y, x, y, scrollX, scrollY);
++		event.buttonState = buttonState;
++		event.actionButton = actionButton;
++		decorView.dispatchCapturedPointerEvent(event);
++	}
++
+ 	@Export
+ 	public void dispatchWindowFocusChanged(boolean hasFocus) {
++		if (!hasFocus)
++			setPointerCapture(false);
+ 		decorView.dispatchRootWindowFocusChanged(hasFocus);
+ 	}
+ 
+@@ -1925,6 +1960,8 @@ public class Window {
+ 	private native void remove_gtk_background(long native_window);
+ 	private native void set_screen_brightness(float brightness);
+ 	private native void native_set_drop_target(long decor_widget);
++	private native boolean native_capture_pointer(long decor_widget);
++	private static native void native_release_pointer();
+ 
+ 	/* ---- AOSP PhoneWindow: the options menu of the decor layout's action bar ---- */
+ 

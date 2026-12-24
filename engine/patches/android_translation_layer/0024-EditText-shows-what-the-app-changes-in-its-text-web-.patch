@@ -1,0 +1,131 @@
+From 3590f3cb28a5b3ab46d29805fdfd607f792e1bf5 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 11:50:53 +0000
+Subject: [PATCH] EditText shows what the app changes in its text; web messages
+ have no null ports
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/widget/EditText.java     | 63 ++++++++++++++++++-
+ .../SupportLibReflectionUtil.java             |  3 +-
+ 2 files changed, 62 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 881a176..a00f54c 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -7,8 +7,10 @@ import android.content.res.ColorStateList;
+ import android.graphics.drawable.Drawable;
+ import android.text.Editable;
+ import android.text.InputFilter;
++import android.text.NoCopySpan;
+ import android.text.Selection;
+ import android.text.SpannableStringBuilder;
++import android.text.Spanned;
+ import android.text.SpannedString;
+ import android.text.TextWatcher;
+ import android.text.method.PasswordTransformationMethod;
+@@ -87,10 +89,63 @@ public class EditText extends TextView {
+ 
+ 	public Editable getText() {
+ 		if (mEditable == null)
+-			mEditable = getEditableFactory().newEditable(nativeText());
++			watchEditable(getEditableFactory().newEditable(nativeText()));
+ 		return mEditable;
+ 	}
+ 
++	/* AOSP TextView.ChangeWatcher: what the app changes in the text it got from getText() is shown. React Native sets
++	 * the text of its inputs so */
++	private class ChangeWatcher implements TextWatcher, NoCopySpan {
++		private int start, before, count;
++
++		@Override
++		public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
++
++		@Override
++		public void onTextChanged(CharSequence s, int start, int before, int count) {
++			this.start = start;
++			this.before = before;
++			this.count = count;
++		}
++
++		@Override
++		public void afterTextChanged(Editable s) {
++			String text = s.toString();
++			if (s != mEditable || !gtkReady() || text.equals(native_getText(widget)))
++				return;
++			/* the cursor stays at its place in the text, inside of the changed part it goes to the end of that */
++			int selectionStart = moved(getSelectionStart(), text.length()), selectionEnd = moved(getSelectionEnd(), text.length());
++			setNativeText(text);
++			if (text.equals(native_getText(widget)))
++				setSelection(selectionStart, selectionEnd);
++		}
++
++		private int moved(int offset, int length) {
++			if (offset >= start + before)
++				offset += count - before;
++			else if (offset > start)
++				offset = start + count;
++			return Math.max(0, Math.min(offset, length));
++		}
++	}
++
++	private void watchEditable(Editable editable) {
++		mEditable = editable;
++		for (ChangeWatcher watcher : editable.getSpans(0, editable.length(), ChangeWatcher.class))
++			editable.removeSpan(watcher);
++		editable.setSpan(new ChangeWatcher(), 0, editable.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE | (100 << Spanned.SPAN_PRIORITY_SHIFT));
++	}
++
++	/* the GtkText takes the text in steps (empty, then the new one): only the last is news for the Editable */
++	private String settingText;
++
++	private void setNativeText(String text) {
++		String outer = settingText;
++		settingText = text;
++		native_setText(widget, text);
++		settingText = outer;
++	}
++
+ 	/* the GtkText's text; off the main thread the Editable's, which the GtkText gets when it is made there */
+ 	private String nativeText() {
+ 		if (gtkReady())
+@@ -109,11 +164,11 @@ public class EditText extends TextView {
+ 		text = applyFilters(text);
+ 		if (text == null)
+ 			text = "";
+-		mEditable = getEditableFactory().newEditable(text);
++		watchEditable(getEditableFactory().newEditable(text));
+ 		String gtkText = mEditable.toString();
+ 		gtk(() -> {
+ 			programmatic_text = true;
+-			native_setText(widget, gtkText);
++			setNativeText(gtkText);
+ 			programmatic_text = false;
+ 		});
+ 	}
+@@ -191,6 +246,8 @@ public class EditText extends TextView {
+ 	/* called from native code when the text changed */
+ 	@Export
+ 	private void sendTextChanged(String text) {
++		if (settingText != null && !settingText.equals(text))
++			return;
+ 		if (!programmatic_text)
+ 			InputTrace.textChanged(this, text.length());
+ 		String previous = mPreviousText != null ? mPreviousText : "";
+diff --git a/src/api-impl/org/chromium/support_lib_glue/SupportLibReflectionUtil.java b/src/api-impl/org/chromium/support_lib_glue/SupportLibReflectionUtil.java
+index 9be24e5..5af28f6 100644
+--- a/src/api-impl/org/chromium/support_lib_glue/SupportLibReflectionUtil.java
++++ b/src/api-impl/org/chromium/support_lib_glue/SupportLibReflectionUtil.java
+@@ -134,8 +134,9 @@ public class SupportLibReflectionUtil {
+ 			return data;
+ 		}
+ 
++		/* never null: androidx (WebMessageAdapter.toWebMessagePortCompats()) takes the length without a look */
+ 		public InvocationHandler[] getPorts() {
+-			return null;
++			return new InvocationHandler[0];
+ 		}
+ 
+ 		public String[] getSupportedFeatures() {

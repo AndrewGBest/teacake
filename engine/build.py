@@ -63,7 +63,9 @@ def main():
         *("--install-deps-from=flathub", f"--default-branch={BRANCH}", f"--repo={work / 'repo'}"),
         *(f"--state-dir={work / 'state'}", work / "app", changed),
     )
-    run("flatpak", "build-bundle", work / "repo", output, ID, BRANCH)
+    # The bundle says where its runtime is, so that a computer without Flathub finds it.
+    flathub = "--runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo"
+    run("flatpak", "build-bundle", flathub, work / "repo", output, ID, BRANCH)
 
 
 if __name__ == "__main__":

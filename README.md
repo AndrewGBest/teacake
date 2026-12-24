@@ -48,7 +48,9 @@ a double-click on an app opens it with Teacake (`install.sh` does it for you):
     teacake register
 
 On the first double-click without an engine, Teacake offers to install APK
-Starter. For Droidloom, run `teacake setup droidloom` in a terminal.
+Starter. It takes the build with [Teacake's fixes](engine/README.md), and the
+official one if a release has none. For Droidloom, run
+`teacake setup droidloom` in a terminal.
 
 ## Commands
 
@@ -71,8 +73,8 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| APK Starter: Editor, Wikipedia, VLC, mpv, the game Shattered Pixel Dungeon and a test app | Each installs and shows its first screen, on both processors. Nothing beyond that screen was tried |
-| VLC with code for 64-bit ARM only, on x86-64 | Shows its first screen, through APK Starter's translator |
+| 78 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 65 pass on x86-64 and 64 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
+| Apps with code for 64-bit ARM only, on x86-64 | Work through APK Starter's translator, for example the game osu! |
 | A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
 | First open of an app | 1.5 to 40 seconds until the window; large apps such as VLC take longest. The very first one also prepares the engine |
 | Opening it again | Under a second for the test app |
@@ -83,8 +85,7 @@ Not tested with the real thing yet:
 - **Droidloom.** The code follows its documentation and source, and has only
   run against a stand-in.
 - **NVIDIA and AMD graphics**, with either engine.
-- **Demanding 3D games, Google Play services, and apps in several parts from a
-  store.**
+- **Demanding 3D games, and apps in several parts from a store.**
 
 Known not to work:
 
@@ -99,6 +100,12 @@ Known not to work:
   start only when an app needs it: `systemctl --user disable droidloom.service`
 - Only open apps you trust. Teacake does not check them; how well apps are
   shut in is up to the engine.
+
+## When an app does not work
+
+Start it from a terminal with `TEACAKE_LOG=log.txt teacake open app.apk`; the
+file then holds what the engine and the app said. Please add it to the
+[issue](https://github.com/AndrewGBest/teacake/issues).
 
 ## Build
 

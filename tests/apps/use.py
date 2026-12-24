@@ -329,6 +329,8 @@ def use(app, shots, downloads, look):
         return result | {"result": "works"}
     except Failed as problem:
         shoot("failed")
+        if run("pkill", "-QUIT", "-f", "^android-translation-layer").returncode == 0:
+            time.sleep(4)
         return result | {"result": "fails", "reason": str(problem), "steps_done": len(done)}
     except (OSError, http.client.HTTPException, subprocess.CalledProcessError) as problem:
         return result | {"result": "not tested", "reason": str(problem)}
@@ -340,25 +342,16 @@ def use(app, shots, downloads, look):
             time.sleep(0.25)
 
 
-def engine_log(package):
-    """What the engine says about problems when the app starts once more, its last
-    words, and what the main thread does if it is still running."""
-    process = subprocess.Popen(
-        ["flatpak", "run", ENGINE, package], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
-    )
-    try:
-        text = process.communicate(timeout=30)[0]
-    except subprocess.TimeoutExpired:
-        run("pkill", "-QUIT", "-f", "^android-translation-layer")
-        time.sleep(5)
-        run("flatpak", "kill", ENGINE)
-        text = process.communicate()[0]
+def engine_log(path):
+    """What the engine and the app said about problems, their last words, and what the
+    main thread did if it was still running (use() asks for that)."""
+    text = path.read_text(errors="replace") if path.exists() else ""
     text, _, threads = text.partition("reacting to signal 3")
     lines = [line for line in text.splitlines() if "packed reloc" not in line]
-    problem = r"bionic_linker|Exception|Error|FATAL|SIG[A-Z]|Caused|^\s+at |#\d\d pc "
+    problem = r"bionic_linker|Exception|Error|FATAL|[Ff]atal|SIG[A-Z]|Caused|^\s+at |#\d\d pc "
     _, main, stack = threads.partition('"main"')
-    chosen = [line for line in lines if re.search(problem, line)][:60] + ["…"] + lines[-15:] + (main + stack).splitlines()[:40]
-    return [f"LOG {line[:250]}" for line in chosen]
+    chosen = [line for line in lines if re.search(problem, line)][-80:] + ["…"] + lines[-15:] + (main + stack).splitlines()[:40]
+    return [f"LOG {line[:600]}" for line in chosen]
 
 
 def main():
@@ -373,6 +366,8 @@ def main():
     options = parser.parse_args()
     options.shots.mkdir(parents=True, exist_ok=True)
     options.downloads.mkdir(parents=True, exist_ok=True)
+    log = options.shots.resolve() / "engine.log"
+    os.environ["TEACAKE_LOG"] = str(log)
     apps = tomllib.loads((HERE / "apps.toml").read_text())["app"]
     part, parts = map(int, options.part.split("/"))
     apps = apps[part - 1 :: parts]
@@ -392,7 +387,7 @@ def main():
                 ).stdout
                 print("SCREEN", path.stem, base64.b64encode(small).decode(), flush=True)
             if result["result"] == "fails":
-                print(*engine_log(app["package"]), sep="\n", flush=True)
+                print(*engine_log(log), sep="\n", flush=True)
     sys.exit(bool(bad))
 
 
