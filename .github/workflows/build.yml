@@ -31,6 +31,10 @@ jobs:
           name: packages
           path: dist/
       - if: startsWith(github.ref, 'refs/tags/v')
-        run: gh release create "$GITHUB_REF_NAME" --draft --generate-notes dist/*
+        # The tag may come from a release that was written on the website.
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null ||
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/*
         env:
           GH_TOKEN: ${{ github.token }}
