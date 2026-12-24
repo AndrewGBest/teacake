@@ -13,6 +13,10 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 330
+    # What APK Starter itself is built in: it needs a newer Flatpak than Ubuntu's.
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
     steps:
       - uses: actions/checkout@v7
       - name: Look for a finished build
@@ -34,8 +38,7 @@ jobs:
       - name: Build
         if: steps.finished.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q flatpak flatpak-builder python3-yaml
+          python3 -c "import yaml" || dnf install -y -q python3-pyyaml
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           engine/build.py work engine.flatpak > build.log 2>&1 || { tail -150 build.log; exit 1; }
           ls -l engine.flatpak

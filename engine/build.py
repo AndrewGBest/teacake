@@ -39,6 +39,8 @@ def main():
     for module in manifest["modules"]:
         for patch in sorted((HERE / "patches" / module["name"]).glob("*.patch")):
             module["sources"].append({"type": "patch", "path": str(patch)})
+    # Older flatpak-builders would choose lib64, where the runtime does not look.
+    manifest["build-options"]["libdir"] = "/app/lib"
     changed = source / f"{ID}.teacake.json"
     changed.write_text(json.dumps(manifest, indent=1))
 
