@@ -1,0 +1,282 @@
+From 01755051dc357d12055bb4bc8cafbdabe2931435 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 08:54:03 +0000
+Subject: [PATCH] Give native code the pointer of a copied MotionEvent, and
+ apps the library folder that Android has
+
+Native code reads MotionEvent.mNativePtr for the AMotionEvent functions (Qt 5 in Krita). Native libraries are in lib/<instruction set> as on Android; Krita looks for its plugins two folders above its library.
+---
+ meson.build                                   |  1 +
+ .../android_view_MotionEvent.h                | 16 ++++++++++
+ .../views/android_view_MotionEvent.c          | 21 ++++++++++++++
+ src/api-impl/android/app/NativeActivity.java  |  2 +-
+ .../android/atl/ATLLoadedAppManager.java      |  4 +--
+ src/api-impl/android/atl/ATLPaths.java        | 12 ++++++++
+ src/api-impl/android/content/Context.java     |  2 +-
+ src/api-impl/android/view/MotionEvent.java    | 29 +++++++++++++++++--
+ src/main-executable/main.c                    | 17 ++++++-----
+ 9 files changed, 90 insertions(+), 14 deletions(-)
+ create mode 100644 src/api-impl-jni/views/android_view_MotionEvent.c
+
+diff --git a/meson.build b/meson.build
+index 0f81173..ea008ab 100644
+--- a/meson.build
++++ b/meson.build
+@@ -325,6 +325,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/views/AndroidLayout.c',
+                                                                   	'src/api-impl-jni/views/android_view_Display.c',
+                                                                   	'src/api-impl-jni/views/android_view_inputmethod_InputMethodManager.c',
++                                                                  	'src/api-impl-jni/views/android_view_MotionEvent.c',
+                                                                   	'src/api-impl-jni/views/android_view_VelocityTracker.c',
+                                                                   	'src/api-impl-jni/input/VelocityControl.c',
+                                                                   	'src/api-impl-jni/input/VelocityTracker.c',
+diff --git a/src/api-impl-jni/generated_headers/android_view_MotionEvent.h b/src/api-impl-jni/generated_headers/android_view_MotionEvent.h
+index 8173fc5..1e6d4e0 100644
+--- a/src/api-impl-jni/generated_headers/android_view_MotionEvent.h
++++ b/src/api-impl-jni/generated_headers/android_view_MotionEvent.h
+@@ -501,6 +501,22 @@ JNIEXPORT void JNICALL Java_android_view_MotionEvent_nativeGetPointerProperties
+ JNIEXPORT void JNICALL Java_android_view_MotionEvent_nativeScale
+   (JNIEnv *, jclass, jint, jfloat);
+ 
++/*
++ * Class:     android_view_MotionEvent
++ * Method:    nativeFromJava
++ * Signature: (Landroid/view/MotionEvent;)J
++ */
++JNIEXPORT jlong JNICALL Java_android_view_MotionEvent_nativeFromJava
++  (JNIEnv *, jclass, jobject);
++
++/*
++ * Class:     android_view_MotionEvent
++ * Method:    nativeRelease
++ * Signature: (J)V
++ */
++JNIEXPORT void JNICALL Java_android_view_MotionEvent_nativeRelease
++  (JNIEnv *, jclass, jlong);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/views/android_view_MotionEvent.c b/src/api-impl-jni/views/android_view_MotionEvent.c
+new file mode 100644
+index 0000000..0d6f7f7
+--- /dev/null
++++ b/src/api-impl-jni/views/android_view_MotionEvent.c
+@@ -0,0 +1,21 @@
++#include <jni.h>
++
++#include "../defines.h"
++#include "../util.h"
++
++#include "../generated_headers/android_view_MotionEvent.h"
++
++/* libandroid (input.c) */
++struct AInputEvent;
++const struct AInputEvent *AMotionEvent_fromJava(JNIEnv *env, jobject motionEvent);
++void AInputEvent_release(const struct AInputEvent *event);
++
++JNIEXPORT jlong JNICALL Java_android_view_MotionEvent_nativeFromJava(JNIEnv *env, jclass class, jobject event)
++{
++	return _INTPTR(AMotionEvent_fromJava(env, event));
++}
++
++JNIEXPORT void JNICALL Java_android_view_MotionEvent_nativeRelease(JNIEnv *env, jclass class, jlong ptr)
++{
++	AInputEvent_release(_PTR(ptr));
++}
+diff --git a/src/api-impl/android/app/NativeActivity.java b/src/api-impl/android/app/NativeActivity.java
+index 724a7b7..54980cb 100644
+--- a/src/api-impl/android/app/NativeActivity.java
++++ b/src/api-impl/android/app/NativeActivity.java
+@@ -172,7 +172,7 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback,
+ 
+ 		String path = null;
+ 
+-		File libraryFile = new File(new File(android.os.Environment.getExternalStorageDirectory(), "lib"),
++		File libraryFile = new File(getApplicationInfo().nativeLibraryDir,
+ 		                            System.mapLibraryName(libname));
+ 		if (libraryFile.exists()) {
+ 			path = libraryFile.getPath();
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+index 8cd73c6..edee25c 100644
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -122,7 +122,7 @@ public final class ATLLoadedAppManager {
+ 			}
+ 			Slog.i(TAG, "Attempting to load " + packageName + " into " + ATLLoadedApp.getPrimaryApplication().pkg.packageName);
+ 			File installed_apk_location = new File(ATLPaths.installed_apks_dir, packageName + ".apk");
+-			File installed_lib_location = new File(getDataDir(packageName), "lib");
++			File installed_lib_location = ATLPaths.nativeLibraryDir(getDataDir(packageName));
+ 			if (!installed_apk_location.isFile()) {
+ 				return null;
+ 			}
+@@ -207,7 +207,7 @@ public final class ATLLoadedAppManager {
+ 		pkg.applicationInfo.publicSourceDir = apk.getPath();
+ 		pkg.applicationInfo.dataDir = getDataDir(pkg.packageName).getPath();
+ 		pkg.applicationInfo.deviceProtectedDataDir = pkg.applicationInfo.dataDir;
+-		pkg.applicationInfo.nativeLibraryDir = new File(getDataDir(pkg.packageName), "lib").getPath();
++		pkg.applicationInfo.nativeLibraryDir = ATLPaths.nativeLibraryDir(getDataDir(pkg.packageName)).getPath();
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/atl/ATLPaths.java b/src/api-impl/android/atl/ATLPaths.java
+index c5ac421..19f013b 100644
+--- a/src/api-impl/android/atl/ATLPaths.java
++++ b/src/api-impl/android/atl/ATLPaths.java
+@@ -7,6 +7,8 @@ public final class ATLPaths {
+ 	public static final File installed_apks_dir;
+ 	public static final File api_impl_jar;
+ 	public static final File ghax_jar;
++	/** the native libraries of the app that runs */
++	public static final File app_lib_dir;
+ 
+ 	static {
+ 		// The main executable set api-impl.jar as the first element of "java.class.path"
+@@ -15,6 +17,9 @@ public final class ATLPaths {
+ 		// additional .jar files are always next to api-impl.jar both when installed and when running from builddir
+ 		File extraJarsDirectory = ATLPaths.api_impl_jar.getParentFile();
+ 		ghax_jar = new File(extraJarsDirectory, "ghax.jar");
++		// main.c: the last element is the app's
++		String libs = System.getProperty("java.library.path");
++		app_lib_dir = new File(libs.substring(libs.lastIndexOf(':') + 1)).getAbsoluteFile();
+ 		// Mirror how main.c calculates app_data_dir_base
+ 		String ANDROID_APP_DATA_DIR = System.getenv("ANDROID_APP_DATA_DIR");
+ 		if (ANDROID_APP_DATA_DIR != null && !ANDROID_APP_DATA_DIR.isEmpty()) {
+@@ -34,4 +39,11 @@ public final class ATLPaths {
+ 		else
+ 			installed_apks_dir = new File(app_data_dir_base, "_installed_apks_");
+ 	}
++
++	/** The native libraries of a package with this data dir: lib/INSTRUCTION_SET, those of the host's ABI if it has any. */
++	public static File nativeLibraryDir(File data_dir) {
++		File host = new File(data_dir, "lib/" + dalvik.system.VMRuntime.getCurrentInstructionSet());
++		File bridged = new File(data_dir, "lib/arm64");
++		return host.isDirectory() || !bridged.isDirectory() ? host : bridged;
++	}
+ }
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 28dde85..e8fd193 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -190,7 +190,7 @@ public abstract class Context {
+ 
+ 		ApplicationInfo application_info = primary_application.pkg.applicationInfo;
+ 		application_info.dataDir = Environment.getExternalStorageDirectory().getAbsolutePath();
+-		application_info.nativeLibraryDir = (new File(Environment.getExternalStorageDirectory(), "lib")).getAbsolutePath();
++		application_info.nativeLibraryDir = android.atl.ATLPaths.app_lib_dir.getPath();
+ 		// like ActivityThread.handleBindApplication
+ 		if ((application_info.flags & ApplicationInfo.FLAG_LARGE_HEAP) != 0)
+ 			dalvik.system.VMRuntime.getRuntime().clearGrowthLimit();
+diff --git a/src/api-impl/android/view/MotionEvent.java b/src/api-impl/android/view/MotionEvent.java
+index 1e7447d..341d770 100644
+--- a/src/api-impl/android/view/MotionEvent.java
++++ b/src/api-impl/android/view/MotionEvent.java
+@@ -1407,15 +1407,36 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 		}
+ 	}
+ 
+-	// Pointer to the native MotionEvent object that contains the actual data.
+-	private int mNativePtr;
++	// AOSP: the native MotionEvent object that contains the actual data. Here the data are in the fields of this
++	// class; a copy of an event (obtain(MotionEvent)) also has them as the NDK's AInputEvent, because native code
++	// reads this field to use the AMotionEvent functions (Qt 5 in Krita; AMotionEvent_fromJava() is new in Android 12).
++	// It keeps what the event was when it was copied.
++	private long mNativePtr;
++
++	private static native long nativeFromJava(MotionEvent event);
++	private static native void nativeRelease(long ptr);
++
++	private void releaseNative() {
++		if (mNativePtr != 0)
++			nativeRelease(mNativePtr);
++		mNativePtr = 0;
++	}
++
++	@Override
++	protected void finalize() throws Throwable {
++		try {
++			releaseNative();
++		} finally {
++			super.finalize();
++		}
++	}
+ 
+ 	private MotionEvent mNext;
+ 
+ 
+ 
+ 
+-	private static /*native*/ float nativeGetAxisValue(int nativePtr, int axis, int pointerIndex, int historyPos) {
++	private static /*native*/ float nativeGetAxisValue(long nativePtr, int axis, int pointerIndex, int historyPos) {
+ 		return 0;
+ 	}
+ 
+@@ -1927,6 +1948,7 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 				ev.axes[i] = new PointerCoords(other.axes[i]);
+ 		}
+ 
++		ev.mNativePtr = nativeFromJava(ev);
+ 		return ev;
+ 	}
+ 
+@@ -1959,6 +1981,7 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 	@Override
+ 	public final void recycle() {
+ 		super.recycle();
++		releaseNative();
+ 
+ 		synchronized (gRecyclerLock) {
+ 			if (gRecyclerUsed < MAX_RECYCLED) {
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index a0bec50..04ce3dd 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -122,6 +122,8 @@ static const char *abi_to_instruction_set(const char *abi)
+  * bridged one): x86_64 code is used whenever the app has any, the bridge only for an app without; NULL: no native
+  * code of a listed ABI */
+ static const char *app_abi;
++/* where the app's native libraries are, in its data dir */
++static char *app_lib_target;
+ 
+ static void choose_app_abi(const char *apk_classpath)
+ {
+@@ -790,15 +792,16 @@ static JNIEnv *start_runtime(char *apk_classpath, char *apk_name, struct jni_cal
+ 
+ 	char *api_impl_natives_dir = g_strdup_printf("%s/%s", dex_install_dir, REL_API_IMPL_NATIVES_INSTALL_PATH);
+ 
+-	char *app_lib_dir = malloc(strlen(app_data_dir) + strlen("/lib") + 1); // +1 for NULL
+-	strcpy(app_lib_dir, app_data_dir);
+-	strcat(app_lib_dir, "/lib");
++	/* lib/<instruction set> as on Android (NativeLibraryHelper): apps count on the two levels, e.g. Krita looks for
++	 * its plugins in a folder lib* two above its library */
++	app_lib_target = g_strdup_printf("lib/%s/", abi_to_instruction_set(app_abi ? app_abi : NATIVE_ARCH));
++	char *app_lib_dir = g_strdup_printf("%s%.*s", app_data_dir, (int)strlen(app_lib_target) - 1, app_lib_target);
+ 	// create lib dir
+-	mkdir(app_lib_dir, DEFFILEMODE | S_IXUSR | S_IXGRP | S_IXOTH);
++	g_mkdir_with_parents(app_lib_dir, DEFFILEMODE | S_IXUSR | S_IXGRP | S_IXOTH);
+ 
+ 	// Apps which extract libraries on their own can place them anywhere in app_data_dir. Therefore, we add app_data_dir/** to the
+ 	// BIONIC_LD_LIBRARY_PATH. While app_data_dir/lib is already matched by the wildcard, it needs to be specified again to allow loading
+-	// libraries by libname from app_data_dir/lib
++	// libraries by libname from there
+ 	/* AOSP permits an app to load libraries from all of /data (LoadedApk.createOrUpdateClassLoaderLocked): the data
+ 	 * dirs of all packages with their cache dirs (Context.getCacheDir()), where e.g. microG's maps copy their library */
+ 	char *ld_path = getenv("BIONIC_LD_LIBRARY_PATH");
+@@ -825,7 +828,7 @@ static JNIEnv *start_runtime(char *apk_classpath, char *apk_name, struct jni_cal
+ 
+ 	JNIEnv *env = create_vm(api_impl_jar, apk_classpath, framework_res_apk, test_runner_jar, api_impl_natives_dir, app_lib_dir, d->sdk_int, d->extra_jvm_options, zygote);
+ 
+-	free(app_lib_dir);
++	g_free(app_lib_dir);
+ 
+ 	jclass display_class = _CACHED_CLASS(Display);
+ 	_SET_STATIC_INT_FIELD(display_class, "window_width", d->window_width);
+@@ -1034,7 +1037,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	 * the zygote does for such an app) */
+ 	if (app_abi && !getenv("ATL_SKIP_NATIVES_EXTRACTION")) {
+ 		char *lib_prefix = g_strdup_printf("lib/%s/", app_abi);
+-		extract_from_apk(lib_prefix, "lib/");
++		extract_from_apk(lib_prefix, app_lib_target);
+ 		g_free(lib_prefix);
+ 	}
+ 	init_native_bridge(env);

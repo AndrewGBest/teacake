@@ -39,6 +39,9 @@ def main():
         run("git", "clone", "-q", SOURCE, source)
     run("git", "-C", source, "fetch", "-q", "origin")
     run("git", "-C", source, "checkout", "-q", "--force", COMMIT)
+    run("git", "-C", source, "clean", "-qfd")
+    # The manifest is part of this source, so its patches come first.
+    run("git", "-C", source, "apply", *sorted((HERE / "patches" / "apk-starter").glob("*.patch")))
 
     manifest = yaml.safe_load((source / f"{ID}.yml").read_text())
     for module in manifest["modules"]:
@@ -46,6 +49,8 @@ def main():
             if mirror := MIRRORS.get(part.get("url")):
                 part["mirror-urls"] = [part["url"]]
                 part["url"] = mirror
+        if module["name"] == "apk-starter":
+            continue
         for patch in sorted((HERE / "patches" / module["name"]).glob("*.patch")):
             module["sources"].append({"type": "patch", "path": str(patch)})
     # Older flatpak-builders would choose lib64, where the runtime does not look.

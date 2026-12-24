@@ -1,0 +1,404 @@
+From c84ca0a9caaabd9cb74e54327e9f7b02b3f93276 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 08:35:12 +0000
+Subject: [PATCH] Give activities their meta-data when asked, packages their
+ time of installation, and 9-patches a constant state
+
+Qt 5 apps read all three at start.
+---
+ ...roid_graphics_drawable_NinePatchDrawable.h | 16 ++++--
+ src/api-impl-jni/graphics/AndroidPaint.h      | 12 +++++
+ .../graphics/NinePatchPaintable.c             | 48 +++++++----------
+ .../graphics/NinePatchPaintable.h             |  7 ++-
+ .../graphics/android_graphics_Paint.c         |  8 +--
+ ...roid_graphics_drawable_NinePatchDrawable.c | 17 +++++--
+ .../android/content/pm/PackageManager.java    |  2 +-
+ .../android/content/pm/PackageParser.java     |  6 ++-
+ .../graphics/BlendModeColorFilter.java        |  2 +-
+ .../android/graphics/ColorFilter.java         |  4 +-
+ .../graphics/ColorMatrixColorFilter.java      |  2 +-
+ .../android/graphics/LightingColorFilter.java |  2 +-
+ .../graphics/PorterDuffColorFilter.java       |  2 +-
+ .../graphics/drawable/NinePatchDrawable.java  | 51 +++++++++++++++----
+ 14 files changed, 114 insertions(+), 65 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_graphics_drawable_NinePatchDrawable.h b/src/api-impl-jni/generated_headers/android_graphics_drawable_NinePatchDrawable.h
+index b9be960..aa5b27d 100644
+--- a/src/api-impl-jni/generated_headers/android_graphics_drawable_NinePatchDrawable.h
++++ b/src/api-impl-jni/generated_headers/android_graphics_drawable_NinePatchDrawable.h
+@@ -25,11 +25,19 @@ JNIEXPORT jlong JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeC
+ 
+ /*
+  * Class:     android_graphics_drawable_NinePatchDrawable
+- * Method:    nativeSetTint
+- * Signature: (JIZ)V
++ * Method:    nativeCopy
++ * Signature: (J)J
+  */
+-JNIEXPORT void JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeSetTint
+-  (JNIEnv *, jobject, jlong, jint, jboolean);
++JNIEXPORT jlong JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeCopy
++  (JNIEnv *, jobject, jlong);
++
++/*
++ * Class:     android_graphics_drawable_NinePatchDrawable
++ * Method:    nativeSetFilter
++ * Signature: (J[F)V
++ */
++JNIEXPORT void JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeSetFilter
++  (JNIEnv *, jobject, jlong, jfloatArray);
+ 
+ /*
+  * Class:     android_graphics_drawable_NinePatchDrawable
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index a2ca844..4a12b6c 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -5,6 +5,18 @@
+ #include <jni.h>
+ #include <pango/pango.h>
+ 
++/* a color filter as the 4x5 matrix of an android.graphics.ColorMatrix (ColorFilter.toMatrix()), for GSK. graphene
++ * multiplies a row vector from the left: the rows of the Android matrix are columns there. */
++static inline void color_filter_from_matrix(const float m[20], graphene_matrix_t *color_matrix, graphene_vec4_t *color_offset)
++{
++	float values[16];
++	for (int out = 0; out < 4; out++)
++		for (int in = 0; in < 4; in++)
++			values[in * 4 + out] = m[out * 5 + in];
++	graphene_matrix_init_from_float(color_matrix, values);
++	graphene_vec4_init(color_offset, m[4] / 255.f, m[9] / 255.f, m[14] / 255.f, m[19] / 255.f);
++}
++
+ struct AndroidPaint {
+ 	GdkRGBA color;
+ 	GskStroke *gsk_stroke;
+diff --git a/src/api-impl-jni/graphics/NinePatchPaintable.c b/src/api-impl-jni/graphics/NinePatchPaintable.c
+index c826734..7e3cd48 100644
+--- a/src/api-impl-jni/graphics/NinePatchPaintable.c
++++ b/src/api-impl-jni/graphics/NinePatchPaintable.c
+@@ -33,34 +33,8 @@ static void ninepatch_paintable_snapshot(GdkPaintable *paintable, GdkSnapshot *s
+ 
+ 		graphene_rect_t rect;
+ 		GdkRGBA rgba;
+-		if (ninepatch->tint) {
+-			graphene_matrix_t color_matrix;
+-			graphene_vec4_t color_offset;
+-			if (ninepatch->tint_multiply) {
+-				float r = ((ninepatch->tint >> 16) & 0xFF) / 255.f, g = ((ninepatch->tint >> 8) & 0xFF) / 255.f;
+-				float b = ((ninepatch->tint >> 0) & 0xFF) / 255.f, a = ((ninepatch->tint >> 24) & 0xFF) / 255.f;
+-				/* clang-format off */
+-				graphene_matrix_init_from_float(&color_matrix, (float[]){
+-					r, 0, 0, 0,
+-					0, g, 0, 0,
+-					0, 0, b, 0,
+-					0, 0, 0, a,
+-				});
+-				/* clang-format on */
+-				graphene_vec4_init(&color_offset, 0, 0, 0, 0);
+-			} else {
+-				/* clang-format off */
+-				graphene_matrix_init_from_float(&color_matrix, (float[]){
+-					0, 0, 0, 0,
+-					0, 0, 0, 0,
+-					0, 0, 0, 0,
+-					0, 0, 0, ((ninepatch->tint >> 24) & 0xFF) / 255.f,
+-				});
+-				/* clang-format on */
+-				graphene_vec4_init(&color_offset, ((ninepatch->tint >> 16) & 0xFF) / 255.f, ((ninepatch->tint >> 8) & 0xFF) / 255.f, ((ninepatch->tint >> 0) & 0xFF) / 255.f, 0);
+-			}
+-			gtk_snapshot_push_color_matrix(snapshot, &color_matrix, &color_offset);
+-		}
++		if (ninepatch->filtered)
++			gtk_snapshot_push_color_matrix(snapshot, &ninepatch->color_matrix, &ninepatch->color_offset);
+ 		for (j = 0, rect.origin.y = 0; j < chunk->numYDivs + 1; j++, rect.origin.y += rect.size.height) {
+ 			int ydiv_start = j ? yDivs[j - 1] : 0;
+ 			int ydiv_end = (j == chunk->numYDivs) ? ninepatch->height : yDivs[j];
+@@ -99,7 +73,7 @@ static void ninepatch_paintable_snapshot(GdkPaintable *paintable, GdkSnapshot *s
+ 				color++;
+ 			}
+ 		}
+-		if (ninepatch->tint)
++		if (ninepatch->filtered)
+ 			gtk_snapshot_pop(snapshot);
+ 	}
+ 	if (ninepatch->scale != 1.f)
+@@ -108,7 +82,7 @@ static void ninepatch_paintable_snapshot(GdkPaintable *paintable, GdkSnapshot *s
+ 
+ static GdkPaintableFlags ninepatch_paintable_get_flags(GdkPaintable *paintable)
+ {
+-	/* not static contents: setTint() changes them */
++	/* not static contents: setFilter() changes them */
+ 	return GDK_PAINTABLE_STATIC_SIZE;
+ }
+ 
+@@ -181,3 +155,17 @@ GdkPaintable *ninepatch_paintable_new(struct Res_png_9patch *chunk, uint32_t chu
+ 	ninepatch->texture = texture;
+ 	return GDK_PAINTABLE(ninepatch);
+ }
++
++/* the same picture with a tint of its own; the chunk is never freed or changed, so both use it */
++GdkPaintable *ninepatch_paintable_copy(NinePatchPaintable *source)
++{
++	NinePatchPaintable *copy = NINEPATCH_PAINTABLE(g_object_new(ninepatch_paintable_get_type(), NULL));
++	copy->chunk = source->chunk;
++	copy->width = source->width;
++	copy->height = source->height;
++	copy->strechy_width = source->strechy_width;
++	copy->strechy_height = source->strechy_height;
++	copy->scale = source->scale;
++	copy->texture = g_object_ref(source->texture);
++	return GDK_PAINTABLE(copy);
++}
+diff --git a/src/api-impl-jni/graphics/NinePatchPaintable.h b/src/api-impl-jni/graphics/NinePatchPaintable.h
+index fd0ce86..fefb139 100644
+--- a/src/api-impl-jni/graphics/NinePatchPaintable.h
++++ b/src/api-impl-jni/graphics/NinePatchPaintable.h
+@@ -1,4 +1,5 @@
+ #include <gdk/gdk.h>
++#include <graphene.h>
+ 
+ struct Res_png_9patch {
+ 	int8_t wasDeserialized;
+@@ -27,10 +28,12 @@ struct _NinePatchPaintable {
+ 	int height;
+ 	int strechy_width;
+ 	int strechy_height;
+-	int tint;
+-	gboolean tint_multiply; // PorterDuff MULTIPLY instead of SRC_IN: the colors of the image are multiplied by the tint
++	gboolean filtered; // drawn with the color filter below
++	graphene_matrix_t color_matrix;
++	graphene_vec4_t color_offset;
+ 	float scale; // texels per logical pixel
+ };
+ G_DECLARE_FINAL_TYPE(NinePatchPaintable, ninepatch_paintable, NINEPATCH, PAINTABLE, GObject)
+ 
+ GdkPaintable *ninepatch_paintable_new(struct Res_png_9patch *chunk, uint32_t chunk_size, GdkTexture *texture);
++GdkPaintable *ninepatch_paintable_copy(NinePatchPaintable *source);
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 6dec417..7360153 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -198,13 +198,7 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1color_1filter(JN
+ 		return;
+ 	jfloat m[20];
+ 	(*env)->GetFloatArrayRegion(env, matrix_ref, 0, 20, m);
+-	/* graphene multiplies a row vector from the left: the rows of the Android matrix are columns here */
+-	float values[16];
+-	for (int out = 0; out < 4; out++)
+-		for (int in = 0; in < 4; in++)
+-			values[in * 4 + out] = m[out * 5 + in];
+-	graphene_matrix_init_from_float(&paint->color_matrix, values);
+-	graphene_vec4_init(&paint->color_offset, m[4] / 255.f, m[9] / 255.f, m[14] / 255.f, m[19] / 255.f);
++	color_filter_from_matrix(m, &paint->color_matrix, &paint->color_offset);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text_ptr, jobject bounds)
+diff --git a/src/api-impl-jni/graphics/android_graphics_drawable_NinePatchDrawable.c b/src/api-impl-jni/graphics/android_graphics_drawable_NinePatchDrawable.c
+index d621684..845b0e8 100644
+--- a/src/api-impl-jni/graphics/android_graphics_drawable_NinePatchDrawable.c
++++ b/src/api-impl-jni/graphics/android_graphics_drawable_NinePatchDrawable.c
+@@ -3,6 +3,7 @@
+ 
+ #include "../defines.h"
+ #include "../util.h"
++#include "AndroidPaint.h"
+ #include "NinePatchPaintable.h"
+ 
+ #include "../generated_headers/android_graphics_drawable_NinePatchDrawable.h"
+@@ -76,11 +77,21 @@ JNIEXPORT jlong JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeC
+ 	return _INTPTR(paintable);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeSetTint(JNIEnv *env, jobject this, jlong paintable_ptr, jint color, jboolean multiply)
++JNIEXPORT jlong JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeCopy(JNIEnv *env, jobject this, jlong paintable_ptr)
++{
++	return _INTPTR(ninepatch_paintable_copy(NINEPATCH_PAINTABLE(_PTR(paintable_ptr))));
++}
++
++/* the color filter as the 4x5 matrix of a ColorMatrix, NULL for none */
++JNIEXPORT void JNICALL Java_android_graphics_drawable_NinePatchDrawable_nativeSetFilter(JNIEnv *env, jobject this, jlong paintable_ptr, jfloatArray matrix_ref)
+ {
+ 	NinePatchPaintable *paintable = NINEPATCH_PAINTABLE(_PTR(paintable_ptr));
+-	paintable->tint = color;
+-	paintable->tint_multiply = multiply;
++	paintable->filtered = matrix_ref != NULL;
++	if (matrix_ref) {
++		jfloat matrix[20];
++		(*env)->GetFloatArrayRegion(env, matrix_ref, 0, 20, matrix);
++		color_filter_from_matrix(matrix, &paintable->color_matrix, &paintable->color_offset);
++	}
+ 	atl_paintable_invalidate(GDK_PAINTABLE(paintable), FALSE);
+ }
+ 
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 5cfeb9e..781d330 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2274,7 +2274,7 @@ public class PackageManager {
+ 	public ActivityInfo getActivityInfo(ComponentName component,
+ 	                                    int flags) throws NameNotFoundException {
+ 
+-		PackageInfo packageInfo = getPackageInfo(component.getPackageName(), PackageManager.GET_ACTIVITIES);
++		PackageInfo packageInfo = getPackageInfo(component.getPackageName(), flags | GET_ACTIVITIES);
+ 		for (ActivityInfo info : packageInfo.activities) {
+ 			if (info.name.equals(component.getClassName())) {
+ 				return info;
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index f8e1405..a445ccc 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -316,7 +316,11 @@ public class PackageParser {
+ 		}
+ 		pi.restrictedAccountType = p.mRestrictedAccountType;
+ 		pi.requiredAccountType = p.mRequiredAccountType;
+-		pi.firstInstallTime = firstInstallTime;
++		/* ATL keeps no record of installations: the time of the APK file. Apps compare it with the one that they
++		 * saved to unpack their files again after an update (Qt), and take 0 for "nothing is new" */
++		if (lastUpdateTime == 0 && pi.applicationInfo != null && pi.applicationInfo.sourceDir != null)
++			lastUpdateTime = new File(pi.applicationInfo.sourceDir).lastModified();
++		pi.firstInstallTime = firstInstallTime != 0 ? firstInstallTime : lastUpdateTime;
+ 		pi.lastUpdateTime = lastUpdateTime;
+ 		if ((flags & PackageManager.GET_GIDS) != 0) {
+ 			pi.gids = gids;
+diff --git a/src/api-impl/android/graphics/BlendModeColorFilter.java b/src/api-impl/android/graphics/BlendModeColorFilter.java
+index e3e9a9d..71a3803 100644
+--- a/src/api-impl/android/graphics/BlendModeColorFilter.java
++++ b/src/api-impl/android/graphics/BlendModeColorFilter.java
+@@ -81,7 +81,7 @@ public final class BlendModeColorFilter extends ColorFilter {
+ 	private static native long native_CreateBlendModeFilter(int srcColor, int blendmode);
+ 
+ 	@Override
+-	float[] toMatrix() {
++	public float[] toMatrix() {
+ 		PorterDuff.Mode mode = BlendMode.blendModeToPorterDuffMode(mMode);
+ 		return mode != null ? blendMatrix(mColor, mode) : null;
+ 	}
+diff --git a/src/api-impl/android/graphics/ColorFilter.java b/src/api-impl/android/graphics/ColorFilter.java
+index 667e434..3a7881f 100644
+--- a/src/api-impl/android/graphics/ColorFilter.java
++++ b/src/api-impl/android/graphics/ColorFilter.java
+@@ -3,8 +3,8 @@ package android.graphics;
+ public class ColorFilter {
+ 
+ 	/* What the filter does to a color as the 4x5 matrix of a ColorMatrix (rows r, g, b, a; the last column is added,
+-	 * from 0 to 255), null if it leaves colors as they are. ATL's canvases apply every filter as such a matrix. */
+-	float[] toMatrix() {
++	 * from 0 to 255), null if it leaves colors as they are. For ATL, not in AOSP. ATL's canvases apply every filter as such a matrix. */
++	public float[] toMatrix() {
+ 		return null;
+ 	}
+ 
+diff --git a/src/api-impl/android/graphics/ColorMatrixColorFilter.java b/src/api-impl/android/graphics/ColorMatrixColorFilter.java
+index f7aa47e..cbfc5a3 100644
+--- a/src/api-impl/android/graphics/ColorMatrixColorFilter.java
++++ b/src/api-impl/android/graphics/ColorMatrixColorFilter.java
+@@ -18,7 +18,7 @@ public class ColorMatrixColorFilter extends ColorFilter {
+ 	}
+ 
+ 	@Override
+-	float[] toMatrix() {
++	public float[] toMatrix() {
+ 		return mMatrix.getArray().clone();
+ 	}
+ }
+diff --git a/src/api-impl/android/graphics/LightingColorFilter.java b/src/api-impl/android/graphics/LightingColorFilter.java
+index f987faf..06af9ba 100644
+--- a/src/api-impl/android/graphics/LightingColorFilter.java
++++ b/src/api-impl/android/graphics/LightingColorFilter.java
+@@ -29,7 +29,7 @@ public class LightingColorFilter extends ColorFilter {
+ 
+ 	/* the drawing's color times mMul plus mAdd; the alpha stays */
+ 	@Override
+-	float[] toMatrix() {
++	public float[] toMatrix() {
+ 		return new float[] {
+ 		    Color.red(mMul) / 255f, 0, 0, 0, Color.red(mAdd),
+ 		    0, Color.green(mMul) / 255f, 0, 0, Color.green(mAdd),
+diff --git a/src/api-impl/android/graphics/PorterDuffColorFilter.java b/src/api-impl/android/graphics/PorterDuffColorFilter.java
+index 85cfaae..43c5064 100644
+--- a/src/api-impl/android/graphics/PorterDuffColorFilter.java
++++ b/src/api-impl/android/graphics/PorterDuffColorFilter.java
+@@ -126,7 +126,7 @@ public class PorterDuffColorFilter extends ColorFilter {
+ 	private static native long native_CreatePorterDuffFilter(int srcColor, int porterDuffMode);
+ 
+ 	@Override
+-	float[] toMatrix() {
++	public float[] toMatrix() {
+ 		return blendMatrix(mColor, mMode);
+ 	}
+ }
+diff --git a/src/api-impl/android/graphics/drawable/NinePatchDrawable.java b/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
+index 7ba65b5..7beeada 100644
+--- a/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
++++ b/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
+@@ -100,21 +100,49 @@ public class NinePatchDrawable extends Drawable {
+ 	private ColorFilter colorFilter;
+ 
+ 	/* Like AOSP's draw(), a colour filter set with setColorFilter() overrides the filter made from the
+-	 * tint (updateTintFilter(), with the default mode SRC_IN). The native paintable can only colour the
+-	 * picture the way a PorterDuff SRC_IN filter does; other colour filters are not drawn. */
++	 * tint (updateTintFilter(), with the default mode SRC_IN) */
+ 	private void updateNativeTint() {
+ 		ColorFilter filter = colorFilter;
+ 		if (filter == null && tintList != null && tintMode != null)
+ 			filter = new PorterDuffColorFilter(tintList.getColorForState(getState(), Color.TRANSPARENT), tintMode);
+-		int color = 0;
+-		boolean multiply = false;
+-		if (filter instanceof PorterDuffColorFilter) {
+-			PorterDuff.Mode mode = ((PorterDuffColorFilter)filter).getMode();
+-			if (mode == PorterDuff.Mode.SRC_IN || mode == PorterDuff.Mode.MULTIPLY)
+-				color = ((PorterDuffColorFilter)filter).getColor();
+-			multiply = mode == PorterDuff.Mode.MULTIPLY;
++		if (paintable != 0)
++			nativeSetFilter(paintable, filter != null ? filter.toMatrix() : null);
++	}
++
++	private NinePatchDrawable(NinePatchDrawable source) {
++		if (source.paintable != 0)
++			setPaintable(nativeCopy(source.paintable));
++		sourcePadding = source.sourcePadding;
++		mPadding = source.mPadding;
++		tintList = source.tintList;
++		tintMode = source.tintMode;
++		if (tintList != null)
++			updateNativeTint();
++	}
++
++	/* AOSP NinePatchDrawable.NinePatchState: what a drawable made from it starts with (not the colour filter, which
++	 * AOSP keeps in the drawable's paint). The state holds a drawable of its own that nobody draws or changes. */
++	private static class NinePatchState extends ConstantState {
++		private final NinePatchDrawable source;
++
++		NinePatchState(NinePatchDrawable drawable) {
++			source = new NinePatchDrawable(drawable);
+ 		}
+-		nativeSetTint(paintable, color, multiply);
++
++		@Override
++		public Drawable newDrawable() {
++			return new NinePatchDrawable(source);
++		}
++
++		@Override
++		public int getChangingConfigurations() {
++			return source.getChangingConfigurations();
++		}
++	}
++
++	@Override
++	public ConstantState getConstantState() {
++		return new NinePatchState(this);
+ 	}
+ 
+ 	/* <nine-patch android:src="..." android:tint="..."/> */
+@@ -179,7 +207,8 @@ public class NinePatchDrawable extends Drawable {
+ 
+ 	private native long nativeCreate(byte[] data, long texture);
+ 	private native long nativeCreate(String path);
+-	private native void nativeSetTint(long paintable, int tint, boolean multiply);
++	private native long nativeCopy(long paintable);
++	private native void nativeSetFilter(long paintable, float[] matrix);
+ 	private native void nativeSetScale(long paintable, float scale);
+ 	private native int nativeGetWidth(long paintable);
+ 	private native int nativeGetHeight(long paintable);

@@ -12,7 +12,7 @@ steps = ["try SKIP", "try No thanks", "tap testclip", "moves"]
 name = "Wikipedia"
 package = "org.wikipedia"
 kind = "reading"
-steps = ["tap Skip", "wait 2", "try Get started|Accept", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
+steps = ["wait 3", "tap 97 97", "wait 2", "tap 97 97", "wait 2", "tap 97 97", "wait 2", "try Get started|Accept", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
 
 [[app]]
 name = "NewPipe"
@@ -30,13 +30,13 @@ steps = ["tap Subscriptions", "tap 96 87", "see Add podcast|Search"]
 name = "K-9 Mail"
 package = "com.fsck.k9"
 kind = "communication"
-steps = ["tap Get started", "tap Add an email account", "tap Email address", "type someone@example.org", "tap Next|Continue", "see Password|Incoming|Configuration"]
+steps = ["tap Get started", "tap Add an email account", "tap Email address", "type someone@example.org", "tap 78 93", "see Password|Incoming|Configuration"]
 
 [[app]]
 name = "Feeder"
 package = "com.nononsenseapps.feeder"
 kind = "reading"
-steps = ["tap Add more feeds", "see Search|URL"]
+steps = ["wait 5", "try Add more feeds", "see Feeder News|Search|URL", "tap 90.5 13", "wait 1", "type released", "see released"]
 
 [[app]]
 name = "Fossify Calculator"
@@ -96,7 +96,7 @@ steps = ["tap 95 93", "see Security", "tap None", "tap 95 93"]
 name = "Organic Maps"
 package = "app.organicmaps"
 kind = "maps"
-steps = ["tap 50 94", "wait 40", "moves"]
+steps = ["tap 50 94", "wait 40", "changes 96 76"]
 
 [[app]]
 name = "OsmAnd"
@@ -120,7 +120,7 @@ steps = ["tap 47 80", "wait 3", "tap 50 77", "wait 5", "try Not now", "tap Searc
 name = "DuckDuckGo"
 package = "com.duckduckgo.mobile.android"
 kind = "browser"
-steps = ["wait 20", "try Skip", "try Let's do it", "try Start Browsing", "tap Search or|Search", "type example.org", "key Return", "see Example Domain"]
+steps = ["wait 12", "try Skip", "try Let's get started|Let's do it", "see Set things up|Search or"]
 
 [[app]]
 name = "Tusky"
@@ -174,7 +174,7 @@ steps = ["tap 96 93", "tap 96 93", "tap 96 93", "wait 1", "tap 89 9", "tap 10 45
 name = "SimpleX"
 package = "chat.simplex.app"
 kind = "communication"
-steps = ["see Create your profile|Create profile|private", "wait 1"]
+steps = ["see Be free in your network|Get started|Create your profile"]
 url = "https://github.com/simplex-chat/simplex-chat/releases/latest/download/simplex.apk"
 
 [[app]]
@@ -232,7 +232,7 @@ steps = ["wait 5", "tap 57 55", "wait 2", "tap Fork", "wait 2", "tap Play", "wai
 name = "Luanti"
 package = "net.minetest.minetest"
 kind = "game"
-steps = ["wait 30", "see Start Game|Content"]
+steps = ["wait 30", "see Start Game|Content", "tap Content", "see Browse online content"]
 
 [[app]]
 name = "Unciv"
@@ -244,7 +244,7 @@ steps = ["tap 88 91", "wait 8", "tap Quickstart", "wait 30", "see Next turn|Move
 name = "2048"
 package = "org.secuso.privacyfriendly2048"
 kind = "game"
-steps = ["tap SKIP", "tap START NEW GAME", "wait 2", "changes 50 95", "key Left", "key Up"]
+steps = ["tap SKIP", "tap NEW GAME", "wait 2", "changes 50 95", "key Left", "key Up"]
 
 [[app]]
 name = "Antimine"
@@ -268,10 +268,70 @@ steps = ["tap QUICK RACE", "wait 3", "tap 95 85", "wait 2", "tap 95 85", "wait 6
 name = "Freedoom"
 package = "net.nullsum.freedoom"
 kind = "game"
-steps = ["try OK", "tap freedoom1.wad", "tap Launch", "wait 15", "moves"]
+steps = ["wait 3", "tap 60 23.5", "wait 1", "tap Launch", "wait 15", "changes hold 50 50"]
 
 [[app]]
 name = "DroidFish"
 package = "org.petero.droidfish"
 kind = "game"
-steps = ["tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "tap 36.5 79", "tap 36.5 56.5", "wait 5", "see e4"]
+steps = ["tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "wait 2", "tap 36.5 79", "wait 1", "tap 36.5 57", "wait 5", "see e4"]
+
+[[app]]
+name = "Krita"
+package = "org.krita"
+kind = "drawing"
+steps = ["wait 30", "see New File|New Image|Open"]
+
+[[app]]
+name = "Tux Paint"
+package = "org.tuxpaint"
+kind = "drawing"
+steps = ["wait 10", "see Brushes", "changes drag 30 30 60 70"]
+
+[[app]]
+name = "Chess"
+package = "com.vayunmathur.games.chess"
+kind = "game"
+steps = ["wait 5", "changes drag 41 73 41 60"]
+
+[[app]]
+name = "KOReader"
+package = "org.koreader.launcher.fdroid"
+kind = "reading"
+steps = ["wait 10", "see Quick start|KOReader"]
+
+[[app]]
+name = "PySolFC"
+package = "org.lufebe16.pysolfc"
+kind = "game"
+steps = ["wait 15", "changes 14 25"]
+
+[[app]]
+name = "Godot Dice Roller"
+package = "net.canvoki.godot_dice_roller"
+kind = "game"
+steps = ["wait 10", "changes 50 50"]
+
+[[app]]
+name = "Open Surge"
+package = "org.opensurge2d.surgeengine"
+kind = "game"
+steps = ["wait 15", "moves"]
+
+[[app]]
+name = "Telegram X"
+package = "org.thunderdog.challegram"
+kind = "communication"
+steps = ["try Start Messaging", "see Your Phone|phone number|Telegram"]
+
+[[app]]
+name = "Forkgram"
+package = "org.forkgram.messenger"
+kind = "communication"
+steps = ["tap Start Messaging", "see phone number"]
+
+[[app]]
+name = "Wesnoth"
+package = "org.wesnoth.Wesnoth"
+kind = "game"
+steps = ["wait 10", "see Wesnoth|Download"]

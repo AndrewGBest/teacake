@@ -1,0 +1,773 @@
+From 5302f6d2856885be9efbf10f2714d8e73f5a8061 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 07:19:26 +0000
+Subject: [PATCH] Translate what differs between bionic's and glibc's constants
+ and structures, and look for libraries in DT_RUNPATH
+
+regex, termios, langinfo, pathconf, fnmatch, glob, netdb and posix_spawn: glibc read bionic's flags as its own and
+wrote past bionic's smaller structures. Termux's shell, dpkg and apt run with it.
+---
+ libc/libc-abi.c               | 460 ++++++++++++++++++++++++++++++++++
+ libc/libc-musl.c              |  10 +-
+ libc/libc.c                   |   8 +-
+ linker/linker.c               |  51 +++-
+ main_executable/bionic_exec.c |   8 +
+ main_executable/liblog.c      |  78 ++++++
+ meson.build                   |   5 +-
+ 7 files changed, 612 insertions(+), 8 deletions(-)
+ create mode 100644 libc/libc-abi.c
+ create mode 100644 main_executable/liblog.c
+
+diff --git a/libc/libc-abi.c b/libc/libc-abi.c
+new file mode 100644
+index 0000000..3fcb799
+--- /dev/null
++++ b/libc/libc-abi.c
+@@ -0,0 +1,460 @@
++/*
++ * Functions whose constants or structures differ between bionic and glibc: an app passes bionic's (the values here
++ * are those of the NDK's headers), glibc would misread them, or write past the end of a smaller structure.
++ */
++#include <errno.h>
++#include <fnmatch.h>
++#include <glob.h>
++#include <langinfo.h>
++#include <locale.h>
++#include <netdb.h>
++#include <pty.h>
++#include <regex.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <termios.h>
++#include <unistd.h>
++
++#define COUNT(array) (sizeof(array) / sizeof(*(array)))
++
++/* ---- regex.h ---- */
++
++#define BIONIC_REG_EXTENDED 0001
++#define BIONIC_REG_ICASE    0002
++#define BIONIC_REG_NOSUB    0004
++#define BIONIC_REG_NEWLINE  0010
++#define BIONIC_REG_STARTEND 00004
++
++typedef struct {
++	int re_magic;
++	size_t re_nsub;
++	const char *re_endp;
++	regex_t *re_g; /* bionic's own part, "none of your business" */
++} bionic_regex_t;
++
++typedef struct {
++	ssize_t rm_so;
++	ssize_t rm_eo;
++} bionic_regmatch_t;
++
++/* the error codes are the same */
++int bionic_regcomp(bionic_regex_t *regex, const char *pattern, int flags)
++{
++	memset(regex, 0, sizeof(*regex));
++	regex_t *real = calloc(1, sizeof(*real));
++	if (!real)
++		return REG_ESPACE;
++	int result = regcomp(real, pattern, (flags & BIONIC_REG_EXTENDED ? REG_EXTENDED : 0) | (flags & BIONIC_REG_ICASE ? REG_ICASE : 0) |
++	                                        (flags & BIONIC_REG_NOSUB ? REG_NOSUB : 0) | (flags & BIONIC_REG_NEWLINE ? REG_NEWLINE : 0));
++	if (result) {
++		free(real);
++		return result;
++	}
++	regex->re_nsub = real->re_nsub;
++	regex->re_g = real;
++	return 0;
++}
++
++int bionic_regexec(const bionic_regex_t *regex, const char *text, size_t count, bionic_regmatch_t matches[], int flags)
++{
++	if (!regex->re_g)
++		return REG_BADPAT;
++	regmatch_t few[16];
++	size_t room = count ? count : 1;
++	regmatch_t *real = room <= COUNT(few) ? few : malloc(room * sizeof(*real));
++	if (!real)
++		return REG_ESPACE;
++	if (flags & BIONIC_REG_STARTEND) {
++		real[0].rm_so = matches[0].rm_so;
++		real[0].rm_eo = matches[0].rm_eo;
++	}
++	/* REG_NOTBOL, REG_NOTEOL and REG_STARTEND are the same */
++	int result = regexec(regex->re_g, text, count, real, flags);
++	if (!result && matches) {
++		for (size_t i = 0; i < count; i++) {
++			matches[i].rm_so = real[i].rm_so;
++			matches[i].rm_eo = real[i].rm_eo;
++		}
++	}
++	if (real != few)
++		free(real);
++	return result;
++}
++
++size_t bionic_regerror(int error, const bionic_regex_t *regex, char *text, size_t size)
++{
++	return regerror(error, regex ? regex->re_g : NULL, text, size);
++}
++
++void bionic_regfree(bionic_regex_t *regex)
++{
++	if (!regex->re_g)
++		return;
++	regfree(regex->re_g);
++	free(regex->re_g);
++	regex->re_g = NULL;
++}
++
++/* ---- termios.h: bionic's structure is the kernel's, glibc's is longer ---- */
++
++struct bionic_termios {
++	tcflag_t c_iflag, c_oflag, c_cflag, c_lflag;
++	cc_t c_line;
++	cc_t c_cc[19];
++};
++
++#define BIONIC_CBAUD 0010017
++
++int bionic_tcgetattr(int fd, struct bionic_termios *attributes)
++{
++	return ioctl(fd, TCGETS, attributes);
++}
++
++int bionic_tcsetattr(int fd, int actions, const struct bionic_termios *attributes)
++{
++	if (actions < TCSANOW || actions > TCSAFLUSH) {
++		errno = EINVAL;
++		return -1;
++	}
++	return ioctl(fd, TCSETS + actions, attributes);
++}
++
++void bionic_cfmakeraw(struct bionic_termios *attributes)
++{
++	attributes->c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
++	attributes->c_oflag &= ~OPOST;
++	attributes->c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
++	attributes->c_cflag &= ~(CSIZE | PARENB);
++	attributes->c_cflag |= CS8;
++	attributes->c_cc[VMIN] = 1;
++	attributes->c_cc[VTIME] = 0;
++}
++
++speed_t bionic_cfgetispeed(const struct bionic_termios *attributes)
++{
++	return attributes->c_cflag & BIONIC_CBAUD;
++}
++
++speed_t bionic_cfgetospeed(const struct bionic_termios *attributes)
++{
++	return attributes->c_cflag & BIONIC_CBAUD;
++}
++
++int bionic_cfsetspeed(struct bionic_termios *attributes, speed_t speed)
++{
++	if (speed & ~BIONIC_CBAUD) {
++		errno = EINVAL;
++		return -1;
++	}
++	attributes->c_cflag = (attributes->c_cflag & ~BIONIC_CBAUD) | speed;
++	return 0;
++}
++
++int bionic_cfsetispeed(struct bionic_termios *attributes, speed_t speed)
++{
++	return bionic_cfsetspeed(attributes, speed);
++}
++
++int bionic_cfsetospeed(struct bionic_termios *attributes, speed_t speed)
++{
++	return bionic_cfsetspeed(attributes, speed);
++}
++
++int bionic_openpty(int *master, int *slave, char *name, const struct bionic_termios *attributes, const struct winsize *size)
++{
++	int result = openpty(master, slave, name, NULL, size);
++	if (!result && attributes)
++		bionic_tcsetattr(*slave, TCSANOW, attributes);
++	return result;
++}
++
++int bionic_forkpty(int *master, char *name, const struct bionic_termios *attributes, const struct winsize *size)
++{
++	int pid = forkpty(master, name, NULL, size);
++	if (!pid && attributes)
++		bionic_tcsetattr(0, TCSANOW, attributes);
++	return pid;
++}
++
++/* ---- langinfo.h ---- */
++
++static nl_item langinfo_item(nl_item item)
++{
++	static const nl_item others[] = {
++		[1] = CODESET, [2] = D_T_FMT, [3] = D_FMT, [4] = T_FMT, [5] = T_FMT_AMPM, [6] = AM_STR, [7] = PM_STR,
++		[46] = ERA, [47] = ERA_D_FMT, [48] = ERA_D_T_FMT, [49] = ERA_T_FMT, [50] = ALT_DIGITS, [51] = RADIXCHAR,
++		[52] = THOUSEP, [53] = YESEXPR, [54] = NOEXPR, [55] = CRNCYSTR,
++	};
++	if (item >= 8 && item <= 14)
++		return DAY_1 + item - 8;
++	if (item >= 15 && item <= 21)
++		return ABDAY_1 + item - 15;
++	if (item >= 22 && item <= 33)
++		return MON_1 + item - 22;
++	if (item >= 34 && item <= 45)
++		return ABMON_1 + item - 34;
++	return item > 0 && item < (nl_item)COUNT(others) ? others[item] : -1;
++}
++
++char *bionic_nl_langinfo(nl_item item)
++{
++	return nl_langinfo(langinfo_item(item));
++}
++
++char *bionic_nl_langinfo_l(nl_item item, locale_t locale)
++{
++	return nl_langinfo_l(langinfo_item(item), locale);
++}
++
++/* ---- pathconf() ---- */
++
++static int pathconf_name(int name)
++{
++	static const int names[] = {
++		_PC_FILESIZEBITS, _PC_LINK_MAX, _PC_MAX_CANON, _PC_MAX_INPUT, _PC_NAME_MAX, _PC_PATH_MAX, _PC_PIPE_BUF, _PC_2_SYMLINKS,
++		_PC_ALLOC_SIZE_MIN, _PC_REC_INCR_XFER_SIZE, _PC_REC_MAX_XFER_SIZE, _PC_REC_MIN_XFER_SIZE, _PC_REC_XFER_ALIGN,
++		_PC_SYMLINK_MAX, _PC_CHOWN_RESTRICTED, _PC_NO_TRUNC, _PC_VDISABLE, _PC_ASYNC_IO, _PC_PRIO_IO, _PC_SYNC_IO,
++	};
++	return name >= 0 && name < (int)COUNT(names) ? names[name] : -1;
++}
++
++long bionic_pathconf(const char *path, int name)
++{
++	return pathconf(path, pathconf_name(name));
++}
++
++long bionic_fpathconf(int fd, int name)
++{
++	return fpathconf(fd, pathconf_name(name));
++}
++
++/* ---- fnmatch.h: FNM_NOESCAPE and FNM_PATHNAME are the other way round ---- */
++
++int bionic_fnmatch(const char *pattern, const char *text, int flags)
++{
++	return fnmatch(pattern, text, (flags & ~3) | (flags & 1 ? FNM_NOESCAPE : 0) | (flags & 2 ? FNM_PATHNAME : 0));
++}
++
++/* ---- glob.h ---- */
++
++typedef struct {
++	size_t gl_pathc;
++	size_t gl_matchc;
++	size_t gl_offs;
++	int gl_flags;
++	char **gl_pathv;
++	int (*gl_errfunc)(const char *, int);
++	void (*gl_closedir)(void *);
++	struct dirent *(*gl_readdir)(void *);
++	void *(*gl_opendir)(const char *);
++	int (*gl_lstat)(const char *, struct stat *);
++	int (*gl_stat)(const char *, struct stat *);
++} bionic_glob_t;
++
++#define BIONIC_GLOB_APPEND     0x0001
++#define BIONIC_GLOB_DOOFFS     0x0002
++#define BIONIC_GLOB_ALTDIRFUNC 0x0040
++#define BIONIC_GLOB_MAGCHAR    0x0100
++
++int bionic_glob(const char *pattern, int flags, int (*error)(const char *, int), bionic_glob_t *result)
++{
++	static const struct {
++		int bionic, real;
++	} options[] = {
++		{BIONIC_GLOB_APPEND, GLOB_APPEND}, {BIONIC_GLOB_DOOFFS, GLOB_DOOFFS}, {0x0004, GLOB_ERR}, {0x0008, GLOB_MARK},
++		{0x0010, GLOB_NOCHECK}, {0x0020, GLOB_NOSORT}, {0x2000, GLOB_NOESCAPE}, {BIONIC_GLOB_ALTDIRFUNC, GLOB_ALTDIRFUNC},
++		{0x0080, GLOB_BRACE}, {0x0200, GLOB_NOMAGIC}, {0x0800, GLOB_TILDE},
++	};
++	glob_t real = {0};
++	int real_flags = 0;
++	for (size_t i = 0; i < COUNT(options); i++)
++		if (flags & options[i].bionic)
++			real_flags |= options[i].real;
++	size_t before = 0;
++	if (flags & BIONIC_GLOB_APPEND) {
++		before = result->gl_pathc;
++		real.gl_pathc = result->gl_pathc;
++		real.gl_pathv = result->gl_pathv;
++	}
++	if (flags & BIONIC_GLOB_DOOFFS)
++		real.gl_offs = result->gl_offs;
++	if (flags & BIONIC_GLOB_ALTDIRFUNC) {
++		real.gl_closedir = result->gl_closedir;
++		real.gl_readdir = (void *)result->gl_readdir;
++		real.gl_opendir = result->gl_opendir;
++		real.gl_lstat = (void *)result->gl_lstat;
++		real.gl_stat = (void *)result->gl_stat;
++	}
++	int status = glob(pattern, real_flags, error, &real);
++	result->gl_pathc = real.gl_pathc;
++	result->gl_matchc = real.gl_pathc - before;
++	result->gl_offs = flags & BIONIC_GLOB_DOOFFS ? result->gl_offs : 0;
++	result->gl_flags = flags | (real.gl_flags & GLOB_MAGCHAR ? BIONIC_GLOB_MAGCHAR : 0);
++	result->gl_pathv = real.gl_pathv;
++	result->gl_errfunc = error;
++	return status == GLOB_NOSPACE ? -1 : status == GLOB_ABORTED ? -2 : status == GLOB_NOMATCH ? -3 : status;
++}
++
++void bionic_globfree(bionic_glob_t *result)
++{
++	glob_t real = {.gl_pathc = result->gl_pathc, .gl_pathv = result->gl_pathv, .gl_offs = result->gl_offs};
++	if (result->gl_pathv)
++		globfree(&real);
++	result->gl_pathv = NULL;
++	result->gl_pathc = 0;
++}
++
++/* ---- netdb.h ---- */
++
++static const struct {
++	int bionic, real;
++} address_errors[] = {
++	{1, EAI_ADDRFAMILY}, {2, EAI_AGAIN}, {3, EAI_BADFLAGS}, {4, EAI_FAIL}, {5, EAI_FAMILY}, {6, EAI_MEMORY}, {7, EAI_NODATA},
++	{8, EAI_NONAME}, {9, EAI_SERVICE}, {10, EAI_SOCKTYPE}, {11, EAI_SYSTEM}, {14, EAI_OVERFLOW},
++};
++
++int bionic_address_error(int real)
++{
++	if (!real)
++		return 0;
++	for (size_t i = 0; i < COUNT(address_errors); i++)
++		if (address_errors[i].real == real)
++			return address_errors[i].bionic;
++	return 4;
++}
++
++const char *bionic_gai_strerror(int error)
++{
++	for (size_t i = 0; i < COUNT(address_errors); i++)
++		if (address_errors[i].bionic == error)
++			return gai_strerror(address_errors[i].real);
++	return error ? "Unknown error" : "Success";
++}
++
++int bionic_getnameinfo(const struct sockaddr *address, socklen_t length, char *host, size_t host_size, char *service, size_t service_size, int flags)
++{
++	int real = (flags & 0x01 ? NI_NOFQDN : 0) | (flags & 0x02 ? NI_NUMERICHOST : 0) | (flags & 0x04 ? NI_NAMEREQD : 0) |
++	           (flags & 0x08 ? NI_NUMERICSERV : 0) | (flags & 0x10 ? NI_DGRAM : 0);
++	return bionic_address_error(getnameinfo(address, length, host, host_size, service, service_size, real));
++}
++
++/* ---- spawn.h: bionic's types are pointers, glibc's are structures; the flags are the same ---- */
++
++int bionic_posix_spawnattr_init(posix_spawnattr_t **attributes)
++{
++	*attributes = malloc(sizeof(**attributes));
++	return *attributes ? posix_spawnattr_init(*attributes) : ENOMEM;
++}
++
++int bionic_posix_spawnattr_destroy(posix_spawnattr_t **attributes)
++{
++	posix_spawnattr_destroy(*attributes);
++	free(*attributes);
++	*attributes = NULL;
++	return 0;
++}
++
++int bionic_posix_spawn_file_actions_init(posix_spawn_file_actions_t **actions)
++{
++	*actions = malloc(sizeof(**actions));
++	return *actions ? posix_spawn_file_actions_init(*actions) : ENOMEM;
++}
++
++int bionic_posix_spawn_file_actions_destroy(posix_spawn_file_actions_t **actions)
++{
++	posix_spawn_file_actions_destroy(*actions);
++	free(*actions);
++	*actions = NULL;
++	return 0;
++}
++
++#define ATTRIBUTE(name, type) \
++	int bionic_posix_spawnattr_set##name(posix_spawnattr_t **attributes, type value) \
++	{ \
++		return posix_spawnattr_set##name(*attributes, value); \
++	}
++#define ATTRIBUTE_READ(name, type) \
++	int bionic_posix_spawnattr_get##name(posix_spawnattr_t *const *attributes, type *value) \
++	{ \
++		return posix_spawnattr_get##name(*attributes, value); \
++	}
++
++ATTRIBUTE(pgroup, pid_t)
++ATTRIBUTE_READ(pgroup, pid_t)
++ATTRIBUTE_READ(flags, short)
++ATTRIBUTE(schedparam, const struct sched_param *)
++ATTRIBUTE_READ(schedparam, struct sched_param)
++ATTRIBUTE(schedpolicy, int)
++ATTRIBUTE_READ(schedpolicy, int)
++
++int bionic_posix_spawnattr_setflags(posix_spawnattr_t **attributes, short flags)
++{
++	return posix_spawnattr_setflags(*attributes, flags & 0xff); /* without POSIX_SPAWN_CLOEXEC_DEFAULT */
++}
++
++/* bionic's sigset_t is the kernel's (the first word of glibc's) on 64-bit processors, sigset64_t on all */
++#define KERNEL_SIGNALS 8
++
++#define SIGNAL_ATTRIBUTE(function, name) \
++	int bionic_posix_spawnattr_set##function(posix_spawnattr_t **attributes, const void *signals) \
++	{ \
++		sigset_t real; \
++		sigemptyset(&real); \
++		memcpy(&real, signals, KERNEL_SIGNALS); \
++		return posix_spawnattr_set##name(*attributes, &real); \
++	} \
++	int bionic_posix_spawnattr_get##function(posix_spawnattr_t *const *attributes, void *signals) \
++	{ \
++		sigset_t real; \
++		int result = posix_spawnattr_get##name(*attributes, &real); \
++		memcpy(signals, &real, KERNEL_SIGNALS); \
++		return result; \
++	}
++
++#ifdef __LP64__
++SIGNAL_ATTRIBUTE(sigmask, sigmask)
++SIGNAL_ATTRIBUTE(sigdefault, sigdefault)
++#endif
++SIGNAL_ATTRIBUTE(sigmask64, sigmask)
++SIGNAL_ATTRIBUTE(sigdefault64, sigdefault)
++
++int bionic_posix_spawn_file_actions_addopen(posix_spawn_file_actions_t **actions, int fd, const char *path, int flags, mode_t mode)
++{
++	return posix_spawn_file_actions_addopen(*actions, fd, path, flags, mode);
++}
++
++int bionic_posix_spawn_file_actions_addclose(posix_spawn_file_actions_t **actions, int fd)
++{
++	return posix_spawn_file_actions_addclose(*actions, fd);
++}
++
++int bionic_posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t **actions, int fd, int new_fd)
++{
++	return posix_spawn_file_actions_adddup2(*actions, fd, new_fd);
++}
++
++int bionic_posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t **actions, const char *path)
++{
++	return posix_spawn_file_actions_addchdir_np(*actions, path);
++}
++
++int bionic_posix_spawn_file_actions_addfchdir_np(posix_spawn_file_actions_t **actions, int fd)
++{
++	return posix_spawn_file_actions_addfchdir_np(*actions, fd);
++}
++
++int bionic_posix_spawn(pid_t *pid, const char *path, posix_spawn_file_actions_t *const *actions, posix_spawnattr_t *const *attributes,
++                       char *const argv[], char *const envp[])
++{
++	return posix_spawn(pid, path, actions ? *actions : NULL, attributes ? *attributes : NULL, argv, envp);
++}
++
++int bionic_posix_spawnp(pid_t *pid, const char *file, posix_spawn_file_actions_t *const *actions, posix_spawnattr_t *const *attributes,
++                        char *const argv[], char *const envp[])
++{
++	return posix_spawnp(pid, file, actions ? *actions : NULL, attributes ? *attributes : NULL, argv, envp);
++}
+diff --git a/libc/libc-musl.c b/libc/libc-musl.c
+index dea8f14..f3d9d6c 100644
+--- a/libc/libc-musl.c
++++ b/libc/libc-musl.c
+@@ -196,9 +196,10 @@ int bionic_lio_listio64(int mode, struct aiocb *const list[], int nent, struct s
+ 	return lio_listio(mode, list, nent, sig);
+ }
+ 
+-void bionic_globfree64(glob_t *pglob)
++void bionic_globfree(void *pglob);
++void bionic_globfree64(void *pglob)
+ {
+-	globfree(pglob);
++	bionic_globfree(pglob);
+ }
+ 
+ off_t bionic_lseek64(int filedes, off_t offset, int whence)
+@@ -302,9 +303,10 @@ FILE * bionic_tmpfile64(void)
+ 	return tmpfile();
+ }
+ 
+-int bionic_glob64(const char *pattern, int flags, int(*errfunc)(const char *, int), glob_t *vector_ptr)
++int bionic_glob(const char *pattern, int flags, int (*errfunc)(const char *, int), void *vector_ptr);
++int bionic_glob64(const char *pattern, int flags, int (*errfunc)(const char *, int), void *vector_ptr)
+ {
+-	return glob(pattern, flags, errfunc, vector_ptr);
++	return bionic_glob(pattern, flags, errfunc, vector_ptr);
+ }
+ 
+ int bionic_aio_fsync64(int op, struct aiocb *aiocbp)
+diff --git a/libc/libc.c b/libc/libc.c
+index 1cf2774..0f6e55a 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -444,6 +444,8 @@ struct bionic_addrinfo {
+ 	struct bionic_addrinfo *ai_next;    /* next structure in linked list */
+ };
+ 
++int bionic_address_error(int real); /* libc-abi.c */
++
+ int bionic_getaddrinfo(const char *hostname, const char *servname, const struct bionic_addrinfo *bionic_hints, struct bionic_addrinfo **res)
+ {
+ 	struct addrinfo hints;
+@@ -451,6 +453,10 @@ int bionic_getaddrinfo(const char *hostname, const char *servname, const struct
+ 		memcpy(&hints, bionic_hints, sizeof(hints));
+ 		hints.ai_canonname = bionic_hints->ai_canonname;
+ 		hints.ai_addr = bionic_hints->ai_addr;
++		/* AI_PASSIVE, AI_CANONNAME and AI_NUMERICHOST are the same */
++		int flags = bionic_hints->ai_flags;
++		hints.ai_flags = (flags & 0x7) | (flags & 0x8 ? AI_NUMERICSERV : 0) | (flags & 0x100 ? AI_ALL : 0) |
++		                 (flags & 0x400 ? AI_ADDRCONFIG : 0) | (flags & 0x800 ? AI_V4MAPPED : 0);
+ 	}
+ 	int result = getaddrinfo(hostname, servname, bionic_hints ? &hints : NULL, (struct addrinfo **)res);
+ 
+@@ -464,7 +470,7 @@ int bionic_getaddrinfo(const char *hostname, const char *servname, const struct
+ 			it = it->ai_next;
+ 		}
+ 	}
+-	return result;
++	return bionic_address_error(result);
+ }
+ 
+ /* bionic's resolver entry points with a network (netid/mark or a net context): there is only the
+diff --git a/linker/linker.c b/linker/linker.c
+index f8f14a7..09fb2bc 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1001,6 +1001,39 @@ static char *apkenv_realpath_dir(const char *dir)
+ 	return ret;
+ }
+ 
++/* the library or program whose DT_NEEDED libraries are being loaded, and its DT_RUNPATH */
++static soinfo *apkenv_runpath_si = NULL;
++static const char *apkenv_runpath = NULL;
++
++/* bionic's soinfo::set_dt_runpath(): the folders of DT_RUNPATH, separated by ":", where $ORIGIN is that of the
++ * library itself. Termux's programs find theirs with it. */
++static int apkenv_open_library_in_runpath(const char *name, char *fullpath, off_t *file_offset, off_t *file_size)
++{
++	if (!apkenv_runpath || strchr(name, '/'))
++		return -1;
++	for (const char *start = apkenv_runpath; *start; ) {
++		const char *end = strchrnul(start, ':');
++		const char *rest = start;
++		const char *origin = "";
++		int origin_length = 0;
++		if (!strncmp(start, "$ORIGIN", 7) || !strncmp(start, "${ORIGIN}", 9)) {
++			const char *slash = strrchr(apkenv_runpath_si->fullpath, '/');
++			origin = slash ? apkenv_runpath_si->fullpath : ".";
++			origin_length = slash ? slash - apkenv_runpath_si->fullpath : 1;
++			rest += start[1] == '{' ? 9 : 7;
++		}
++		char buf[512];
++		int n = snprintf(buf, sizeof(buf), "%.*s%.*s/%s", origin_length, origin, (int)(end - rest), rest, name);
++		int fd;
++		if (end > start && n < (int)sizeof(buf) && (fd = apkenv_open_library_at_path(buf, file_offset, file_size)) >= 0) {
++			strcpy(fullpath, buf);
++			return fd;
++		}
++		start = *end ? end + 1 : end;
++	}
++	return -1;
++}
++
+ static int apkenv_open_library(const char *name, char *fullpath, off_t *file_offset, off_t *file_size)
+ {
+ 	int fd;
+@@ -1071,6 +1104,9 @@ static int apkenv_open_library(const char *name, char *fullpath, off_t *file_off
+ 
+ 	free(path_normalized_name);
+ 
++	if ((fd = apkenv_open_library_in_runpath(name, fullpath, file_offset, file_size)) >= 0)
++		return fd;
++
+ 	for (path = apkenv_sopaths; *path; path++) {
+ 		n = format_buffer(buf, sizeof(buf), "%s/%s", *path, name);
+ 		if (n < 0 || n >= (int)sizeof(buf)) {
+@@ -1104,7 +1140,7 @@ apkenv_is_prelinked(int fd, const char *name, off_t file_end)
+ 	}
+ 
+ 	if (strncmp(info.tag, "PRE ", 4)) {
+-		WARN("`%s` is not a prelinked library\n", name);
++		DEBUG("`%s` is not a prelinked library\n", name);
+ 		return 0;
+ 	}
+ 
+@@ -2257,7 +2293,7 @@ static int apkenv_reloc_library(soinfo *si, REL_TYPE *rel, size_t count)
+ 				// normal symbol
+ 			} else if ((sym_addr = (uintptr_t)apkenv_global_dlsym(sym_name))) {
+ 				if (strstr(sym_name, "pthread_"))
+-					fprintf(stderr, "symbol may need to be wrapped: %s\n", sym_name);
++					DEBUG("symbol may need to be wrapped: %s\n", sym_name);
+ 				LINKER_DEBUG_PRINTF("%s hooked symbol %s to %p\n", si->name, sym_name, (void *)sym_addr);
+ 			} else if (!sym_addr && !strncmp(sym_name, "gl", 2)) {
+ 				LINKER_DEBUG_PRINTF("=======================================\n");
+@@ -3231,12 +3267,23 @@ static int apkenv_link_image(soinfo *si, /*unused...?*/ unsigned wr_offset)
+ 		}
+ 	}
+ 
++	const char *runpath = NULL;
++	for (ElfW(Dyn) *d = si->dynamic; d->d_tag != DT_NULL; d++)
++		if (d->d_tag == DT_RUNPATH)
++			runpath = si->strtab + d->d_un.d_val;
++
+ 	for (ElfW(Dyn) *d = si->dynamic; d->d_tag != DT_NULL; d++) {
+ 		if (d->d_tag == DT_NEEDED) {
+ 			DEBUG("%5d %s needs %s\n", apkenv_pid, si->name, si->strtab + d->d_un.d_val);
+ 			soinfo *lsi = NULL;
++			soinfo *outer_si = apkenv_runpath_si;
++			const char *outer_runpath = apkenv_runpath;
++			apkenv_runpath_si = si;
++			apkenv_runpath = runpath;
+ 			// if (get_builtin_lib_handle(si->strtab + d->d_un.d_val) == NULL)
+ 			lsi = apkenv_find_library(si->strtab + d->d_un.d_val, true, RTLD_NOW, NULL);
++			apkenv_runpath_si = outer_si;
++			apkenv_runpath = outer_runpath;
+ 			if (lsi == 0) {
+ 				/**
+ 				 * XXX Dirty Hack Alarm --thp XXX
+diff --git a/main_executable/bionic_exec.c b/main_executable/bionic_exec.c
+index 3d4dace..9aa3c17 100644
+--- a/main_executable/bionic_exec.c
++++ b/main_executable/bionic_exec.c
+@@ -84,6 +84,14 @@ int main(int argc, char **argv)
+ 	}
+ 	uintptr_t entry = search.base + header.e_entry;
+ 
++#ifdef __GLIBC__
++	/* Programs with gnulib (coreutils) look into bionic's FILE for the characters they have read ahead of stdin, and
++	 * follow the pointer to its extension there. That is _IO_save_end in glibc's, which it uses only while characters
++	 * are pushed back; no extension reads as no such characters. */
++	static long no_extension[16];
++	stdin->_IO_save_end = (char *)no_extension;
++#endif
++
+ 	/* what the kernel leaves at the stack pointer: argc, argv, envp and the auxiliary vector */
+ 	int envc = 0, auxc = 0;
+ 	while (environ[envc])
+diff --git a/main_executable/liblog.c b/main_executable/liblog.c
+new file mode 100644
+index 0000000..8470b41
+--- /dev/null
++++ b/main_executable/liblog.c
+@@ -0,0 +1,78 @@
++/*
++ * Android's liblog for the programs that bionic_exec runs. ART's own one would bring the desktop's C++ library with
++ * it, which must not get in the way of the program's. There is no log daemon here, and a program's own output must
++ * stay as it is: the messages are dropped, or go to stderr with BIONIC_EXEC_LOG=1.
++ */
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static bool enabled(void)
++{
++	const char *value = getenv("BIONIC_EXEC_LOG");
++	return value && !strcmp(value, "1");
++}
++
++int __android_log_write(int priority, const char *tag, const char *text)
++{
++	if (enabled())
++		fprintf(stderr, "%c/%s: %s\n", priority >= 0 && priority < 9 ? "??VDIWEFS"[priority] : '?', tag ? tag : "", text);
++	return 1;
++}
++
++int __android_log_buf_write(int buffer, int priority, const char *tag, const char *text)
++{
++	return __android_log_write(priority, tag, text);
++}
++
++int __android_log_vprint(int priority, const char *tag, const char *format, va_list arguments)
++{
++	char text[1024];
++	vsnprintf(text, sizeof(text), format, arguments);
++	return __android_log_write(priority, tag, text);
++}
++
++int __android_log_print(int priority, const char *tag, const char *format, ...)
++{
++	va_list arguments;
++	va_start(arguments, format);
++	int result = __android_log_vprint(priority, tag, format, arguments);
++	va_end(arguments);
++	return result;
++}
++
++int __android_log_buf_print(int buffer, int priority, const char *tag, const char *format, ...)
++{
++	va_list arguments;
++	va_start(arguments, format);
++	int result = __android_log_vprint(priority, tag, format, arguments);
++	va_end(arguments);
++	return result;
++}
++
++int __android_log_is_loggable(int priority, const char *tag, int default_priority)
++{
++	return priority >= default_priority;
++}
++
++int __android_log_is_loggable_len(int priority, const char *tag, size_t length, int default_priority)
++{
++	return priority >= default_priority;
++}
++
++void __attribute__((noreturn)) __android_log_assert(const char *condition, const char *tag, const char *format, ...)
++{
++	char text[1024];
++	if (format) {
++		va_list arguments;
++		va_start(arguments, format);
++		vsnprintf(text, sizeof(text), format, arguments);
++		va_end(arguments);
++	} else {
++		snprintf(text, sizeof(text), "Assertion failed: %s", condition ? condition : "unspecified");
++	}
++	fprintf(stderr, "%s: %s\n", tag ? tag : "", text);
++	abort();
++}
+diff --git a/meson.build b/meson.build
+index dae4ef6..d05ca43 100644
+--- a/meson.build
++++ b/meson.build
+@@ -115,6 +115,7 @@ c_bio = shared_library('c_bio',
+ 	sources: [
+ 		'libc/libc.c',
+ 		'libc/libc-chk.c',
++		'libc/libc-abi.c',
+ 		'libc/libc-math.c',
+ 		'libc/libc-exec.c',
+ 		'libc/libc-misc.c',
+@@ -184,9 +185,11 @@ endif
+ executable('bionic_exec',
+ 	sources: [
+ 		'main_executable/bionic_compat.c',
+-		'main_executable/bionic_exec.c'
++		'main_executable/bionic_exec.c',
++		'main_executable/liblog.c'
+ 	],
+ 	c_args: c_args_common,
++	export_dynamic: true,
+ 	link_with: [
+ 		dl_bio
+ 	],

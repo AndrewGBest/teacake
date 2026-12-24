@@ -11,3 +11,5 @@ There is one folder for each part that they change:
 
 The patches have the licenses of the files that they change. Each says in its
 first lines what it fixes. The app tests (`tests/apps`) use this build.
+Path operations use [Clipper2](https://github.com/AngusJohnson/Clipper2) (Boost
+license), which its patch contains.

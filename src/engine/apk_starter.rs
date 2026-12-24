@@ -29,13 +29,15 @@ pub fn find() -> Option<ApkStarter> {
         return Some(ApkStarter { flatpak: false });
     }
     program("flatpak")?;
-    let info = output(
-        Command::new("flatpak").args(["info", FLATPAK]),
+    // Not `flatpak info`: it refuses to answer when two branches are installed.
+    let list = output(
+        Command::new("flatpak").args(["list", "--app", "--columns=application"]),
         Code::NoEngine,
     )
     .ok()?;
-    info.status
-        .success()
+    String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .any(|line| line.trim() == FLATPAK)
         .then_some(ApkStarter { flatpak: true })
 }
 

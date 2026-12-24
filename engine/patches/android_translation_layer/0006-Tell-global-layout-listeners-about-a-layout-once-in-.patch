@@ -1,0 +1,54 @@
+From a2373d877ae138d22959dbaf13fc78b585d0e616 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 06:58:55 +0000
+Subject: [PATCH] Tell global layout listeners about a layout once in each
+ frame
+
+One that requests a layout each time kept GTK from drawing the window: SuperTuxKart's start picture stayed in front.
+---
+ .../views/android_view_ViewTreeObserver.c        | 16 ++++++++++++++++
+ src/api-impl/android/view/ViewTreeObserver.java  |  1 +
+ 2 files changed, 17 insertions(+)
+
+diff --git a/src/api-impl-jni/views/android_view_ViewTreeObserver.c b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+index 8253507..971932c 100644
+--- a/src/api-impl-jni/views/android_view_ViewTreeObserver.c
++++ b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+@@ -4,9 +4,25 @@
+ #include "../util.h"
+ #include "../generated_headers/android_view_ViewTreeObserver.h"
+ 
++static gboolean request_layout_phase(GtkWidget *window, GdkFrameClock *clock, gpointer user_data)
++{
++	gdk_frame_clock_request_phase(clock, GDK_FRAME_CLOCK_PHASE_LAYOUT);
++	return G_SOURCE_REMOVE;
++}
++
+ static void on_global_layout_callback(GdkFrameClock *clock, jobject view_tree_observer)
+ {
+ 	JNIEnv *env = get_jni_env();
++	/* On AOSP a layout that a listener requests is done in the next frame, after this one is drawn. GTK does it
++	 * right away and tells the listeners again: one that requests a layout each time (SuperTuxKart, for its
++	 * SurfaceView) would keep the window from being drawn at all. So they are told once in each frame, and the
++	 * next time in the next one. */
++	jlong frame = gdk_frame_clock_get_frame_counter(clock);
++	if (_GET_LONG_FIELD(view_tree_observer, "onGlobalLayout_frame") == frame) {
++		gtk_widget_add_tick_callback(_PTR(_GET_LONG_FIELD(view_tree_observer, "window")), request_layout_phase, NULL, NULL);
++		return;
++	}
++	_SET_LONG_FIELD(view_tree_observer, "onGlobalLayout_frame", frame);
+ 	J__ViewTreeObserver__dispatchOnGlobalLayout(env, view_tree_observer);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+diff --git a/src/api-impl/android/view/ViewTreeObserver.java b/src/api-impl/android/view/ViewTreeObserver.java
+index 0506805..7c69bef 100644
+--- a/src/api-impl/android/view/ViewTreeObserver.java
++++ b/src/api-impl/android/view/ViewTreeObserver.java
+@@ -60,6 +60,7 @@ public final class ViewTreeObserver {
+ 
+ 	// accessed from native code
+ 	private long onGlobalLayout_signal_handle = 0;
++	private long onGlobalLayout_frame = -1; // the frame in which the listeners were told last
+ 	private long onPreDraw_signal_handle = 0;
+ 
+ 	private long window;

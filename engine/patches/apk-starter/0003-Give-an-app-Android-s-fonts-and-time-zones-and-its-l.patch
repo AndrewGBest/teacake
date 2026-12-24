@@ -1,0 +1,239 @@
+From 16d25c33ae07dd70279020cde03841a6c9227016 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 08:54:03 +0000
+Subject: [PATCH] Give an app Android's fonts and time zones, and its libraries
+ the folder that Android has
+
+
+---
+ io.github.Jimbambuli.ApkStarter.yml |  3 ++
+ src/apk_starter/androidroot.py      | 67 ++++++++++++++++++++++++++++-
+ src/apk_starter/dexopt.py           | 13 ++++--
+ tests/test_cli.py                   |  4 +-
+ tests/test_dexopt.py                |  9 ++--
+ tests/test_install_splits.py        |  2 +-
+ 6 files changed, 87 insertions(+), 11 deletions(-)
+
+diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
+index 0f96177..51b0032 100644
+--- a/io.github.Jimbambuli.ApkStarter.yml
++++ b/io.github.Jimbambuli.ApkStarter.yml
+@@ -274,6 +274,9 @@ modules:
+     build-commands:
+       - mkdir -p /app/lib/digitalis /app/share/licenses/digitalis
+       - cp -a system /app/lib/digitalis/
++      # Berberis looks for /system/... in its own system tree: lead it to what androidroot.py makes in the sandbox
++      - ln -s /system/fonts /app/lib/digitalis/system/fonts
++      - ln -s /system/usr /app/lib/digitalis/system/usr
+       # the guest linker's namespaces name the real place of the tree (Berberis points it at this file)
+       - sed -i 's|/system|/app/lib/digitalis/system|g' /app/lib/digitalis/system/etc/ld.config.arm64.txt
+       - rm -rf /app/lib/digitalis/system/etc/init /app/lib/digitalis/system/etc/binfmt_misc /app/lib/digitalis/system/bin/berberis_program_runner*
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+index 8452f26..8940aad 100644
+--- a/src/apk_starter/androidroot.py
++++ b/src/apk_starter/androidroot.py
+@@ -1,10 +1,14 @@
+-"""Android's own paths for the apps: /data/data/<package>, /storage/emulated/0, /sdcard and /system/bin.
++"""Android's own paths for the apps: /data/data/<package>, /storage/emulated/0, /sdcard, /system/bin, the fonts
++and the time zones.
+ 
+ An Android app may name them itself instead of asking for them: Termux's programs are built for
+ /data/data/com.termux, and every program for Android names its loader, /system/bin/linker64. The root folder of a
+-Flatpak's sandbox is a tmpfs of its own that the app may write to, so the paths can lead to where the files are. Each
++Flatpak's sandbox is a tmpfs of its own that the app may write to, so the paths can lead to where the files are. Qt reads its fonts from
++/system/fonts and stops the app without that folder; the C library of ARM code reads the time zones from its own. Each
+ start of an app has its own sandbox (flatpak run), so they always belong to the one app that runs in it."""
+ import os
++import struct
++import subprocess
+ from pathlib import Path
+ 
+ from .paths import Paths
+@@ -24,6 +28,24 @@ esac
+ """
+ 
+ 
++# The fonts that apps know by name, and fontconfig's pattern for what this system has in their place
++FONTS = {
++    "DroidSans.ttf": "Roboto:regular",
++    "DroidSans-Bold.ttf": "Roboto:bold",
++    "DroidSansMono.ttf": "monospace:regular",
++    "NotoSerif-Regular.ttf": "serif:regular",
++    "NotoSerif-Bold.ttf": "serif:bold",
++    "NotoSerif-Italic.ttf": "serif:italic",
++    "NotoSansCJK-Regular.ttc": "sans:regular:lang=zh-cn",
++    "NotoSansArabic-Regular.ttf": "sans:regular:lang=ar",
++    "NotoSansHebrew-Regular.ttf": "sans:regular:lang=he",
++    "NotoSansDevanagari-Regular.ttf": "sans:regular:lang=hi",
++    "NotoSansThai-Regular.ttf": "sans:regular:lang=th",
++    "NotoColorEmoji.ttf": "emoji",
++}
++TZDATA = ("apex/com.android.tzdata/etc/tz/tzdata", "system/usr/share/zoneinfo/tzdata")
++
++
+ def _link(link: Path, target: Path | str) -> None:
+     if link.is_symlink() and os.readlink(link) == str(target):
+         return
+@@ -32,6 +54,45 @@ def _link(link: Path, target: Path | str) -> None:
+     link.symlink_to(target)
+ 
+ 
++def _time_zones(zoneinfo: Path, root: Path) -> None:
++    """The system's time zones, in the one file that Android's C library has them in (bionic/libc/tzcode/bionic.cpp):
++    a header, an index of names, places and lengths, then the TZif files."""
++    file = root / TZDATA[0]
++    if file.exists():
++        return
++    index, data = b"", b""
++    for folder, folders, files in os.walk(zoneinfo):
++        folders[:] = sorted({*folders} - {"posix", "right"})
++        for file_name in files:
++            path = Path(folder, file_name)
++            name = path.relative_to(zoneinfo).as_posix().encode()
++            zone = path.read_bytes() if len(name) < 40 else b""
++            if zone.startswith(b"TZif"):
++                index += struct.pack(">40s3I", name, len(data), len(zone), 0)
++                data += zone
++    start = 24
++    header = struct.pack(">12s3I", b"tzdata2025a", start, start + len(index), start + len(index) + len(data))
++    file.parent.mkdir(parents=True, exist_ok=True)
++    file.write_bytes(header + index + data)
++    _link(root / TZDATA[1], file)
++
++
++def _fonts(paths: Paths, folder: Path) -> None:
++    if folder.is_dir():
++        return
++    folder.mkdir(parents=True)
++    roboto = paths.prefix / "share/atl/fonts/Roboto-Regular.ttf"
++    if roboto.is_file():
++        (folder / roboto.name).symlink_to(roboto)
++    # All at once: one after the other they would hold up the start of the app
++    asked = {name: subprocess.Popen(["fc-match", "--format=%{file}", pattern], stdout=subprocess.PIPE,
++                                    stderr=subprocess.DEVNULL, text=True) for name, pattern in FONTS.items()}
++    for name, process in asked.items():
++        file = process.communicate()[0]
++        if file:
++            (folder / name).symlink_to(file)
++
++
+ def prepare(paths: Paths, pkg: str, sdk: int, root: Path = Path("/")) -> None:
+     """Best effort: an app that never uses the paths runs without them."""
+     files = paths.data(pkg) / f"{pkg}.apk_"               # ATL's data folder of the app, its external storage too
+@@ -40,6 +101,8 @@ def prepare(paths: Paths, pkg: str, sdk: int, root: Path = Path("/")) -> None:
+         _link(root / "data/user/0", root / "data/data")
+         _link(root / "storage/emulated/0", files)
+         _link(root / "sdcard", files)
++        _time_zones(Path("/usr/share/zoneinfo"), root)
++        _fonts(paths, root / "system/fonts")
+         programs = root / "system/bin"
+         if programs.is_dir():
+             return
+diff --git a/src/apk_starter/dexopt.py b/src/apk_starter/dexopt.py
+index 6855963..f08a0dc 100644
+--- a/src/apk_starter/dexopt.py
++++ b/src/apk_starter/dexopt.py
+@@ -9,7 +9,7 @@ Here the same files are put where ART and ATL look for them, so the first start
+   ghax.jar is compiled with dex2oat.
+ - app: dex2oat with the class loader context ATL loads it with (its PathClassLoader, then api-impl.jar), written to a
+   temporary directory and renamed into place, so a running app keeps its mapped files.
+-- native libraries: lib/<abi>/* to <data>/<pkg>/<pkg>.apk_/lib/, newer than the APK, so ATL skips them.
++- native libraries: lib/<abi>/* to <data>/<pkg>/<pkg>.apk_/lib/<instruction set>/, newer than the APK, so ATL skips them.
+ 
+ Every path and argument is spelled exactly as ART/ATL spell them (see rundgang/startzeit-2026-11-01):
+ ART only takes a file whose name and recorded class loader context match its own."""
+@@ -300,10 +300,14 @@ def compile_app(paths: Paths, env: Mapping[str, str], location: str, flt: str, i
+             _write(_state_file(paths, location), json.dumps({"key": runtime_key(paths), "apk": apk, "filter": flt}))
+ 
+ 
++# VMRuntime.ABI_TO_INSTRUCTION_SET_MAP: Android's names for the folders of installed libraries
++INSTRUCTION_SETS = {"armeabi-v7a": "arm", "arm64-v8a": "arm64"}
++
++
+ def extract_natives(paths: Paths, pkg: str, apk: Path) -> None:
+-    """ATL's extractFromAPK("lib/<abi>/", "lib/") for the ABI ATL picks (splits.primary_abi): same target, and a
++    """ATL's extractFromAPK("lib/<abi>/", "lib/<instruction set>/") for the ABI ATL picks (splits.primary_abi): same target, and a
+     file newer than the APK is kept."""
+-    lib = paths.data(pkg) / f"{pkg}.apk_" / "lib"
++    folder = paths.data(pkg) / f"{pkg}.apk_" / "lib"
+     apk_mtime = os.stat(apk).st_mtime_ns
+     try:
+         with zipfile.ZipFile(apk) as z:
+@@ -312,12 +316,15 @@ def extract_natives(paths: Paths, pkg: str, apk: Path) -> None:
+             if abi is None:
+                 return
+             prefix = f"lib/{abi}/"
++            lib = folder / INSTRUCTION_SETS.get(abi, abi)
+             for entry in z.infolist():
+                 rel = PurePosixPath(entry.filename[len(prefix):])
+                 if (not entry.filename.startswith(prefix) or entry.is_dir() or not rel.parts
+                         or rel.is_absolute() or ".." in rel.parts):
+                     continue
+                 dest = lib.joinpath(*rel.parts)
++                with contextlib.suppress(OSError):
++                    folder.joinpath(*rel.parts).unlink()  # where they were before
+                 with contextlib.suppress(OSError):
+                     if dest.stat().st_mtime_ns >= apk_mtime:
+                         continue
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 334d524..095a502 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -311,7 +311,7 @@ def test_install_prepares_runtime_app_and_natives_before_the_menu_entry(box, cap
+     assert [c["prog"] for c in art] == ["dalvikvm", "dex2oat", "dex2oat"]
+     assert _dex(art[2]) == installed and _flt(art[2]) == "speed"
+     assert order == [3]                                          # menu entry after the preparation
+-    assert (box.data / "data" / PKG / f"{PKG}.apk_" / "lib" / "libx.so").read_bytes() == b"x"
++    assert (box.data / "data" / PKG / f"{PKG}.apk_" / "lib" / "x86_64" / "libx.so").read_bytes() == b"x"
+     assert "Preparing the Android runtime" in capsys.readouterr().err     # progress on stderr
+ 
+ 
+@@ -415,7 +415,7 @@ def test_install_fills_the_apk_details_cache(box, monkeypatch):
+ 
+ def test_direct_start_unpacks_native_libraries_before_atl(box):
+     apk = make_apk(box.tmp / "libs.apk", manifest=axml_manifest(), files={"lib/x86_64/libx.so": b"x"})
+-    box.env["FAKE_ATL_CHECK"] = str(box.data / "data" / PKG / f"{PKG}.apk_" / "lib" / "libx.so")
++    box.env["FAKE_ATL_CHECK"] = str(box.data / "data" / PKG / f"{PKG}.apk_" / "lib" / "x86_64" / "libx.so")
+     assert main([str(apk)], env=box.env) == 0
+     assert json.loads(box.record.read_text())["check"]
+ 
+diff --git a/tests/test_dexopt.py b/tests/test_dexopt.py
+index e076ceb..1234c95 100644
+--- a/tests/test_dexopt.py
++++ b/tests/test_dexopt.py
+@@ -185,10 +185,13 @@ def test_native_libraries_are_extracted_where_atl_looks(art, tmp_path):
+     apk = make_apk(tmp_path / "demo.apk", manifest=axml_manifest(),
+                    files={"lib/x86_64/libfoo.so": b"foo", "lib/arm64-v8a/libfoo.so": b"arm",
+                           "lib/x86_64/../../evil.so": b"x", "assets/a": b"a"})
+-    lib = art.paths.data(PKG) / f"{PKG}.apk_" / "lib"
++    lib = art.paths.data(PKG) / f"{PKG}.apk_" / "lib/x86_64"
++    lib.parent.mkdir(parents=True)
++    (lib.parent / "libfoo.so").write_bytes(b"where they were before")
+     dexopt.extract_natives(art.paths, PKG, apk)
+     assert sorted(p.name for p in lib.iterdir()) == ["libfoo.so"]
+     assert (lib / "libfoo.so").read_bytes() == b"foo"
++    assert sorted(p.name for p in lib.parent.iterdir()) == ["x86_64"]
+     assert not (art.paths.data(PKG) / "evil.so").exists() and not (art.paths.data_home / "evil.so").exists()
+     # newer than the APK: ATL keeps it, and so do we
+     os.utime(lib / "libfoo.so", ns=(0, os.stat(apk).st_mtime_ns + 10**9))
+@@ -313,5 +316,5 @@ def test_native_libraries_of_the_abi_atl_picks_with_the_bridge(art, tmp_path, mo
+     apk = make_apk(tmp_path / "demo.apk", manifest=axml_manifest(), files=files)
+     dexopt.extract_natives(art.paths, PKG, apk)
+     lib = art.paths.data(PKG) / f"{PKG}.apk_" / "lib"
+-    assert (lib / "libfoo.so").read_bytes() == expected
+-    assert not (lib / "lib0.so").exists()                                          # nothing of the other ABI
++    assert [p.read_bytes() for p in lib.glob("*/libfoo.so")] == [expected]
++    assert not [*lib.rglob("lib0.so")]                                             # nothing of the other ABI
+diff --git a/tests/test_install_splits.py b/tests/test_install_splits.py
+index 627309f..0fca6cb 100644
+--- a/tests/test_install_splits.py
++++ b/tests/test_install_splits.py
+@@ -29,7 +29,7 @@ def test_install_base_and_parts_then_start_with_them(box):
+     apps = box.data / "apps"
+     assert (apps / f"{PKG}.apk").is_file()
+     assert sorted(p.name for p in (apps / f"{PKG}.splits").iterdir()) == ["split_config.mdpi.apk", "split_config.x86_64.apk"]
+-    assert (box.data / "data" / PKG / f"{PKG}.apk_" / "lib" / "libx.so").read_bytes() == b"x86"
++    assert (box.data / "data" / PKG / f"{PKG}.apk_" / "lib/x86_64/libx.so").read_bytes() == b"x86"
+     assert main([PKG], env=box.env) == 0
+     rec = json.loads(box.record.read_text())
+     a = rec["argv"]

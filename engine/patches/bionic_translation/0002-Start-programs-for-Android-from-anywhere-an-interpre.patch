@@ -1,0 +1,229 @@
+From 5e1a7af5e31da759e5bcc513f25330e2cea4e093 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 06:58:55 +0000
+Subject: [PATCH] Start programs for Android from anywhere: an interpreter for
+ the kernel
+
+linker64 stands in for /system/bin/linker64 and hands the program over to bionic_exec.
+---
+ linker/exec.c                 |   8 +-
+ main_executable/bionic_exec.c |   5 ++
+ main_executable/linker64.c    | 134 ++++++++++++++++++++++++++++++++++
+ meson.build                   |  16 ++++
+ 4 files changed, 159 insertions(+), 4 deletions(-)
+ create mode 100644 main_executable/linker64.c
+
+diff --git a/linker/exec.c b/linker/exec.c
+index d89f252..8860464 100644
+--- a/linker/exec.c
++++ b/linker/exec.c
+@@ -69,7 +69,7 @@ int bionic_execve(const char *file, char *const argv[], char *const envp[])
+ 		argv++;
+ 		file = argv[0];
+ 	}
+-	if (!strncmp(file, SYSTEM_BIN, sizeof(SYSTEM_BIN) - 1) && access(file, F_OK) != 0) {
++	if (!strncmp(file, SYSTEM_BIN, sizeof(SYSTEM_BIN) - 1) && access(file, F_OK) != 0) { /* without /system/bin */
+ 		const char *name = file + sizeof(SYSTEM_BIN) - 1;
+ 		char *path = alloca(sizeof("/usr/bin/") + strlen(name));
+ 		strcpy(path, "/usr/bin/");
+@@ -92,14 +92,14 @@ int bionic_execve(const char *file, char *const argv[], char *const envp[])
+ 		new_argv[i + 2] = argv[i];
+ 	if (!argc)
+ 		new_argv[3] = NULL;
+-	/* the app's LD_LIBRARY_PATH has libraries for Android, which are not for bionic_exec itself */
++	/* the app's LD_LIBRARY_PATH and LD_PRELOAD have libraries for Android, which are not for bionic_exec itself */
+ 	int n = 0;
+ 	bool data_dirs = false;
+ 	for (int i = 0; i < envc; i++) {
+-		if (!strncmp(envp[i], "BIONIC_LD_LIBRARY_PATH=", 23))
++		if (!strncmp(envp[i], "BIONIC_LD_", 10))
+ 			continue;
+ 		data_dirs |= !strncmp(envp[i], "XDG_DATA_DIRS=", 14);
+-		if (!strncmp(envp[i], "LD_LIBRARY_PATH=", 16)) {
++		if (!strncmp(envp[i], "LD_LIBRARY_PATH=", 16) || !strncmp(envp[i], "LD_PRELOAD=", 11)) {
+ 			new_envp[n] = alloca(strlen(envp[i]) + sizeof("BIONIC_"));
+ 			strcpy(new_envp[n], "BIONIC_");
+ 			strcat(new_envp[n++], envp[i]);
+diff --git a/main_executable/bionic_exec.c b/main_executable/bionic_exec.c
+index f604250..3d4dace 100644
+--- a/main_executable/bionic_exec.c
++++ b/main_executable/bionic_exec.c
+@@ -60,6 +60,11 @@ int main(int argc, char **argv)
+ 		setenv("LD_LIBRARY_PATH", library_path, 1);
+ 		unsetenv("BIONIC_LD_LIBRARY_PATH");
+ 	}
++	const char *preload = getenv("BIONIC_LD_PRELOAD");
++	if (preload) {
++		setenv("LD_PRELOAD", preload, 1);
++		unsetenv("BIONIC_LD_PRELOAD");
++	}
+ 	/* AOSP finds the libraries next to it with an rpath of $ORIGIN or LD_LIBRARY_PATH; here also without */
+ 	char *path = realpath(file, NULL);
+ 	char *folder = dirname(strdup(path));
+diff --git a/main_executable/linker64.c b/main_executable/linker64.c
+new file mode 100644
+index 0000000..083010f
+--- /dev/null
++++ b/main_executable/linker64.c
+@@ -0,0 +1,134 @@
++/*
++ * linker64: stands in for Android's /system/bin/linker64, so that the kernel can start programs for Android from
++ * anywhere (a shell, a script's #! line, a program of the desktop). The kernel loads it as the interpreter of such
++ * a program; it starts the same program with bionic_exec (bionic_exec.c), which loads it with the shim linker.
++ * "linker64 FILE ARGUMENT..." starts FILE, as on Android.
++ * It runs without a libc: an interpreter gets the auxiliary vector of the program, not its own.
++ */
++#include <elf.h>
++#include <link.h>
++#include <stddef.h>
++#include <sys/syscall.h>
++
++#define PATH_SIZE 4096
++#define AT_FDCWD  -100
++
++#if defined(__x86_64__)
++__asm__(".globl _start\n_start:\n\txor %ebp, %ebp\n\tmov %rsp, %rdi\n\tand $-16, %rsp\n\tcall start\n\thlt\n");
++
++static long call(long number, long a, long b, long c, long d)
++{
++	long result;
++	register long r10 __asm__("r10") = d;
++	__asm__ volatile("syscall" : "=a"(result) : "a"(number), "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
++	return result;
++}
++#elif defined(__aarch64__)
++__asm__(".globl _start\n_start:\n\tmov x29, xzr\n\tmov x30, xzr\n\tmov x0, sp\n\tb start\n");
++
++static long call(long number, long a, long b, long c, long d)
++{
++	register long x8 __asm__("x8") = number;
++	register long x0 __asm__("x0") = a;
++	register long x1 __asm__("x1") = b;
++	register long x2 __asm__("x2") = c;
++	register long x3 __asm__("x3") = d;
++	__asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
++	return x0;
++}
++#endif
++
++static size_t length(const char *text)
++{
++	size_t n = 0;
++	while (text[n])
++		n++;
++	return n;
++}
++
++static int starts_with(const char *text, const char *start)
++{
++	while (*start)
++		if (*text++ != *start++)
++			return 0;
++	return 1;
++}
++
++static void __attribute__((noreturn)) fail(const char *file, const char *message)
++{
++	call(SYS_write, 2, (long)file, length(file), 0);
++	call(SYS_write, 2, (long)message, length(message), 0);
++	for (;;)
++		call(SYS_exit_group, 126, 0, 0, 0);
++}
++
++/* stack: what the kernel left there: argc, argv, envp and the auxiliary vector */
++void __attribute__((noreturn, used)) start(long *stack)
++{
++	long argc = stack[0];
++	char **argv = (char **)(stack + 1);
++	char **envp = argv + argc + 1;
++	long envc = 0;
++	while (envp[envc])
++		envc++;
++	int is_interpreter = 0;
++	for (ElfW(auxv_t) *a = (ElfW(auxv_t) *)(envp + envc + 1); a->a_type != AT_NULL; a++)
++		if (a->a_type == AT_BASE)
++			is_interpreter = a->a_un.a_val != 0;
++
++	char program[PATH_SIZE];
++	const char *file = program;
++	if (is_interpreter) {
++		/* the name the program was started with may be relative to a script or a descriptor */
++		long n = call(SYS_readlinkat, AT_FDCWD, (long)"/proc/self/exe", (long)program, sizeof(program) - 1);
++		if (n <= 0)
++			fail("linker64", ": /proc/self/exe cannot be read\n");
++		program[n] = 0;
++	} else {
++		if (argc < 2)
++			fail("linker64", ": the name of a program is missing\n");
++		argv++;
++		argc--;
++		file = argv[0];
++	}
++
++	/* the variables for the linker name libraries for Android, which are not for bionic_exec itself: it takes them
++	 * from BIONIC_LD_... and gives them back their names */
++	size_t names = 0;
++	for (long i = 0; i < envc; i++)
++		if (starts_with(envp[i], "LD_LIBRARY_PATH=") || starts_with(envp[i], "LD_PRELOAD="))
++			names += length(envp[i]) + sizeof("BIONIC_");
++	char text[names + 1];
++	char *next = text;
++	char *new_argv[argc + 4];
++	char *new_envp[envc + 2];
++	new_argv[0] = BIONIC_EXEC;
++	new_argv[1] = (char *)file;
++	new_argv[2] = argc ? argv[0] : (char *)file;
++	for (long i = 1; i < argc; i++)
++		new_argv[i + 2] = argv[i];
++	new_argv[(argc ? argc : 1) + 2] = NULL;
++	long n = 0;
++	int data_dirs = 0;
++	for (long i = 0; i < envc; i++) {
++		if (starts_with(envp[i], "BIONIC_LD_"))
++			continue;
++		data_dirs |= starts_with(envp[i], "XDG_DATA_DIRS=");
++		if (starts_with(envp[i], "LD_LIBRARY_PATH=") || starts_with(envp[i], "LD_PRELOAD=")) {
++			new_envp[n++] = next;
++			for (const char *c = "BIONIC_"; *c; c++)
++				*next++ = *c;
++			for (const char *c = envp[i]; *c; c++)
++				*next++ = *c;
++			*next++ = 0;
++		} else {
++			new_envp[n++] = envp[i];
++		}
++	}
++	/* where the shim linker finds its configuration, also when the program starts with an empty environment */
++	if (!data_dirs)
++		new_envp[n++] = "XDG_DATA_DIRS=" BIONIC_DATA_DIR ":/usr/local/share:/usr/share";
++	new_envp[n] = NULL;
++	call(SYS_execve, (long)BIONIC_EXEC, (long)new_argv, (long)new_envp, 0);
++	fail(file, ": " BIONIC_EXEC " cannot be started\n");
++}
+diff --git a/meson.build b/meson.build
+index 3ea2d94..dae4ef6 100644
+--- a/meson.build
++++ b/meson.build
+@@ -165,6 +165,22 @@ stdcpp_bio = shared_library('stdc++_bio',
+ 	]
+ )
+ 
++# the interpreter of programs for Android, see main_executable/linker64.c (64-bit processors)
++if host_machine.cpu_family() in ['x86_64', 'aarch64']
++	executable('linker64',
++		sources: 'main_executable/linker64.c',
++		c_args: [
++			'-ffreestanding', '-fno-stack-protector', '-fno-asynchronous-unwind-tables', '-U_FORTIFY_SOURCE',
++			'-DBIONIC_EXEC="@0@"'.format(get_option('prefix') / get_option('bindir') / 'bionic_exec'),
++			'-DBIONIC_DATA_DIR="@0@"'.format(get_option('prefix') / get_option('datadir')),
++		],
++		link_args: ['-nostdlib', '-static-pie'],
++		pie: true,
++		install: true,
++		install_dir: get_option('libexecdir') / 'bionic'
++	)
++endif
++
+ executable('bionic_exec',
+ 	sources: [
+ 		'main_executable/bionic_compat.c',

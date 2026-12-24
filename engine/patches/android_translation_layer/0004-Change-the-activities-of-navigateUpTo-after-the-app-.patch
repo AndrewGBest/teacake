@@ -1,0 +1,45 @@
+From 92f1896d49fc44cc469039892924df035f9bee6f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 06:40:55 +0000
+Subject: [PATCH] Change the activities of navigateUpTo() after the app's call
+ has returned
+
+GamePlay of SGT Puzzles goes up from its onResume() when there is no game to go on with: it was destroyed while it
+was still being resumed.
+---
+ src/api-impl/android/app/Activity.java | 18 ++++++++++++++----
+ 1 file changed, 14 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 1a16260..7d04784 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -2829,14 +2829,24 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 			upIntent = new Intent(upIntent);
+ 			upIntent.setComponent(destInfo);
+ 		}
++		final Class<? extends Activity> activityClass;
+ 		try {
+-			if (nativeResumeActivity(getClassLoader().loadClass(destInfo.getClassName()).asSubclass(Activity.class), upIntent))
+-				return true;
++			activityClass = getClassLoader().loadClass(destInfo.getClassName()).asSubclass(Activity.class);
+ 		} catch (ClassNotFoundException e) {
+ 			return false;
+ 		}
+-		startActivity(upIntent);
+-		finish();
++		/* as in startActivity(): the activities change once the call of the app that asked for it has returned, it
++		 * may be this activity's onResume() */
++		final Intent destIntent = upIntent;
++		new Handler(Looper.getMainLooper()).post(new Runnable() {
++			@Override
++			public void run() {
++				if (nativeResumeActivity(activityClass, destIntent))
++					return;
++				startActivity(destIntent);
++				finish();
++			}
++		});
+ 		return true;
+ 	}
+ 

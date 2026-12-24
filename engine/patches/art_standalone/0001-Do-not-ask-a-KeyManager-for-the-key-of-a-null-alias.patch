@@ -1,8 +1,13 @@
+From 21bb5f6be43d32d4aa8889dfb588d59bd25fc5d5 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 09:12:31 +0000
 Subject: [PATCH] Do not ask a KeyManager for the key of a null alias
 
 Immich's throws then, so its start fails.
 ---
+ .../src/java/com/wolfssl/provider/jsse/WolfSSLContext.java  | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
 diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLContext.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLContext.java
 index 1e0348d9..135e649c 100644
 --- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLContext.java

@@ -1,0 +1,80 @@
+From f3c3142568cb5f8af712a76cb6fc3c97329f85ca Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 07:28:30 +0000
+Subject: [PATCH] Tell apps for Android 9 and older their real uid
+
+They may start programs, which compare it with the one the app told them (Termux).
+---
+ src/api-impl/android/atl/ATLLoadedApp.java    |  6 +++++-
+ .../android/content/pm/PackageManager.java    |  2 +-
+ src/api-impl/android/os/Process.java          | 19 ++++++++++++++++---
+ 3 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index ed109ac..233f0b5 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -329,8 +329,12 @@ public final class ATLLoadedApp {
+ 		pkg.applicationInfo.publicSourceDir = mainApk;
+ 		setSplits(pkg.applicationInfo, mainApk, apkPaths);
+ 		parseSplitApks(packageParser, pkg, mainApk, classLoader, outError);
+-		if (primary)
++		if (primary) {
++			android.os.Process.setUidFor(pkg.applicationInfo);
+ 			primary_loading_pkg = pkg;
++		} else {
++			pkg.applicationInfo.uid = android.os.Process.myUid(); // all packages of the process, see PackageManager.getPackagesForUid()
++		}
+ 		return new ATLLoadedApp(track(resources, null), classLoader, pkg);
+ 	}
+ 
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 171fb76..5cfeb9e 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2119,7 +2119,7 @@ public class PackageManager {
+ 	 */
+ 	public int getPackageUid(String packageName, int userHandle)
+ 	    throws NameNotFoundException {
+-		return -1;
++		return ATLLoadedApp.getPrimaryApplication().pkg.applicationInfo.uid;
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/os/Process.java b/src/api-impl/android/os/Process.java
+index 0ae8b30..e9167b3 100644
+--- a/src/api-impl/android/os/Process.java
++++ b/src/api-impl/android/os/Process.java
+@@ -22,6 +22,7 @@ import java.io.DataInputStream;
+ import java.io.IOException;
+ import java.io.OutputStreamWriter;
+ import java.util.ArrayList;
++import android.content.pm.ApplicationInfo;
+ import libcore.io.Libcore;
+ 
+ /**
+@@ -413,9 +414,21 @@ public class Process {
+ 	 * a uid identifies a specific app sandbox in a specific user.
+ 	 */
+ 	public static final int myUid() {
+-		// HACK: provide wrong Uid, as some applications like Whatsapp don't accept files with their own Uid for security reasons
+-		return -1;
+-		// return Libcore.os.getuid();
++		return sUid;
++	}
++
++	private static int sUid = -1;
++
++	/**
++	 * @hide
++	 * ATL: some applications like Whatsapp don't accept files with their own uid for security reasons, and here all
++	 * files have it, so they get a wrong one. An app for Android 9 or older may start programs from its own folder
++	 * (Android 10 and later refuse that to newer apps), and those see the real uid: Termux's compare it with the app's.
++	 */
++	public static void setUidFor(ApplicationInfo info) {
++		if (info.targetSdkVersion < Build.VERSION_CODES.Q)
++			sUid = Libcore.os.getuid();
++		info.uid = sUid;
+ 	}
+ 
+ 	/**

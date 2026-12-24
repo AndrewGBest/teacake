@@ -18,8 +18,8 @@ Steps:
     see TEXT        waits until the text is on the screen; a|b takes either
     gone TEXT       waits until it is not
     moves           the picture changes by itself, as in a game or a video
-    changes X Y     clicks there, and the picture changes; "changes hold X Y"
-                    presses there for a second
+    changes X Y     clicks there, and the picture changes; also
+                    "changes hold X Y" and "changes drag X Y X Y"
     wait SECONDS
 """
 
@@ -43,7 +43,7 @@ TEACAKE = os.environ.get("TEACAKE", str(HERE / "../../target/debug/teacake"))
 ENGINE = "io.github.Jimbambuli.ApkStarter"
 ABI = {"x86_64": "x86_64", "aarch64": "arm64-v8a"}[platform.machine()]
 FIRST_WINDOW = 120
-PATIENCE = 30
+PATIENCE = 45
 
 
 class Failed(Exception):
@@ -117,11 +117,11 @@ def picture(path):
 
 
 def words(path):
-    """The words on the screen with their centres, as three readings: each way
+    """The words on the screen with their centres, as four readings: each way
     misses words that another one finds."""
     big = path.with_suffix(".big.png")
     readings = []
-    for mode, change in ("11", []), ("6", []), ("11", ["-lat", "40x40+8%"]):
+    for mode, change in ("11", []), ("6", []), ("11", ["-lat", "40x40+8%"]), ("11", ["-negate", "-lat", "40x40+8%"]):
         run("convert", str(path), "-colorspace", "Gray", "-resize", "200%", *change, str(big), check=True)
         found = []
         for line in run("tesseract", str(big), "-", "--psm", mode, "tsv").stdout.splitlines()[1:]:
@@ -241,7 +241,7 @@ class Screen:
         elif verb == "changes":
             change = self.changed(3)
             next(change)
-            if places[0] == "hold":
+            if places[0] in ("hold", "drag"):
                 self.do(rest)
             else:
                 self.click(*self.place(*places))

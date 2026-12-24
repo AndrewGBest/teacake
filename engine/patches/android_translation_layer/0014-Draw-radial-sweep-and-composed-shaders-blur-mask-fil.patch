@@ -1,0 +1,1093 @@
+From 6b14401d9bd90e30b920e7cf4814072032d84ee2 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 09:12:07 +0000
+Subject: [PATCH] Draw radial, sweep and composed shaders, blur mask filters
+ and alpha-only bitmaps; shaders on outlines, lines and text
+
+Paint(Paint) and set() also copy the shader, the mode, the filters and the alignment.
+---
+ .../android_atl_CairoCanvas.h                 |  32 +++
+ .../generated_headers/android_atl_GskCanvas.h |  40 +++
+ src/api-impl-jni/graphics/AndroidPaint.h      |   3 +
+ .../graphics/android_atl_CairoCanvas.c        | 181 +++++++++++--
+ .../graphics/android_atl_GskCanvas.c          | 148 +++++++++--
+ src/api-impl/android/atl/CairoCanvas.java     |   4 +
+ src/api-impl/android/atl/GskCanvas.java       | 239 +++++++++++++++---
+ src/api-impl/android/graphics/Bitmap.java     |  17 +-
+ .../android/graphics/BlurMaskFilter.java      |   9 +-
+ .../android/graphics/ComposeShader.java       |  34 ++-
+ src/api-impl/android/graphics/Paint.java      |  10 +
+ .../android/graphics/RadialGradient.java      |  25 +-
+ .../android/graphics/SweepGradient.java       |  10 +-
+ 13 files changed, 658 insertions(+), 94 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_atl_CairoCanvas.h b/src/api-impl-jni/generated_headers/android_atl_CairoCanvas.h
+index 202ca87..8a9051a 100644
+--- a/src/api-impl-jni/generated_headers/android_atl_CairoCanvas.h
++++ b/src/api-impl-jni/generated_headers/android_atl_CairoCanvas.h
+@@ -247,6 +247,38 @@ JNIEXPORT jboolean JNICALL Java_android_atl_CairoCanvas_native_1pushComposite
+ JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawRenderNode
+   (JNIEnv *, jobject, jlong, jlong);
+ 
++/*
++ * Class:     android_atl_CairoCanvas
++ * Method:    native_drawRadialGradient
++ * Signature: (JFFFFFFFFFF[I[FIJ)V
++ */
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawRadialGradient
++  (JNIEnv *, jobject, jlong, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jintArray, jfloatArray, jint, jlong);
++
++/*
++ * Class:     android_atl_CairoCanvas
++ * Method:    native_drawSweepGradient
++ * Signature: (JFFFFFF[I[FJ)V
++ */
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawSweepGradient
++  (JNIEnv *, jobject, jlong, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jintArray, jfloatArray, jlong);
++
++/*
++ * Class:     android_atl_CairoCanvas
++ * Method:    native_pushMask
++ * Signature: (JZ)V
++ */
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1pushMask
++  (JNIEnv *, jobject, jlong, jboolean);
++
++/*
++ * Class:     android_atl_CairoCanvas
++ * Method:    native_pushBlur
++ * Signature: (JF)V
++ */
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1pushBlur
++  (JNIEnv *, jobject, jlong, jfloat);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/generated_headers/android_atl_GskCanvas.h b/src/api-impl-jni/generated_headers/android_atl_GskCanvas.h
+index c120346..7003a5e 100644
+--- a/src/api-impl-jni/generated_headers/android_atl_GskCanvas.h
++++ b/src/api-impl-jni/generated_headers/android_atl_GskCanvas.h
+@@ -231,6 +231,46 @@ JNIEXPORT jboolean JNICALL Java_android_atl_GskCanvas_native_1pushComposite
+ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRenderNode
+   (JNIEnv *, jobject, jlong, jlong);
+ 
++/*
++ * Class:     android_atl_GskCanvas
++ * Method:    native_drawRadialGradient
++ * Signature: (JFFFFFFFFFF[I[FIJ)V
++ */
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRadialGradient
++  (JNIEnv *, jobject, jlong, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jintArray, jfloatArray, jint, jlong);
++
++/*
++ * Class:     android_atl_GskCanvas
++ * Method:    native_drawSweepGradient
++ * Signature: (JFFFFFF[I[FJ)V
++ */
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawSweepGradient
++  (JNIEnv *, jobject, jlong, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jintArray, jfloatArray, jlong);
++
++/*
++ * Class:     android_atl_GskCanvas
++ * Method:    native_pushMask
++ * Signature: (JZ)V
++ */
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1pushMask
++  (JNIEnv *, jobject, jlong, jboolean);
++
++/*
++ * Class:     android_atl_GskCanvas
++ * Method:    native_pushBlur
++ * Signature: (JF)V
++ */
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1pushBlur
++  (JNIEnv *, jobject, jlong, jfloat);
++
++/*
++ * Class:     android_atl_GskCanvas
++ * Method:    native_pushBlend
++ * Signature: (JI)Z
++ */
++JNIEXPORT jboolean JNICALL Java_android_atl_GskCanvas_native_1pushBlend
++  (JNIEnv *, jclass, jlong, jint);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index 4a12b6c..7a967c1 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -81,3 +81,6 @@ static inline void android_paint_apply_letter_spacing(PangoLayout *layout, struc
+ 	pango_layout_set_attributes(layout, attrs);
+ 	pango_attr_list_unref(attrs);
+ }
++
++/* android_atl_CairoCanvas.c: the pattern of a RadialGradient from the start circle to the end circle */
++cairo_pattern_t *android_radial_pattern(JNIEnv *env, float start_x, float start_y, float start_radius, float end_x, float end_y, float end_radius, jintArray colors, jfloatArray positions, int tile_mode);
+diff --git a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+index 7caac44..cc6ea74 100644
+--- a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+@@ -16,7 +16,7 @@
+ extern GThread *main_thread_id;
+ 
+ /* what GskCanvas pushed and pops (native_pop()): clips end with the cairo_restore() of their save level */
+-enum push_kind { PUSH_CLIP, PUSH_OPACITY, PUSH_COLOR_FILTER, PUSH_ISOLATION, PUSH_COMPOSITE_MASK, PUSH_COMPOSITE_CHILD };
++enum push_kind { PUSH_CLIP, PUSH_OPACITY, PUSH_COLOR_FILTER, PUSH_ISOLATION, PUSH_COMPOSITE_MASK, PUSH_COMPOSITE_CHILD, PUSH_MASK, PUSH_MASKED, PUSH_INVERTED_MASK, PUSH_INVERTED_MASKED, PUSH_BLUR };
+ 
+ /* a color filter: the matrix works on colors that are not premultiplied, like Skia's and GSK's */
+ struct color_filter {
+@@ -660,33 +660,88 @@ JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1fillBitmapShader(JNI
+ 	cairo_surface_destroy(image);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawLinearGradient(JNIEnv *env, jobject this, jlong canvas_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jintArray colors_arr, jfloatArray positions_arr, jint tile_mode, jlong paint_ptr)
++static void add_color_stops(JNIEnv *env, cairo_pattern_t *pattern, jintArray colors_arr, jfloatArray positions_arr)
+ {
+-	struct canvas *c = _PTR(canvas_ptr);
+-	cairo_t *cr = c->cr;
+-	struct AndroidPaint *paint = _PTR(paint_ptr);
+ 	jsize n_stops = (*env)->GetArrayLength(env, colors_arr);
+ 	jint *colors = (*env)->GetIntArrayElements(env, colors_arr, NULL);
+ 	jfloat *positions = positions_arr ? (*env)->GetFloatArrayElements(env, positions_arr, NULL) : NULL;
+-	cairo_pattern_t *pattern;
+-	if (x0 == x1 && y0 == y1) { /* degenerate gradient: the last color, like Skia does for CLAMP */
+-		uint32_t last = colors[n_stops - 1];
+-		pattern = cairo_pattern_create_rgba(((last >> 16) & 0xff) / 255., ((last >> 8) & 0xff) / 255., (last & 0xff) / 255., (last >> 24) / 255.);
+-	} else {
+-		pattern = cairo_pattern_create_linear(x0, y0, x1, y1);
+-		float previous = 0;
+-		for (int i = 0; i < n_stops; i++) {
+-			float offset = positions ? positions[i] : i / (float)(n_stops - 1);
+-			offset = CLAMP(offset, previous, 1.f); /* increasing offsets in [0, 1] */
+-			previous = offset;
+-			uint32_t color = colors[i];
+-			cairo_pattern_add_color_stop_rgba(pattern, offset, ((color >> 16) & 0xff) / 255., ((color >> 8) & 0xff) / 255., (color & 0xff) / 255., (color >> 24) / 255.);
++	float previous = 0;
++	for (int i = 0; i < n_stops; i++) {
++		float offset = positions ? positions[i] : i / (float)(n_stops - 1);
++		offset = CLAMP(offset, previous, 1.f); /* increasing offsets in [0, 1] */
++		previous = offset;
++		uint32_t color = colors[i];
++		cairo_pattern_add_color_stop_rgba(pattern, offset, ((color >> 16) & 0xff) / 255., ((color >> 8) & 0xff) / 255., (color & 0xff) / 255., (color >> 24) / 255.);
++	}
++	(*env)->ReleaseIntArrayElements(env, colors_arr, colors, JNI_ABORT);
++	if (positions)
++		(*env)->ReleaseFloatArrayElements(env, positions_arr, positions, JNI_ABORT);
++}
++
++cairo_pattern_t *android_radial_pattern(JNIEnv *env, float start_x, float start_y, float start_radius, float end_x, float end_y, float end_radius, jintArray colors_arr, jfloatArray positions_arr, int tile_mode)
++{
++	cairo_pattern_t *pattern = cairo_pattern_create_radial(start_x, start_y, start_radius, end_x, end_y, end_radius);
++	add_color_stops(env, pattern, colors_arr, positions_arr);
++	cairo_pattern_set_extend(pattern, extend_of(tile_mode));
++	return pattern;
++}
++
++/* a slice of the sweep from one angle to another, with their colors; radius: to beyond the area */
++static void add_slice(cairo_pattern_t *pattern, double cx, double cy, double radius, double from, double to, const double from_color[4], const double to_color[4])
++{
++	/* cairo's arc: the control points are 4/3 * tan(angle / 4) of the radius away */
++	double h = 4. / 3 * tan((to - from) / 4) * radius;
++	double x0 = cx + radius * cos(from), y0 = cy + radius * sin(from), x1 = cx + radius * cos(to), y1 = cy + radius * sin(to);
++	cairo_mesh_pattern_begin_patch(pattern);
++	cairo_mesh_pattern_move_to(pattern, cx, cy);
++	cairo_mesh_pattern_line_to(pattern, x0, y0);
++	cairo_mesh_pattern_curve_to(pattern, x0 - h * sin(from), y0 + h * cos(from), x1 + h * sin(to), y1 - h * cos(to), x1, y1);
++	cairo_mesh_pattern_line_to(pattern, cx, cy);
++	cairo_mesh_pattern_set_corner_color_rgba(pattern, 0, from_color[0], from_color[1], from_color[2], from_color[3]);
++	cairo_mesh_pattern_set_corner_color_rgba(pattern, 1, from_color[0], from_color[1], from_color[2], from_color[3]);
++	cairo_mesh_pattern_set_corner_color_rgba(pattern, 2, to_color[0], to_color[1], to_color[2], to_color[3]);
++	cairo_mesh_pattern_set_corner_color_rgba(pattern, 3, to_color[0], to_color[1], to_color[2], to_color[3]);
++	cairo_mesh_pattern_end_patch(pattern);
++}
++
++/* cairo has no conic gradient: a mesh of slices of at most 1/16 of the circle */
++static cairo_pattern_t *sweep_pattern(JNIEnv *env, float cx, float cy, double radius, jintArray colors_arr, jfloatArray positions_arr)
++{
++	cairo_pattern_t *pattern = cairo_pattern_create_mesh();
++	jsize n_stops = (*env)->GetArrayLength(env, colors_arr);
++	jint *colors = (*env)->GetIntArrayElements(env, colors_arr, NULL);
++	jfloat *positions = positions_arr ? (*env)->GetFloatArrayElements(env, positions_arr, NULL) : NULL;
++	double previous = 0, previous_color[4] = {0};
++	/* from 0 with the first color to the first stop, and after the last one with its color to 1 */
++	for (int i = 0; i <= n_stops; i++) {
++		uint32_t color = colors[MIN(i, n_stops - 1)];
++		double rgba[4] = {((color >> 16) & 0xff) / 255., ((color >> 8) & 0xff) / 255., (color & 0xff) / 255., (color >> 24) / 255.};
++		if (i == 0)
++			memcpy(previous_color, rgba, sizeof(rgba));
++		double offset = i == n_stops ? 1 : positions ? positions[i] : i / (double)(n_stops - 1);
++		offset = CLAMP(offset, previous, 1);
++		int slices = ceil((offset - previous) * 16);
++		double from_color[4];
++		memcpy(from_color, previous_color, sizeof(from_color));
++		for (int s = 0; s < slices; s++) {
++			double to_color[4], part = (s + 1.) / slices;
++			for (int k = 0; k < 4; k++)
++				to_color[k] = previous_color[k] + (rgba[k] - previous_color[k]) * part;
++			add_slice(pattern, cx, cy, radius, 2 * G_PI * (previous + (offset - previous) * s / slices), 2 * G_PI * (previous + (offset - previous) * part), from_color, to_color);
++			memcpy(from_color, to_color, sizeof(from_color));
+ 		}
+-		cairo_pattern_set_extend(pattern, extend_of(tile_mode));
++		previous = offset;
++		memcpy(previous_color, rgba, sizeof(rgba));
+ 	}
+ 	(*env)->ReleaseIntArrayElements(env, colors_arr, colors, JNI_ABORT);
+ 	if (positions)
+ 		(*env)->ReleaseFloatArrayElements(env, positions_arr, positions, JNI_ABORT);
++	return pattern;
++}
++
++static void fill_with_pattern(struct canvas *c, cairo_pattern_t *pattern, float left, float top, float right, float bottom, struct AndroidPaint *paint)
++{
++	cairo_t *cr = c->cr;
+ 	bool group = begin_draw(c, paint, false);
+ 	cairo_save(cr);
+ 	cairo_rectangle(cr, left, top, right - left, bottom - top);
+@@ -699,6 +754,34 @@ JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawLinearGradient(J
+ 	cairo_pattern_destroy(pattern);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawLinearGradient(JNIEnv *env, jobject this, jlong canvas_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jintArray colors_arr, jfloatArray positions_arr, jint tile_mode, jlong paint_ptr)
++{
++	cairo_pattern_t *pattern;
++	if (x0 == x1 && y0 == y1) { /* degenerate gradient: the last color, like Skia does for CLAMP */
++		jint color;
++		(*env)->GetIntArrayRegion(env, colors_arr, (*env)->GetArrayLength(env, colors_arr) - 1, 1, &color);
++		uint32_t last = color;
++		pattern = cairo_pattern_create_rgba(((last >> 16) & 0xff) / 255., ((last >> 8) & 0xff) / 255., (last & 0xff) / 255., (last >> 24) / 255.);
++	} else {
++		pattern = cairo_pattern_create_linear(x0, y0, x1, y1);
++		add_color_stops(env, pattern, colors_arr, positions_arr);
++		cairo_pattern_set_extend(pattern, extend_of(tile_mode));
++	}
++	fill_with_pattern(_PTR(canvas_ptr), pattern, left, top, right, bottom, _PTR(paint_ptr));
++}
++
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawRadialGradient(JNIEnv *env, jobject this, jlong canvas_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat start_x, jfloat start_y, jfloat start_radius, jfloat end_x, jfloat end_y, jfloat end_radius, jintArray colors_arr, jfloatArray positions_arr, jint tile_mode, jlong paint_ptr)
++{
++	cairo_pattern_t *pattern = android_radial_pattern(env, start_x, start_y, start_radius, end_x, end_y, end_radius, colors_arr, positions_arr, tile_mode);
++	fill_with_pattern(_PTR(canvas_ptr), pattern, left, top, right, bottom, _PTR(paint_ptr));
++}
++
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawSweepGradient(JNIEnv *env, jobject this, jlong canvas_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat cx, jfloat cy, jintArray colors_arr, jfloatArray positions_arr, jlong paint_ptr)
++{
++	double radius = hypot(MAX(fabsf(left - cx), fabsf(right - cx)), MAX(fabsf(top - cy), fabsf(bottom - cy))) * 1.1 + 1;
++	fill_with_pattern(_PTR(canvas_ptr), sweep_pattern(env, cx, cy, radius, colors_arr, positions_arr), left, top, right, bottom, _PTR(paint_ptr));
++}
++
+ /* ---- matrix, clip, save/restore, layers ---- */
+ 
+ JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1translate(JNIEnv *env, jobject this, jlong canvas_ptr, jfloat dx, jfloat dy)
+@@ -819,6 +902,22 @@ JNIEXPORT jboolean JNICALL Java_android_atl_CairoCanvas_native_1pushComposite(JN
+ 	return JNI_TRUE;
+ }
+ 
++/* GskCanvas.drawShaded(): the mask goes into one group, the drawing into the next */
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1pushMask(JNIEnv *env, jobject this, jlong canvas_ptr, jboolean inverted)
++{
++	struct canvas *c = _PTR(canvas_ptr);
++	cairo_push_group(c->cr);
++	push(c, inverted ? PUSH_INVERTED_MASK : PUSH_MASK, 1, c->op);
++}
++
++/* the alpha of the drawing up to the pop, blurred */
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1pushBlur(JNIEnv *env, jobject this, jlong canvas_ptr, jfloat sigma)
++{
++	struct canvas *c = _PTR(canvas_ptr);
++	cairo_push_group(c->cr);
++	push(c, PUSH_BLUR, sigma, 0);
++}
++
+ struct pixel {
+ 	float r, g, b, a;
+ };
+@@ -931,6 +1030,50 @@ JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1pop(JNIEnv *env, job
+ 				p->kind = PUSH_COMPOSITE_CHILD;
+ 				cairo_push_group(cr);
+ 				continue;
++			case PUSH_MASK:
++			case PUSH_INVERTED_MASK:
++				p->mask = cairo_pop_group(cr);
++				p->kind = p->kind == PUSH_MASK ? PUSH_MASKED : PUSH_INVERTED_MASKED;
++				cairo_push_group(cr);
++				continue;
++			case PUSH_BLUR: {
++				cairo_pattern_t *content = cairo_pop_group(cr);
++				cairo_surface_t *surface;
++				if (cairo_pattern_get_surface(content, &surface) == CAIRO_STATUS_SUCCESS) {
++					cairo_matrix_t matrix;
++					cairo_get_matrix(cr, &matrix);
++					cairo_surface_t *blurred = blurred_alpha(surface, p->opacity * sqrt(fabs(matrix.xx * matrix.yy - matrix.xy * matrix.yx)));
++					if (blurred) {
++						cairo_save(cr);
++						cairo_identity_matrix(cr);
++						cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
++						cairo_set_source_rgb(cr, 1, 1, 1);
++						cairo_mask_surface(cr, blurred, 0, 0);
++						cairo_restore(cr);
++						cairo_surface_destroy(blurred);
++					}
++				}
++				cairo_pattern_destroy(content);
++				break;
++			}
++			case PUSH_INVERTED_MASKED:
++				cairo_set_source_rgb(cr, 0, 0, 0);
++				cairo_set_operator(cr, CAIRO_OPERATOR_DEST_OUT);
++				cairo_mask(cr, p->mask);
++				cairo_pop_group_to_source(cr);
++				cairo_set_operator(cr, p->op);
++				cairo_paint(cr);
++				cairo_pattern_destroy(p->mask);
++				break;
++			case PUSH_MASKED: {
++				cairo_pattern_t *content = cairo_pop_group(cr);
++				cairo_set_source(cr, content);
++				cairo_set_operator(cr, p->op);
++				cairo_mask(cr, p->mask);
++				cairo_pattern_destroy(content);
++				cairo_pattern_destroy(p->mask);
++				break;
++			}
+ 			case PUSH_COMPOSITE_CHILD: {
+ 				cairo_pattern_t *child = cairo_pop_group(cr);
+ 				composite(cr, p->op, p->mask, child);
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index 5260947..8991cef 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -241,23 +241,22 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRect(JNIEnv *env,
+ 		gtk_snapshot_pop(snapshot);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawLinearGradient(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jintArray colors_arr, jfloatArray positions_arr, jint tile_mode, jlong paint_ptr)
++/* The color stops of a gradient. GSK repeats a gradient but has no other tile modes: MIRROR is the stops there and
++ * back, to be repeated over twice the length; DECAL ends in transparent on both sides (inner: whether there is an
++ * outside before the first stop). */
++static GskColorStop *color_stops(JNIEnv *env, jintArray colors_arr, jfloatArray positions_arr, int tile_mode, bool inner, int *n_stops)
+ {
+-	/* TileMode.MIRROR is not supported by GSK and falls back to CLAMP */
+-	bool repeat = tile_mode == TILE_REPEAT;
+-	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
+-	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	graphene_rect_t bounds = GRAPHENE_RECT_INIT(left, top, right - left, bottom - top);
+-	jsize n_stops = (*env)->GetArrayLength(env, colors_arr);
++	jsize n = (*env)->GetArrayLength(env, colors_arr);
+ 	jint *colors = (*env)->GetIntArrayElements(env, colors_arr, NULL);
+ 	jfloat *positions = positions_arr ? (*env)->GetFloatArrayElements(env, positions_arr, NULL) : NULL;
+-	GskColorStop *stops = g_new(GskColorStop, n_stops);
+-	for (int i = 0; i < n_stops; i++) {
+-		float offset = positions ? positions[i] : i / (float)(n_stops - 1);
++	GskColorStop *stops = g_new0(GskColorStop, 2 * n + 2); /* [0] stays transparent, at 0 */
++	GskColorStop *first = stops + 1;
++	for (int i = 0; i < n; i++) {
++		float offset = positions ? positions[i] : i / (float)(n - 1);
+ 		/* GSK requires increasing offsets in [0, 1] */
+-		offset = CLAMP(offset, i > 0 ? stops[i - 1].offset : 0.f, 1.f);
+-		stops[i].offset = offset;
+-		stops[i].color = (GdkRGBA){
++		offset = CLAMP(offset, i > 0 ? first[i - 1].offset : 0.f, 1.f);
++		first[i].offset = offset;
++		first[i].color = (GdkRGBA){
+ 			.red = ((colors[i] >> 16) & 0xFF) / 255.f,
+ 			.green = ((colors[i] >> 8) & 0xFF) / 255.f,
+ 			.blue = (colors[i] & 0xFF) / 255.f,
+@@ -267,23 +266,132 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawLinearGradient(JNI
+ 	(*env)->ReleaseIntArrayElements(env, colors_arr, colors, JNI_ABORT);
+ 	if (positions)
+ 		(*env)->ReleaseFloatArrayElements(env, positions_arr, positions, JNI_ABORT);
++	if (tile_mode == TILE_MIRROR) {
++		for (int i = 0; i < n; i++) {
++			first[i].offset /= 2;
++			first[2 * n - 1 - i] = (GskColorStop){.offset = 1 - first[i].offset, .color = first[i].color};
++		}
++		n *= 2;
++	} else if (tile_mode == TILE_DECAL) {
++		first[n++] = (GskColorStop){.offset = 1};
++		if (inner)
++			n++;
++	}
++	if (!(tile_mode == TILE_DECAL && inner))
++		memmove(stops, first, n * sizeof(*stops));
++	*n_stops = n;
++	return stops;
++}
+ 
++/* the shader output is modulated by the paint's alpha */
++static void push_shader_paint(GdkSnapshot *snapshot, struct AndroidPaint *paint)
++{
+ 	if (paint->use_color_filter)
+ 		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
+-	/* the shader output is modulated by the paint's alpha */
+-	gtk_snapshot_push_opacity(snapshot, paint->color.alpha);
+-	if (x0 == x1 && y0 == y1) /* degenerate gradient: use the last color, like Skia does for CLAMP */
++	push_paint_alpha(snapshot, paint);
++}
++
++static void pop_shader_paint(GdkSnapshot *snapshot, struct AndroidPaint *paint)
++{
++	pop_paint_alpha(snapshot, paint);
++	if (paint->use_color_filter)
++		gtk_snapshot_pop(snapshot);
++}
++
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawLinearGradient(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat x0, jfloat y0, jfloat x1, jfloat y1, jintArray colors_arr, jfloatArray positions_arr, jint tile_mode, jlong paint_ptr)
++{
++	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	graphene_rect_t bounds = GRAPHENE_RECT_INIT(left, top, right - left, bottom - top);
++	int n_stops;
++	bool degenerate = x0 == x1 && y0 == y1;
++	GskColorStop *stops = color_stops(env, colors_arr, positions_arr, degenerate ? TILE_CLAMP : tile_mode, true, &n_stops);
++	if (tile_mode == TILE_MIRROR) {
++		x1 += x1 - x0;
++		y1 += y1 - y0;
++	}
++	push_shader_paint(snapshot, paint);
++	if (degenerate) /* use the last color, like Skia does for CLAMP */
+ 		gtk_snapshot_append_color(snapshot, &stops[n_stops - 1].color, &bounds);
+-	else if (repeat)
++	else if (tile_mode == TILE_REPEAT || tile_mode == TILE_MIRROR)
+ 		gtk_snapshot_append_repeating_linear_gradient(snapshot, &bounds, &GRAPHENE_POINT_INIT(x0, y0), &GRAPHENE_POINT_INIT(x1, y1), stops, n_stops);
+ 	else
+ 		gtk_snapshot_append_linear_gradient(snapshot, &bounds, &GRAPHENE_POINT_INIT(x0, y0), &GRAPHENE_POINT_INIT(x1, y1), stops, n_stops);
+-	gtk_snapshot_pop(snapshot);
+-	if (paint->use_color_filter)
+-		gtk_snapshot_pop(snapshot);
++	pop_shader_paint(snapshot, paint);
++	g_free(stops);
++}
++
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRadialGradient(JNIEnv *env, jobject this, jlong snapshot_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat start_x, jfloat start_y, jfloat start_radius, jfloat end_x, jfloat end_y, jfloat end_radius, jintArray colors_arr, jfloatArray positions_arr, jint tile_mode, jlong paint_ptr)
++{
++	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	graphene_rect_t bounds = GRAPHENE_RECT_INIT(left, top, right - left, bottom - top);
++	push_shader_paint(snapshot, paint);
++	if (start_x != end_x || start_y != end_y || start_radius >= end_radius) {
++		/* GSK only has concentric circles */
++		cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &bounds);
++		cairo_pattern_t *pattern = android_radial_pattern(env, start_x, start_y, start_radius, end_x, end_y, end_radius, colors_arr, positions_arr, tile_mode);
++		cairo_set_source(cr, pattern);
++		cairo_paint(cr);
++		cairo_pattern_destroy(pattern);
++		cairo_destroy(cr);
++	} else {
++		int n_stops;
++		GskColorStop *stops = color_stops(env, colors_arr, positions_arr, tile_mode, start_radius > 0, &n_stops);
++		float start = start_radius / end_radius;
++		graphene_point_t center = GRAPHENE_POINT_INIT(end_x, end_y);
++		if (tile_mode == TILE_REPEAT || tile_mode == TILE_MIRROR)
++			gtk_snapshot_append_repeating_radial_gradient(snapshot, &bounds, &center, end_radius, end_radius, start, tile_mode == TILE_MIRROR ? 2 - start : 1, stops, n_stops);
++		else
++			gtk_snapshot_append_radial_gradient(snapshot, &bounds, &center, end_radius, end_radius, start, 1, stops, n_stops);
++		g_free(stops);
++	}
++	pop_shader_paint(snapshot, paint);
++}
++
++/* Android's sweep starts to the right of the center, GSK's above it; both go clockwise */
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawSweepGradient(JNIEnv *env, jobject this, jlong snapshot_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat cx, jfloat cy, jintArray colors_arr, jfloatArray positions_arr, jlong paint_ptr)
++{
++	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	int n_stops;
++	GskColorStop *stops = color_stops(env, colors_arr, positions_arr, TILE_CLAMP, false, &n_stops);
++	push_shader_paint(snapshot, paint);
++	gtk_snapshot_append_conic_gradient(snapshot, &GRAPHENE_RECT_INIT(left, top, right - left, bottom - top), &GRAPHENE_POINT_INIT(cx, cy), 90, stops, n_stops);
++	pop_shader_paint(snapshot, paint);
+ 	g_free(stops);
+ }
+ 
++/* the drawing up to the first pop is the mask for the drawing up to the second */
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1pushMask(JNIEnv *env, jobject this, jlong snapshot_ptr, jboolean inverted)
++{
++	gtk_snapshot_push_mask(GTK_SNAPSHOT(_PTR(snapshot_ptr)), inverted ? GSK_MASK_MODE_INVERTED_ALPHA : GSK_MASK_MODE_ALPHA);
++}
++
++/* GSK's blur radius is twice the sigma */
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1pushBlur(JNIEnv *env, jobject this, jlong snapshot_ptr, jfloat sigma)
++{
++	gtk_snapshot_push_blur(GTK_SNAPSHOT(_PTR(snapshot_ptr)), 2 * sigma);
++}
++
++/* the drawing up to the second pop is blended onto the one up to the first, with the mode of this BlendMode ordinal;
++ * false for the Porter-Duff modes, which are composited */
++JNIEXPORT jboolean JNICALL Java_android_atl_GskCanvas_native_1pushBlend(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jint mode)
++{
++	static const int modes[] = {
++		[3] = GSK_BLEND_MODE_DEFAULT + 1, [13] = GSK_BLEND_MODE_MULTIPLY + 1, [14] = GSK_BLEND_MODE_SCREEN + 1,
++		[15] = GSK_BLEND_MODE_OVERLAY + 1, [16] = GSK_BLEND_MODE_DARKEN + 1, [17] = GSK_BLEND_MODE_LIGHTEN + 1,
++		[18] = GSK_BLEND_MODE_COLOR_DODGE + 1, [19] = GSK_BLEND_MODE_COLOR_BURN + 1, [20] = GSK_BLEND_MODE_HARD_LIGHT + 1,
++		[21] = GSK_BLEND_MODE_SOFT_LIGHT + 1, [22] = GSK_BLEND_MODE_DIFFERENCE + 1, [23] = GSK_BLEND_MODE_EXCLUSION + 1,
++		[24] = GSK_BLEND_MODE_MULTIPLY + 1, [25] = GSK_BLEND_MODE_HUE + 1, [26] = GSK_BLEND_MODE_SATURATION + 1,
++		[27] = GSK_BLEND_MODE_COLOR + 1, [28] = GSK_BLEND_MODE_LUMINOSITY + 1,
++	};
++	if (mode < 0 || mode >= G_N_ELEMENTS(modes) || !modes[mode])
++		return JNI_FALSE;
++	gtk_snapshot_push_blend(GTK_SNAPSHOT(_PTR(snapshot_ptr)), modes[mode] - 1);
++	return JNI_TRUE;
++}
++
+ /* extent of an inverse fill, as Canvas.drawPaint() */
+ #define INVERSE_FILL_EXTENT 100000.f
+ 
+diff --git a/src/api-impl/android/atl/CairoCanvas.java b/src/api-impl/android/atl/CairoCanvas.java
+index 8815e73..25a7ed9 100644
+--- a/src/api-impl/android/atl/CairoCanvas.java
++++ b/src/api-impl/android/atl/CairoCanvas.java
+@@ -84,6 +84,10 @@ public class CairoCanvas extends GskCanvas {
+ 	@Override protected native void native_drawPath(long canvas, long path, int fill_rule, boolean inverse, long paint);
+ 	@Override protected native void native_fillBitmapShader(long canvas, long surface, float left, float top, float right, float bottom, int tile_x, int tile_y, long paint);
+ 	@Override protected native void native_drawLinearGradient(long canvas, float left, float top, float right, float bottom, float x0, float y0, float x1, float y1, int[] colors, float[] positions, int tile_mode, long paint);
++	@Override protected native void native_drawRadialGradient(long canvas, float left, float top, float right, float bottom, float start_x, float start_y, float start_radius, float end_x, float end_y, float end_radius, int[] colors, float[] positions, int tile_mode, long paint);
++	@Override protected native void native_drawSweepGradient(long canvas, float left, float top, float right, float bottom, float cx, float cy, int[] colors, float[] positions, long paint);
++	@Override protected native void native_pushMask(long canvas, boolean inverted);
++	@Override protected native void native_pushBlur(long canvas, float sigma);
+ 	@Override protected native void native_translate(long canvas, float dx, float dy);
+ 	@Override protected native void native_rotate(long canvas, float degrees);
+ 	@Override protected native void native_save(long canvas);
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index 0efa8e6..f44797b 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -20,6 +20,8 @@ public class GskCanvas extends DisplayListCanvas {
+ 	private BitSet layer_levels = new BitSet();
+ 	private int layers = 0;
+ 	protected boolean compositing = false;
++	/* whether drawBitmap() draws an alpha-only bitmap as the mask of itself */
++	private boolean drawing_mask;
+ 	/* the snapshot is drawn into a bitmap (android.graphics.Canvas): it starts transparent, like a layer */
+ 	public boolean offscreen = false;
+ 	/* AOSP RecordingCanvas: the size of what is recorded (the view or render node), set before drawing */
+@@ -207,7 +209,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 	protected boolean drawComposited(Paint paint, Drawing coverage, Drawing drawing) {
+ 		int op;
+ 		if (compositing || (layers == 0 && !offscreen) || (op = compositeOp(paint)) < 0 || !native_pushComposite(snapshot, op))
+-			return false;
++			return drawBlurred(paint, coverage);
+ 		Paint coverage_paint = new Paint(paint);
+ 		coverage_paint.setShader(null);
+ 		coverage_paint.setColorFilter(null);
+@@ -225,6 +227,49 @@ public class GskCanvas extends DisplayListCanvas {
+ 		return true;
+ 	}
+ 
++	/* AOSP Paint.setMaskFilter(BlurMaskFilter): the coverage of the drawing is blurred, then filled with the paint's
++	 * color or shader; SOLID keeps the drawing itself on it, INNER only what is within the drawing, OUTER only what is
++	 * outside of it */
++	private boolean drawBlurred(Paint paint, Drawing coverage) {
++		if (paint == null || !(paint.getMaskFilter() instanceof BlurMaskFilter) || ((BlurMaskFilter)paint.getMaskFilter()).sigma <= 0)
++			return false;
++		BlurMaskFilter filter = (BlurMaskFilter)paint.getMaskFilter();
++		Paint coverage_paint = coverageOf(paint);
++		Paint fill = new Paint(paint);
++		fill.setMaskFilter(null);
++		fill.setXfermode(null);
++		fill.setStyle(Paint.Style.FILL);
++		fill.clearShadowLayer();
++		boolean cut = filter.blur == BlurMaskFilter.Blur.INNER || filter.blur == BlurMaskFilter.Blur.OUTER;
++		if (cut) {
++			native_pushMask(snapshot, filter.blur == BlurMaskFilter.Blur.OUTER);
++			coverage.draw(coverage_paint);
++			native_pop(snapshot, 1);
++		}
++		native_pushMask(snapshot, false);
++		native_pushBlur(snapshot, filter.sigma);
++		coverage.draw(coverage_paint);
++		native_pop(snapshot, 1);
++		if (filter.blur == BlurMaskFilter.Blur.SOLID)
++			coverage.draw(coverage_paint);
++		native_pop(snapshot, 1);
++		drawRect(-100000, -100000, 100000, 100000, fill);
++		native_pop(snapshot, cut ? 2 : 1);
++		return true;
++	}
++
++	/* the paint that draws the shape alone, opaque */
++	private static Paint coverageOf(Paint paint) {
++		Paint coverage_paint = new Paint(paint);
++		coverage_paint.setShader(null);
++		coverage_paint.setColorFilter(null);
++		coverage_paint.setXfermode(null);
++		coverage_paint.setMaskFilter(null);
++		coverage_paint.clearShadowLayer();
++		coverage_paint.setColor(Color.WHITE);
++		return coverage_paint;
++	}
++
+ 	@Override
+ 	public int saveLayer(RectF bounds, Paint paint, int flags) {
+ 		return bounds != null ? saveLayerOf(bounds.left, bounds.top, bounds.right, bounds.bottom, true, paint) : saveLayerOf(0, 0, 0, 0, false, paint);
+@@ -308,8 +353,33 @@ public class GskCanvas extends DisplayListCanvas {
+ 		 * bitmaps it has recycled internally) */
+ 		if (!bitmap.isPremultiplied() && bitmap.getConfig() == Bitmap.Config.ARGB_8888 && bitmap.hasAlpha())
+ 			throw new RuntimeException("Canvas: trying to use a non-premultiplied bitmap " + bitmap);
+-		if (drawComposited(paint, p -> native_drawRect(snapshot, dst.left, dst.top, dst.right, dst.bottom, p.paint), p -> drawBitmap(bitmap, src, dst, p)))
++		/* Skia draws an alpha-only bitmap as a mask, any other one as its rectangle with the bitmap as shader */
++		if (drawComposited(paint, p -> {
++			if (bitmap.getConfig() == Bitmap.Config.ALPHA_8)
++				drawBitmap(bitmap, src, dst, p);
++			else
++				native_drawRect(snapshot, dst.left, dst.top, dst.right, dst.bottom, p.paint);
++		}, p -> drawBitmap(bitmap, src, dst, p)))
++			return;
++		/* an alpha-only bitmap is a mask for the paint's color or shader (the native cairo drawing does the color itself) */
++		if (bitmap.getConfig() == Bitmap.Config.ALPHA_8 && paint != null && !drawing_mask && (draws(paint.getShader()) || !drawsBlendMode())) {
++			Paint fill = new Paint(paint);
++			fill.setStyle(Paint.Style.FILL);
++			fill.setXfermode(null);
++			fill.clearShadowLayer();
++			native_pushMask(snapshot, false);
++			drawing_mask = true;
++			try {
++				drawBitmap(bitmap, src, dst, coverageOf(paint));
++			} finally {
++				drawing_mask = false;
++			}
++			native_pop(snapshot, 1);
++			if (!fillWithShader(dst.left, dst.top, dst.right, dst.bottom, fill))
++				native_drawRect(snapshot, dst.left, dst.top, dst.right, dst.bottom, fill.paint);
++			native_pop(snapshot, 1);
+ 			return;
++		}
+ 		/* under the bitmap's lock: another thread may change its pixels meanwhile (see Bitmap) */
+ 		synchronized (bitmap) {
+ 			if (src == null)
+@@ -324,55 +394,120 @@ public class GskCanvas extends DisplayListCanvas {
+ 	 * has no shader or the shader is not supported.
+ 	 */
+ 	private boolean fillWithShader(float left, float top, float right, float bottom, Paint paint) {
+-		if (paint != null && paint.getStyle() == Paint.Style.FILL && paint.getShader() instanceof BitmapShader) {
+-			/* the bitmap, mapped by the shader's local matrix (AOSP SkBitmapProcShader); outside the bitmap
+-			 * each axis follows its TileMode. The area is mapped back into the shader's coordinates */
+-			BitmapShader shader = (BitmapShader)paint.getShader();
+-			if (shader.bitmap == null)
+-				return false;
+-			Matrix local = new Matrix();
+-			RectF area = new RectF(left, top, right, bottom);
+-			save();
+-			clipRect(left, top, right, bottom);
+-			if (shader.getLocalMatrix(local)) {
+-				Matrix inverse = new Matrix();
+-				if (!local.invert(inverse)) {
+-					restore();
+-					return true;
+-				}
+-				inverse.mapRect(area);
+-				concat(local);
+-			}
+-			synchronized (shader.bitmap) {
+-				native_fillBitmapShader(snapshot, imageOf(shader.bitmap), area.left, area.top, area.right, area.bottom,
+-				                        tileModeInt(shader.tileX), tileModeInt(shader.tileY), paint.paint);
+-			}
+-			restore();
+-			return true;
+-		}
+-		if (paint == null || paint.getStyle() != Paint.Style.FILL || !(paint.getShader() instanceof LinearGradient))
++		if (paint == null || paint.getStyle() != Paint.Style.FILL || !draws(paint.getShader()))
+ 			return false;
+-		LinearGradient gradient = (LinearGradient)paint.getShader();
+-		/* AOSP Shader.setLocalMatrix(): the gradient is defined in the coordinates the local matrix maps
+-		 * to the canvas; the area is mapped back into them. A local matrix that cannot be inverted draws nothing */
++		Shader shader = paint.getShader();
++		/* AOSP Shader.setLocalMatrix(): the shader is defined in the coordinates the local matrix maps to the
++		 * canvas; the area is mapped back into them. A local matrix that cannot be inverted draws nothing */
+ 		Matrix local = new Matrix();
+-		boolean has_local = gradient.getLocalMatrix(local);
+ 		RectF area = new RectF(left, top, right, bottom);
+-		if (has_local) {
++		int count = save();
++		if (shader.getLocalMatrix(local)) {
+ 			Matrix inverse = new Matrix();
+-			if (!local.invert(inverse))
++			if (!local.invert(inverse)) {
++				restoreToCount(count);
+ 				return true;
++			}
++			clipRect(left, top, right, bottom);
+ 			inverse.mapRect(area);
+-			save();
+ 			concat(local);
++		} else if (shader instanceof BitmapShader) {
++			clipRect(left, top, right, bottom);
+ 		}
+-		native_drawLinearGradient(snapshot, area.left, area.top, area.right, area.bottom, gradient.x0, gradient.y0, gradient.x1, gradient.y1,
+-		                          gradient.colors, gradient.positions, tileModeInt(gradient.tileMode), paint.paint);
+-		if (has_local)
+-			restore();
++		if (shader instanceof BitmapShader) {
++			/* outside the bitmap each axis follows its TileMode */
++			BitmapShader bitmap = (BitmapShader)shader;
++			synchronized (bitmap.bitmap) {
++				native_fillBitmapShader(snapshot, imageOf(bitmap.bitmap), area.left, area.top, area.right, area.bottom,
++				                        tileModeInt(bitmap.tileX), tileModeInt(bitmap.tileY), paint.paint);
++			}
++		} else if (shader instanceof LinearGradient) {
++			LinearGradient gradient = (LinearGradient)shader;
++			native_drawLinearGradient(snapshot, area.left, area.top, area.right, area.bottom, gradient.x0, gradient.y0, gradient.x1, gradient.y1,
++			                          gradient.colors, gradient.positions, tileModeInt(gradient.tileMode), paint.paint);
++		} else if (shader instanceof RadialGradient) {
++			RadialGradient gradient = (RadialGradient)shader;
++			native_drawRadialGradient(snapshot, area.left, area.top, area.right, area.bottom, gradient.startX, gradient.startY, gradient.startRadius,
++			                          gradient.endX, gradient.endY, gradient.endRadius, gradient.colors, gradient.positions,
++			                          tileModeInt(gradient.tileMode), paint.paint);
++		} else if (shader instanceof SweepGradient) {
++			SweepGradient gradient = (SweepGradient)shader;
++			native_drawSweepGradient(snapshot, area.left, area.top, area.right, area.bottom, gradient.mCx, gradient.mCy,
++			                         gradient.mColors, gradient.mPositions, paint.paint);
++		} else {
++			fillWithComposeShader(area, (ComposeShader)shader, paint);
++		}
++		restoreToCount(count);
+ 		return true;
+ 	}
+ 
++	/* the shaders fillWithShader() draws; a paint with another one (RuntimeShader) draws its color */
++	private static boolean draws(Shader shader) {
++		if (shader instanceof ComposeShader)
++			return draws(((ComposeShader)shader).shaderA) && draws(((ComposeShader)shader).shaderB);
++		return shader instanceof BitmapShader || shader instanceof LinearGradient || shader instanceof RadialGradient || shader instanceof SweepGradient;
++	}
++
++	/* the first shader, and the second on it with the mode, in a layer with the paint's alpha and color filter */
++	private void fillWithComposeShader(RectF area, ComposeShader shader, Paint paint) {
++		boolean was_compositing = compositing;
++		compositing = false;
++		Paint layer = new Paint();
++		layer.setAlpha(paint.getAlpha());
++		layer.setColorFilter(paint.getColorFilter());
++		int count = saveLayer(area, layer);
++		Paint a = new Paint();
++		a.setShader(shader.shaderA);
++		Paint b = new Paint();
++		b.setShader(shader.shaderB);
++		shader.applyMode(b);
++		BlendMode mode = b.getBlendMode();
++		if (!drawsBlendMode() && mode != null && native_pushBlend(snapshot, mode.ordinal())) {
++			b.setXfermode(null);
++			drawRect(area, a);
++			native_pop(snapshot, 1);
++			drawRect(area, b);
++			native_pop(snapshot, 1);
++		} else {
++			drawRect(area, a);
++			drawRect(area, b);
++		}
++		restoreToCount(count);
++		compositing = was_compositing;
++	}
++
++	/* An outline, a line or a text with a shader: the drawing itself, opaque, is the mask for its bounds filled with
++	 * the shader. False if the paint has no shader that is drawn. */
++	private boolean drawShaded(Paint paint, RectF bounds, Drawing drawing) {
++		if (paint == null || !draws(paint.getShader()))
++			return false;
++		Paint coverage_paint = coverageOf(paint);
++		Paint fill = new Paint(paint);
++		fill.setStyle(Paint.Style.FILL);
++		fill.setXfermode(null);
++		native_pushMask(snapshot, false);
++		drawing.draw(coverage_paint);
++		native_pop(snapshot, 1);
++		fillWithShader(bounds.left, bounds.top, bounds.right, bounds.bottom, fill);
++		native_pop(snapshot, 1);
++		return true;
++	}
++
++	/* the bounds of the points (x, y, x, y, ...) with an outline of the paint, or with glyphs at them */
++	private static RectF boundsOf(float[] points, int offset, int count, Paint paint, float margin) {
++		RectF bounds = new RectF(points[offset], points[offset + 1], points[offset], points[offset + 1]);
++		for (int i = offset + 2; i + 1 < offset + count; i += 2)
++			bounds.union(points[i], points[i + 1]);
++		bounds.inset(-margin, -margin);
++		return bounds;
++	}
++
++	/* how far an outline can reach out of the path */
++	private static float outlineMargin(Paint paint) {
++		float half = Math.max(paint.getStrokeWidth(), 1) / 2;
++		return paint.getStrokeJoin() == Paint.Join.MITER ? half * Math.max(paint.getStrokeMiter(), 1.5f) : half * 1.5f;
++	}
++
+ 	/* the image the native drawing draws a bitmap from: here its GdkTexture */
+ 	protected long imageOf(Bitmap bitmap) {
+ 		return bitmap.getTexture();
+@@ -414,6 +549,9 @@ public class GskCanvas extends DisplayListCanvas {
+ 			restore();
+ 			if (drawn)
+ 				return;
++			bounds.inset(-outlineMargin(paint), -outlineMargin(paint));
++			if (drawShaded(paint, bounds, p -> drawPath(path, p)))
++				return;
+ 		}
+ 		if (path != null)
+ 			native_drawPath(snapshot, path.getGskPath(), path.getFillType().fill_rule, path.isInverseFillType(), paint != null ? paint.paint : default_paint.paint);
+@@ -446,6 +584,11 @@ public class GskCanvas extends DisplayListCanvas {
+ 		}
+ 		if (drawComposited(paint, p -> drawText(text, x, y, p), p -> drawText(text, x, y, p)))
+ 			return;
++		if (paint != null && paint.getShader() != null) {
++			float margin = paint.getTextSize() * 2, width = paint.measureText(text);
++			if (drawShaded(paint, new RectF(x - width - margin, y - margin, x + width + margin, y + margin), p -> drawText(text, x, y, p)))
++				return;
++		}
+ 		native_drawText(snapshot, text, x, y, paint != null ? paint.paint : default_paint.paint);
+ 	}
+ 
+@@ -454,6 +597,9 @@ public class GskCanvas extends DisplayListCanvas {
+ 		checkGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, paint);
+ 		if (drawComposited(paint, p -> drawGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, p), p -> drawGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, p)))
+ 			return;
++		if (glyphCount > 0 && drawShaded(paint, boundsOf(positions, positionOffset, glyphCount * 2, paint, paint.getTextSize() * 2),
++		                                 p -> drawGlyphs(glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font, p)))
++			return;
+ 		native_drawGlyphs(snapshot, glyphIds, glyphIdOffset, positions, positionOffset, glyphCount, font.getFamilyName(), font.getStyle().getWeight(), font.getStyle().getSlant(), paint.paint);
+ 	}
+ 
+@@ -461,6 +607,10 @@ public class GskCanvas extends DisplayListCanvas {
+ 	public void drawLine(float startX, float startY, float stopX, float stopY, Paint paint) {
+ 		if (drawComposited(paint, p -> drawLine(startX, startY, stopX, stopY, p), p -> drawLine(startX, startY, stopX, stopY, p)))
+ 			return;
++		if (paint != null && paint.getShader() != null) {
++			drawLines(new float[] {startX, startY, stopX, stopY}, 0, 4, paint);
++			return;
++		}
+ 		native_drawLine(snapshot, startX, startY, stopX, stopY, paint != null ? paint.paint : default_paint.paint);
+ 	}
+ 
+@@ -470,6 +620,10 @@ public class GskCanvas extends DisplayListCanvas {
+ 			throw new ArrayIndexOutOfBoundsException();
+ 		if (drawComposited(paint, p -> drawLines(points, offset, count, p), p -> drawLines(points, offset, count, p)))
+ 			return;
++		if (count >= 4 && paint != null && paint.getShader() != null) {
++			if (drawShaded(paint, boundsOf(points, offset, count, paint, outlineMargin(paint)), p -> drawLines(points, offset, count, p)))
++				return;
++		}
+ 		native_drawLines(snapshot, points, offset, count, paint != null ? paint.paint : default_paint.paint);
+ 	}
+ 
+@@ -580,6 +734,11 @@ public class GskCanvas extends DisplayListCanvas {
+ 	protected native void native_drawPath(long snapshot, long path, int fill_rule, boolean inverse, long paint);
+ 	protected native void native_fillBitmapShader(long snapshot, long texture, float left, float top, float right, float bottom, int tile_x, int tile_y, long paint);
+ 	protected native void native_drawLinearGradient(long snapshot, float left, float top, float right, float bottom, float x0, float y0, float x1, float y1, int[] colors, float[] positions, int tile_mode, long paint);
++	protected native void native_drawRadialGradient(long snapshot, float left, float top, float right, float bottom, float start_x, float start_y, float start_radius, float end_x, float end_y, float end_radius, int[] colors, float[] positions, int tile_mode, long paint);
++	protected native void native_drawSweepGradient(long snapshot, float left, float top, float right, float bottom, float cx, float cy, int[] colors, float[] positions, long paint);
++	protected native void native_pushMask(long snapshot, boolean inverted);
++	protected native void native_pushBlur(long snapshot, float sigma);
++	private static native boolean native_pushBlend(long snapshot, int mode);
+ 	protected native void native_translate(long snapshot, float dx, float dy);
+ 	protected native void native_rotate(long snapshot, float degrees);
+ 	protected native void native_save(long snapshot);
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index d489bd5..1822520 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -902,8 +902,8 @@ public final class Bitmap implements Parcelable {
+ 		return requestPremultiplied && config != Config.RGB_565 && hasAlpha;
+ 	}
+ 
+-	/* AOSP Bitmap.extractAlpha(): a mutable ALPHA_8 bitmap of the alpha channel. A paint's MaskFilter (the blur
+-	 * that makes the offset non-zero) is not applied in ATL, so offsetXY is 0, 0 */
++	/* AOSP Bitmap.extractAlpha(): a mutable ALPHA_8 bitmap of the alpha channel. With a paint that has a
++	 * BlurMaskFilter it is blurred and that much larger, and offsetXY is where it starts */
+ 	public Bitmap extractAlpha() {
+ 		return extractAlpha(null, null);
+ 	}
+@@ -916,10 +916,19 @@ public final class Bitmap implements Parcelable {
+ 			colors[i] &= 0xff000000;
+ 		Bitmap bm = createBitmap(w, h, Config.ALPHA_8);
+ 		bm.setPixels(colors, 0, w, 0, 0, w, h);
++		int margin = 0;
++		if (paint != null && paint.getMaskFilter() instanceof BlurMaskFilter) {
++			margin = (int)Math.ceil(3 * ((BlurMaskFilter)paint.getMaskFilter()).sigma);
++			Bitmap blurred = createBitmap(w + 2 * margin, h + 2 * margin, Config.ALPHA_8);
++			Paint blur = new Paint();
++			blur.setMaskFilter(paint.getMaskFilter());
++			new Canvas(blurred).drawBitmap(bm, margin, margin, blur);
++			bm = blurred;
++		}
+ 		bm.setDensity(getDensity());
+ 		if (offsetXY != null) {
+-			offsetXY[0] = 0;
+-			offsetXY[1] = 0;
++			offsetXY[0] = -margin;
++			offsetXY[1] = -margin;
+ 		}
+ 		return bm;
+ 	}
+diff --git a/src/api-impl/android/graphics/BlurMaskFilter.java b/src/api-impl/android/graphics/BlurMaskFilter.java
+index 29b0d26..0001e49 100644
+--- a/src/api-impl/android/graphics/BlurMaskFilter.java
++++ b/src/api-impl/android/graphics/BlurMaskFilter.java
+@@ -11,5 +11,12 @@ public class BlurMaskFilter extends MaskFilter {
+ 	}
+ 	;
+ 
+-	public BlurMaskFilter(float radius, Blur blur) {}
++	/* android.atl.GskCanvas draws with them; hwui makes a blur of this sigma from the radius (Blur::convertRadiusToSigma()) */
++	public final float sigma;
++	public final Blur blur;
++
++	public BlurMaskFilter(float radius, Blur blur) {
++		this.sigma = radius > 0 ? 0.57735f * radius + 0.5f : 0;
++		this.blur = blur;
++	}
+ }
+diff --git a/src/api-impl/android/graphics/ComposeShader.java b/src/api-impl/android/graphics/ComposeShader.java
+index 5d5fa2a..b553ac4 100644
+--- a/src/api-impl/android/graphics/ComposeShader.java
++++ b/src/api-impl/android/graphics/ComposeShader.java
+@@ -1,15 +1,39 @@
+ package android.graphics;
+ 
++/* android.atl.GskCanvas draws the first shader and then the second with the mode */
+ public class ComposeShader extends Shader {
+ 
+-	/* AOSP ComposeShader(Shader, Shader, Xfermode) (deprecated): like the other forms, not drawn by ATL */
+-	public ComposeShader(Shader shaderA, Shader shaderB, Xfermode mode) {
++	public final Shader shaderA;
++	public final Shader shaderB;
++	private final Xfermode xfermode;
++	private final BlendMode blendMode;
++
++	private ComposeShader(Shader shaderA, Shader shaderB, Xfermode xfermode, BlendMode blendMode) {
+ 		if (shaderA == null || shaderB == null)
+ 			throw new IllegalArgumentException("Shader parameters must not be null");
++		this.shaderA = shaderA;
++		this.shaderB = shaderB;
++		this.xfermode = xfermode;
++		this.blendMode = blendMode;
+ 	}
+ 
+-	public ComposeShader(Shader shader1, Shader shader2, PorterDuff.Mode mode) {}
++	public ComposeShader(Shader shaderA, Shader shaderB, Xfermode mode) {
++		this(shaderA, shaderB, mode, null);
++	}
+ 
+-	/* AOSP ComposeShader(Shader, Shader, BlendMode); like the PorterDuff.Mode form not drawn by ATL */
+-	public ComposeShader(Shader dst, Shader src, BlendMode blendMode) {}
++	public ComposeShader(Shader shaderA, Shader shaderB, PorterDuff.Mode mode) {
++		this(shaderA, shaderB, new PorterDuffXfermode(mode), null);
++	}
++
++	public ComposeShader(Shader shaderA, Shader shaderB, BlendMode blendMode) {
++		this(shaderA, shaderB, null, blendMode);
++	}
++
++	/** gives the paint the mode in which the second shader is drawn */
++	public void applyMode(Paint paint) {
++		if (blendMode != null)
++			paint.setBlendMode(blendMode);
++		else
++			paint.setXfermode(xfermode);
++	}
+ }
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index dd88ee6..6a35354 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -82,6 +82,14 @@ public class Paint {
+ 		shadow_layer_dy = paint.shadow_layer_dy;
+ 		shadow_layer_color = paint.shadow_layer_color;
+ 		text_skew_x = paint.text_skew_x;
++		align = paint.align;
++		shader = paint.shader;
++		xfermode = paint.xfermode;
++		color_filter = paint.color_filter;
++		mask_filter = paint.mask_filter;
++		start_hyphen_edit = paint.start_hyphen_edit;
++		end_hyphen_edit = paint.end_hyphen_edit;
++		font_variation_override = paint.font_variation_override;
+ 	}
+ 
+ 	private void setFlag(int flag, boolean on) {
+@@ -1062,6 +1070,8 @@ public class Paint {
+ 	}
+ 
+ 	public void set(Paint paint) {
++		if (paint == this)
++			return;
+ 		native_recycle(this.paint);
+ 		this.paint = native_clone(paint.paint);
+ 		copyJavaState(paint);
+diff --git a/src/api-impl/android/graphics/RadialGradient.java b/src/api-impl/android/graphics/RadialGradient.java
+index 87fc9dc..e6bbc16 100644
+--- a/src/api-impl/android/graphics/RadialGradient.java
++++ b/src/api-impl/android/graphics/RadialGradient.java
+@@ -2,7 +2,15 @@ package android.graphics;
+ 
+ public class RadialGradient extends Shader {
+ 
+-	public RadialGradient(float x, float y, float radius, int[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {}
++	/* android.atl.GskCanvas draws it, from the focal circle (start) to the circle (end) */
++	public final float startX, startY, startRadius, endX, endY, endRadius;
++	public final int[] colors;
++	public final float[] positions;
++	public final TileMode tileMode;
++
++	public RadialGradient(float x, float y, float radius, int[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {
++		this(x, y, 0, x, y, radius, colors, positions, tileMode);
++	}
+ 
+ 	public RadialGradient(float x, float y, float radius, long[] colors, float[] positions, android.graphics.Shader.TileMode tileMode) {
+ 		this(x, y, radius, toArgb(colors), positions, tileMode);
+@@ -10,12 +18,27 @@ public class RadialGradient extends Shader {
+ 
+ 	/* AOSP two-point conical form: the same argument checks as AOSP; like the other forms the gradient itself is not kept */
+ 	public RadialGradient(float startX, float startY, float startRadius, float endX, float endY, float endRadius, long[] colors, float[] stops, android.graphics.Shader.TileMode tileMode) {
++		this(startX, startY, startRadius, endX, endY, endRadius, toArgb(colors), stops, tileMode);
++	}
++
++	private RadialGradient(float startX, float startY, float startRadius, float endX, float endY, float endRadius, int[] colors, float[] stops, TileMode tileMode) {
+ 		if (startRadius < 0)
+ 			throw new IllegalArgumentException("starting/focal radius must be >= 0");
+ 		if (endRadius <= 0)
+ 			throw new IllegalArgumentException("ending radius must be > 0");
+ 		if (stops != null && colors.length != stops.length)
+ 			throw new IllegalArgumentException("color and position arrays must be of equal length");
++		if (colors.length < 2)
++			throw new IllegalArgumentException("needs >= 2 number of colors");
++		this.startX = startX;
++		this.startY = startY;
++		this.startRadius = startRadius;
++		this.endX = endX;
++		this.endY = endY;
++		this.endRadius = endRadius;
++		this.colors = colors.clone();
++		this.positions = stops != null ? stops.clone() : null;
++		this.tileMode = tileMode;
+ 	}
+ 
+ 	public RadialGradient(float centerX, float centerY, float radius, int centerColor, int edgeColor, android.graphics.Shader.TileMode tileMode) {
+diff --git a/src/api-impl/android/graphics/SweepGradient.java b/src/api-impl/android/graphics/SweepGradient.java
+index 1c02609..c7fc0e1 100644
+--- a/src/api-impl/android/graphics/SweepGradient.java
++++ b/src/api-impl/android/graphics/SweepGradient.java
+@@ -28,10 +28,11 @@ public class SweepGradient extends Shader {
+ 	 */
+ 	private int mType;
+ 
+-	private float mCx;
+-	private float mCy;
+-	private int[] mColors;
+-	private float[] mPositions;
++	/* android.atl.GskCanvas draws it with these */
++	public float mCx;
++	public float mCy;
++	public int[] mColors;
++	public float[] mPositions;
+ 	private int mColor0;
+ 	private int mColor1;
+ 
+@@ -96,6 +97,7 @@ public class SweepGradient extends Shader {
+ 		mType = TYPE_COLOR_START_AND_COLOR_END;
+ 		mCx = cx;
+ 		mCy = cy;
++		mColors = new int[] {color0, color1};
+ 		mColor0 = color0;
+ 		mColor1 = color1;
+ 	}

@@ -1,0 +1,290 @@
+From 539c5a32a5f3c2397687295c687e7483f414f208 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 06:40:55 +0000
+Subject: [PATCH] Keep the framebuffer of an app's surface behind the name 0
+
+glGetIntegerv() told the app the name of the object that stands for framebuffer 0, one of several that change with
+each eglSwapBuffers(). SuperTuxKart binds the name it got at its start for each frame. glDrawBuffers(),
+glReadBuffer(), glInvalidateFramebuffer() and the like now also take the parts of framebuffer 0.
+---
+ src/api-impl-jni/android_opengl_GLES20.c |   4 +-
+ src/api-impl-jni/android_opengl_GLES30.c |  15 +--
+ src/libandroid/egl.c                     | 141 ++++++++++++++++++++++-
+ src/libandroid/native_window.h           |   5 +
+ 4 files changed, 152 insertions(+), 13 deletions(-)
+
+diff --git a/src/api-impl-jni/android_opengl_GLES20.c b/src/api-impl-jni/android_opengl_GLES20.c
+index e7fd09e..59749de 100644
+--- a/src/api-impl-jni/android_opengl_GLES20.c
++++ b/src/api-impl-jni/android_opengl_GLES20.c
+@@ -23,7 +23,7 @@ JNIEXPORT jint JNICALL Java_android_opengl_GLES20_glGetError(JNIEnv *env, jclass
+ JNIEXPORT void JNICALL Java_android_opengl_GLES20_glGetIntegerv__I_3II(JNIEnv *env, jclass, jint pname, jintArray params_ref, jint offset)
+ {
+ 	jint *params = (*env)->GetIntArrayElements(env, params_ref, NULL);
+-	glGetIntegerv((GLenum)pname, params + offset);
++	bionic_glGetIntegerv((GLenum)pname, params + offset);
+ 	(*env)->ReleaseIntArrayElements(env, params_ref, params, 0);
+ }
+ 
+@@ -439,7 +439,7 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES20_glGetIntegerv__ILjava_nio_IntB
+ 	jarray array_ref;
+ 	jbyte *array;
+ 	GLvoid *params = get_nio_buffer(env, params_buf, &array_ref, &array);
+-	glGetIntegerv((GLenum)pname, (GLint *)params);
++	bionic_glGetIntegerv((GLenum)pname, (GLint *)params);
+ 	release_nio_buffer(env, array_ref, array);
+ }
+ 
+diff --git a/src/api-impl-jni/android_opengl_GLES30.c b/src/api-impl-jni/android_opengl_GLES30.c
+index 7212629..519bca1 100644
+--- a/src/api-impl-jni/android_opengl_GLES30.c
++++ b/src/api-impl-jni/android_opengl_GLES30.c
+@@ -5,13 +5,14 @@
+ #include "defines.h"
+ #include "util.h"
+ #include "android_opengl_GLES3.h"
++#include "../libandroid/native_window.h"
+ 
+ #include "generated_headers/android_opengl_GLES30.h"
+ 
+ /* void glReadBuffer ( GLenum mode ) */
+ JNIEXPORT void JNICALL Java_android_opengl_GLES30_glReadBuffer__I(JNIEnv *env, jclass clazz, jint mode)
+ {
+-	glReadBuffer((GLenum)mode);
++	bionic_glReadBuffer((GLenum)mode);
+ }
+ 
+ /* void glDrawRangeElements ( GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid *indices ) */
+@@ -301,7 +302,7 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES30_glDrawBuffers__I_3II(JNIEnv *e
+ 		goto exit;
+ 	}
+ 	bufs = (*env)->GetIntArrayElements(env, bufs_ref, NULL);
+-	glDrawBuffers((GLsizei)n, (const GLenum *)(bufs + offset));
++	bionic_glDrawBuffers((GLsizei)n, (const GLenum *)(bufs + offset));
+ exit:
+ 	if (bufs)
+ 		(*env)->ReleaseIntArrayElements(env, bufs_ref, bufs, JNI_ABORT);
+@@ -314,7 +315,7 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES30_glDrawBuffers__ILjava_nio_IntB
+ 	jbyte *bufs_elems = NULL;
+ 	void *bufs = NULL;
+ 	bufs = get_nio_buffer(env, bufs_ref, &bufs_array, &bufs_elems);
+-	glDrawBuffers((GLsizei)n, (const GLenum *)bufs);
++	bionic_glDrawBuffers((GLsizei)n, (const GLenum *)bufs);
+ 	release_nio_buffer(env, bufs_array, bufs_elems);
+ }
+ 
+@@ -2182,7 +2183,7 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES30_glInvalidateFramebuffer__II_3I
+ 		goto exit;
+ 	}
+ 	attachments = (*env)->GetIntArrayElements(env, attachments_ref, NULL);
+-	glInvalidateFramebuffer((GLenum)target, (GLsizei)numAttachments, (const GLenum *)(attachments + offset));
++	bionic_glInvalidateFramebuffer((GLenum)target, (GLsizei)numAttachments, (const GLenum *)(attachments + offset));
+ exit:
+ 	if (attachments)
+ 		(*env)->ReleaseIntArrayElements(env, attachments_ref, attachments, JNI_ABORT);
+@@ -2195,7 +2196,7 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES30_glInvalidateFramebuffer__IILja
+ 	jbyte *attachments_elems = NULL;
+ 	void *attachments = NULL;
+ 	attachments = get_nio_buffer(env, attachments_ref, &attachments_array, &attachments_elems);
+-	glInvalidateFramebuffer((GLenum)target, (GLsizei)numAttachments, (const GLenum *)attachments);
++	bionic_glInvalidateFramebuffer((GLenum)target, (GLsizei)numAttachments, (const GLenum *)attachments);
+ 	release_nio_buffer(env, attachments_array, attachments_elems);
+ }
+ 
+@@ -2216,7 +2217,7 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES30_glInvalidateSubFramebuffer__II
+ 		goto exit;
+ 	}
+ 	attachments = (*env)->GetIntArrayElements(env, attachments_ref, NULL);
+-	glInvalidateSubFramebuffer((GLenum)target, (GLsizei)numAttachments, (const GLenum *)(attachments + offset), (GLint)x, (GLint)y, (GLsizei)width, (GLsizei)height);
++	bionic_glInvalidateSubFramebuffer((GLenum)target, (GLsizei)numAttachments, (const GLenum *)(attachments + offset), (GLint)x, (GLint)y, (GLsizei)width, (GLsizei)height);
+ exit:
+ 	if (attachments)
+ 		(*env)->ReleaseIntArrayElements(env, attachments_ref, attachments, JNI_ABORT);
+@@ -2229,7 +2230,7 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES30_glInvalidateSubFramebuffer__II
+ 	jbyte *attachments_elems = NULL;
+ 	void *attachments = NULL;
+ 	attachments = get_nio_buffer(env, attachments_ref, &attachments_array, &attachments_elems);
+-	glInvalidateSubFramebuffer((GLenum)target, (GLsizei)numAttachments, (const GLenum *)attachments, (GLint)x, (GLint)y, (GLsizei)width, (GLsizei)height);
++	bionic_glInvalidateSubFramebuffer((GLenum)target, (GLsizei)numAttachments, (const GLenum *)attachments, (GLint)x, (GLint)y, (GLsizei)width, (GLsizei)height);
+ 	release_nio_buffer(env, attachments_array, attachments_elems);
+ }
+ 
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 3a4258f..8ef7934 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -187,6 +187,8 @@ void bionic_glGetPointervKHR(GLenum pname, void **params)
+ 		func(pname, params);
+ }
+ 
++static void *framebuffer_function(const char *name);
++
+ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ {
+ 	if (__unlikely__(!strcmp(procname, "eglPresentationTimeANDROID")))
+@@ -202,10 +204,11 @@ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ 			return (void (*)(void))bionic_eglSetDamageRegionKHR;
+ 		if (!strcmp(procname, "eglSwapBuffersWithDamageKHR") || !strcmp(procname, "eglSwapBuffersWithDamageEXT"))
+ 			return (void (*)(void))bionic_eglSwapBuffersWithDamage;
+-		/* EGL_KHR_get_all_proc_addresses: the same function as the exported one, which binds the back buffer of
+-		 * an ANativeWindow surface for framebuffer 0 (Flutter's Impeller loads all GL functions this way) */
+-		if (!strcmp(procname, "glBindFramebuffer"))
+-			return (void (*)(void))bionic_glBindFramebuffer;
++		/* EGL_KHR_get_all_proc_addresses: the same functions as the exported ones, which know the back buffer of
++		 * an ANativeWindow surface as framebuffer 0 (Flutter's Impeller loads all GL functions this way) */
++		void *function = framebuffer_function(procname);
++		if (function)
++			return (void (*)(void))function;
+ 	}
+ 
+ 	return eglGetProcAddress(procname);
+@@ -1100,3 +1103,133 @@ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer)
+ 	ATLSurface *atl_surface = table_lookup(&draw_surface_hashtable, eglGetCurrentContext());
+ 	return glBindFramebuffer(target, atl_surface && atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
+ }
++
++/* The framebuffer 0 of the app is the back buffer's framebuffer object (bionic_glBindFramebuffer()). The app must
++ * not get to know that one's name: SuperTuxKart asks for the bound one at its start and binds it for each frame, but
++ * the buffers change with each eglSwapBuffers(). It also may name parts of framebuffer 0 (GL_BACK, GL_COLOR), which
++ * GL refuses for an object. */
++#ifndef GL_DRAW_FRAMEBUFFER
++	#define GL_READ_FRAMEBUFFER 0x8CA8
++	#define GL_DRAW_FRAMEBUFFER 0x8CA9
++#endif
++#define DRAW_FRAMEBUFFER_BINDING 0x8CA6 /* also GL_FRAMEBUFFER_BINDING */
++#define READ_FRAMEBUFFER_BINDING 0x8CAA
++
++/* the name of the object that stands for framebuffer 0 in the current context, 0 without one */
++static GLuint default_framebuffer(void)
++{
++	if (getenv("ATL_DIRECT_EGL"))
++		return 0;
++	ATLSurface *atl_surface = table_lookup(&draw_surface_hashtable, eglGetCurrentContext());
++	return atl_surface && atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0;
++}
++
++void bionic_glGetIntegerv(GLenum pname, GLint *data)
++{
++	glGetIntegerv(pname, data);
++	if ((pname == DRAW_FRAMEBUFFER_BINDING || pname == READ_FRAMEBUFFER_BINDING) && *data && *data == default_framebuffer())
++		*data = 0;
++}
++
++static bool default_framebuffer_bound(GLenum target)
++{
++	GLint bound = 0;
++	glGetIntegerv(target == GL_READ_FRAMEBUFFER ? READ_FRAMEBUFFER_BINDING : DRAW_FRAMEBUFFER_BINDING, &bound);
++	return bound && bound == default_framebuffer();
++}
++
++static GLenum attachment_of(GLenum part)
++{
++	switch (part) {
++		case GL_BACK:
++		case GL_COLOR:
++			return GL_COLOR_ATTACHMENT0;
++		case GL_DEPTH:
++			return GL_DEPTH_ATTACHMENT;
++		case GL_STENCIL:
++			return GL_STENCIL_ATTACHMENT;
++		default:
++			return part;
++	}
++}
++
++#define MAX_PARTS 8
++#define PARTS(target, count, parts) \
++	GLenum changed[MAX_PARTS]; \
++	if (count > 0 && count <= MAX_PARTS && default_framebuffer_bound(target)) { \
++		for (int i = 0; i < count; i++) \
++			changed[i] = attachment_of(parts[i]); \
++		parts = changed; \
++	}
++#define REAL(name) \
++	static __typeof__(&bionic_##name) real; \
++	if (!real) \
++		real = (__typeof__(&bionic_##name))eglGetProcAddress(#name);
++
++void bionic_glDrawBuffers(GLsizei n, const GLenum *buffers)
++{
++	REAL(glDrawBuffers)
++	PARTS(GL_DRAW_FRAMEBUFFER, n, buffers)
++	real(n, buffers);
++}
++
++void bionic_glDrawBuffersEXT(GLsizei n, const GLenum *buffers)
++{
++	REAL(glDrawBuffersEXT)
++	PARTS(GL_DRAW_FRAMEBUFFER, n, buffers)
++	real(n, buffers);
++}
++
++void bionic_glReadBuffer(GLenum source)
++{
++	REAL(glReadBuffer)
++	real(source == GL_BACK && default_framebuffer_bound(GL_READ_FRAMEBUFFER) ? GL_COLOR_ATTACHMENT0 : source);
++}
++
++void bionic_glInvalidateFramebuffer(GLenum target, GLsizei n, const GLenum *attachments)
++{
++	REAL(glInvalidateFramebuffer)
++	PARTS(target, n, attachments)
++	real(target, n, attachments);
++}
++
++void bionic_glInvalidateSubFramebuffer(GLenum target, GLsizei n, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height)
++{
++	REAL(glInvalidateSubFramebuffer)
++	PARTS(target, n, attachments)
++	real(target, n, attachments, x, y, width, height);
++}
++
++void bionic_glDiscardFramebufferEXT(GLenum target, GLsizei n, const GLenum *attachments)
++{
++	REAL(glDiscardFramebufferEXT)
++	PARTS(target, n, attachments)
++	real(target, n, attachments);
++}
++
++void bionic_glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint *params)
++{
++	glGetFramebufferAttachmentParameteriv(target, default_framebuffer_bound(target) ? attachment_of(attachment) : attachment, pname, params);
++}
++
++static void *framebuffer_function(const char *name)
++{
++	static const struct {
++		const char *name;
++		void *function;
++	} functions[] = {
++		{"glBindFramebuffer", bionic_glBindFramebuffer},
++		{"glGetIntegerv", bionic_glGetIntegerv},
++		{"glDrawBuffers", bionic_glDrawBuffers},
++		{"glDrawBuffersEXT", bionic_glDrawBuffersEXT},
++		{"glReadBuffer", bionic_glReadBuffer},
++		{"glInvalidateFramebuffer", bionic_glInvalidateFramebuffer},
++		{"glInvalidateSubFramebuffer", bionic_glInvalidateSubFramebuffer},
++		{"glDiscardFramebufferEXT", bionic_glDiscardFramebufferEXT},
++		{"glGetFramebufferAttachmentParameteriv", bionic_glGetFramebufferAttachmentParameteriv},
++	};
++	for (int i = 0; i < G_N_ELEMENTS(functions); i++)
++		if (!strcmp(name, functions[i].name) && eglGetProcAddress(name))
++			return functions[i].function;
++	return NULL;
++}
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index 2d8ab19..79174fd 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -79,6 +79,11 @@ EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLCo
+ EGLBoolean bionic_eglGetConfigAttrib(EGLDisplay display, EGLConfig config, EGLint attribute, EGLint *value);
+ EGLSurface bionic_eglCreatePbufferSurface(EGLDisplay display, EGLConfig config, EGLint const *attrib_list);
+ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer);
++void bionic_glGetIntegerv(GLenum pname, GLint *data);
++void bionic_glDrawBuffers(GLsizei n, const GLenum *buffers);
++void bionic_glReadBuffer(GLenum source);
++void bionic_glInvalidateFramebuffer(GLenum target, GLsizei n, const GLenum *attachments);
++void bionic_glInvalidateSubFramebuffer(GLenum target, GLsizei n, const GLenum *attachments, GLint x, GLint y, GLsizei width, GLsizei height);
+ void ANativeWindow_acquire(struct ANativeWindow *native_window);
+ void ANativeWindow_release(struct ANativeWindow *native_window);
+ int32_t ANativeWindow_getWidth(struct ANativeWindow *native_window);

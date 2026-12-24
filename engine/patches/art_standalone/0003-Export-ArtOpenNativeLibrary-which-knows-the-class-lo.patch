@@ -1,0 +1,42 @@
+From 1900ab0dbf972a51f7aca0fa75a586535be41aea Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 09:12:32 +0000
+Subject: [PATCH] Export ArtOpenNativeLibrary(), which knows the class loader's
+ namespace
+
+A native activity's library of another processor is loaded with it.
+---
+ art/runtime/jni/java_vm_ext.cc | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/art/runtime/jni/java_vm_ext.cc b/art/runtime/jni/java_vm_ext.cc
+index b95120a5..7ea72aa1 100644
+--- a/art/runtime/jni/java_vm_ext.cc
++++ b/art/runtime/jni/java_vm_ext.cc
+@@ -759,6 +759,26 @@ static android::native_bridge_namespace_t* NativeBridgeClassLoaderNamespace(cons
+   return ns;
+ }
+ 
++// Opens a library as LoadNativeLibrary() does, in the namespace of the class loader if the native bridge
++// runs it, but without JNI_OnLoad(): what AOSP's NativeActivity does with libnativeloader's
++// OpenNativeLibrary(). NativeBridgeLoadLibrary() knows no namespace and does not find a library of an app.
++extern "C" __attribute__((visibility("default"))) void* ArtOpenNativeLibrary(
++    JNIEnv* env, const char* path, jobject class_loader, bool* needs_native_bridge) {
++  *needs_native_bridge = android::NativeBridgeIsSupported(path);
++  if (!*needs_native_bridge) {
++    return bionic_dlopen(path, RTLD_NOW);
++  }
++  ScopedLocalRef<jstring> library_path(env, JavaVMExt::GetLibrarySearchPath(env, class_loader));
++  std::string search_path;
++  if (library_path.get() != nullptr) {
++    ScopedUtfChars library_path_utf(env, library_path.get());
++    search_path = library_path_utf.c_str();
++  }
++  android::native_bridge_namespace_t* ns = NativeBridgeClassLoaderNamespace(search_path);
++  return ns != nullptr ? android::NativeBridgeLoadLibraryExt(path, RTLD_NOW, ns)
++                       : android::NativeBridgeLoadLibrary(path, RTLD_NOW);
++}
++
+ static void ThreadEnableCheckJni(Thread* thread, void* arg) {
+   bool* check_jni = reinterpret_cast<bool*>(arg);
+   thread->GetJniEnv()->SetCheckJniEnabled(*check_jni);

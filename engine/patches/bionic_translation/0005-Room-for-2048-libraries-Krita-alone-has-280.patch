@@ -1,0 +1,23 @@
+From 6277b6c75a28ffe0697a88a45fe5da48cb3978c6 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 08:59:30 +0000
+Subject: [PATCH] Room for 2048 libraries: Krita alone has 280
+
+---
+ linker/linker.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/linker/linker.c b/linker/linker.c
+index 09fb2bc..f4cbe26 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -83,7 +83,8 @@
+ #include "linker_sleb128.h"
+ 
+ #define ALLOW_SYMBOLS_FROM_MAIN 1
+-#define SO_MAX 128
++/* Krita alone has 280 libraries; the table is only backed by memory where it is used */
++#define SO_MAX 2048
+ 
+ /* the app's lib dir and data dirs, "<apk>!/lib/<abi>" of the APK and each split APK (LoadedApk.makePaths()), the
+  * lib dirs of other packages whose code the app loads */

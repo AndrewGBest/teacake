@@ -1,0 +1,100 @@
+From a52c6edaf970b49eee756710e29afb1c9cd4b22a Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 06:58:55 +0000
+Subject: [PATCH] Give an app Android's own paths: /data/data, /sdcard and
+ /system/bin
+
+
+---
+ src/apk_starter/androidroot.py | 59 ++++++++++++++++++++++++++++++++++
+ src/apk_starter/cli.py         |  4 ++-
+ 2 files changed, 62 insertions(+), 1 deletion(-)
+ create mode 100644 src/apk_starter/androidroot.py
+
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+new file mode 100644
+index 0000000..8452f26
+--- /dev/null
++++ b/src/apk_starter/androidroot.py
+@@ -0,0 +1,59 @@
++"""Android's own paths for the apps: /data/data/<package>, /storage/emulated/0, /sdcard and /system/bin.
++
++An Android app may name them itself instead of asking for them: Termux's programs are built for
++/data/data/com.termux, and every program for Android names its loader, /system/bin/linker64. The root folder of a
++Flatpak's sandbox is a tmpfs of its own that the app may write to, so the paths can lead to where the files are. Each
++start of an app has its own sandbox (flatpak run), so they always belong to the one app that runs in it."""
++import os
++from pathlib import Path
++
++from .paths import Paths
++
++GETPROP = """#!/bin/sh
++# Android's getprop: the properties that scripts ask for
++if [ $# = 0 ]; then
++	for name in ro.build.version.release ro.build.version.sdk ro.product.cpu.abi; do echo "[$name]: [$("$0" $name)]"; done
++	exit
++fi
++case $1 in
++	ro.build.version.release) echo {release} ;;
++	ro.build.version.sdk) echo {sdk} ;;
++	ro.product.cpu.abi) case $(uname -m) in aarch64) echo arm64-v8a ;; *) uname -m ;; esac ;;
++	*) echo "$2" ;;
++esac
++"""
++
++
++def _link(link: Path, target: Path | str) -> None:
++    if link.is_symlink() and os.readlink(link) == str(target):
++        return
++    link.unlink(missing_ok=True)
++    link.parent.mkdir(parents=True, exist_ok=True)
++    link.symlink_to(target)
++
++
++def prepare(paths: Paths, pkg: str, sdk: int, root: Path = Path("/")) -> None:
++    """Best effort: an app that never uses the paths runs without them."""
++    files = paths.data(pkg) / f"{pkg}.apk_"               # ATL's data folder of the app, its external storage too
++    try:
++        _link(root / "data/data" / pkg, files)
++        _link(root / "data/user/0", root / "data/data")
++        _link(root / "storage/emulated/0", files)
++        _link(root / "sdcard", files)
++        programs = root / "system/bin"
++        if programs.is_dir():
++            return
++        # Android's programs (toybox): those of the runtime have the same names
++        programs.mkdir(parents=True)
++        for name in os.listdir("/usr/bin"):
++            (programs / name).symlink_to(f"/usr/bin/{name}")
++        loader = paths.prefix / "libexec/bionic/linker64"
++        if loader.is_file():
++            (programs / "linker64").symlink_to(loader)
++        getprop = programs / "getprop"
++        getprop.unlink(missing_ok=True)
++        release = sdk - 20 if sdk >= 33 else 12 if sdk >= 31 else sdk - 19 if sdk >= 28 else 8
++        getprop.write_text(GETPROP.replace("{sdk}", str(sdk)).replace("{release}", str(release)), encoding="utf-8")
++        getprop.chmod(0o755)
++    except OSError:
++        pass
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index 8b0609e..acd193a 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -17,7 +17,7 @@ from pathlib import Path
+ from .apkinfo import PACKAGE_RE, ApkInfo, read_apk_info, read_icon
+ from .errors import ApkError, NoMenuEntry, SignatureConflict, StarterError, UsageError, describe_error
+ from .i18n import _
+-from . import dexopt, diag, i18n, isolation, splits
++from . import androidroot, dexopt, diag, i18n, isolation, splits
+ from .launch import (DEFAULT_SIZE, build_command, build_env, cached_apk_info, parse_size, prepare_apk,
+                      remember_size, remembered_size, sdk_for)
+ from .paths import PROFILE_RE, Paths, apply_profile
+@@ -647,6 +647,8 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+     cmd = build_command(paths, apk_path, size=size, sdk=sdk_for(info, args.sdk if args.sdk is not None else mine.sdk), atl_args=atl_args,
+                         app_id=app_id, splits=parts)
+     child_env = build_env(paths, info.package, env)
++    if Path("/.flatpak-info").is_file():
++        androidroot.prepare(paths, info.package, sdk_for(info, args.sdk if args.sdk is not None else mine.sdk))
+     if info.gecko_gpu:                              # Firefox & Co.: pages only without Gecko's GPU process
+         from . import gecko
+         try:

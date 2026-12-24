@@ -1,9 +1,15 @@
+From cc2758c91e1cc75d3b9510b8b609066d55a9b711 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 09:12:31 +0000
 Subject: [PATCH] Start programs for Android with ProcessBuilder
 
 Apps ship programs as lib/<abi>/libNAME.so and start them. Needs bionic_execve()
 of bionic_translation.
 ---
+ libcore/NativeCode.mk                           | 4 ++--
+ libcore/ojluni/src/main/native/UNIXProcess_md.c | 9 ++++++++-
+ 2 files changed, 10 insertions(+), 3 deletions(-)
+
 diff --git a/libcore/NativeCode.mk b/libcore/NativeCode.mk
 index db9ba27d..c9aaa9ec 100644
 --- a/libcore/NativeCode.mk
