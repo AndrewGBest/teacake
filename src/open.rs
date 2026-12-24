@@ -107,7 +107,7 @@ pub fn open(
         let last = index + 1 == engines.len();
         // Asked before the installation: an app that was there has data.
         let was_there = !last && has(engine.as_ref(), package);
-        match engine.install(file) {
+        match engine.install(file, launch) {
             Ok(()) => {
                 let record = Record::new(*id, file)?;
                 store.update(|records| {

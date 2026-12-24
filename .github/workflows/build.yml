@@ -16,8 +16,15 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
 
-  packages:
+  # The engine with Teacake's fixes, which `teacake setup` downloads.
+  engine:
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: test
+    uses: ./.github/workflows/engine.yml
+
+  packages:
+    needs: [test, engine]
+    if: "!cancelled() && needs.test.result == 'success' && (needs.engine.result == 'success' || needs.engine.result == 'skipped')"
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -25,6 +32,19 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       - run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@v8
+        with:
+          pattern: engine-*
+          path: engines
+      # The program knows the checksum of its engine and takes no other file.
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mv engines/engine-X64/engine.flatpak teacake-engine-x86_64.flatpak
+          mv engines/engine-ARM64/engine.flatpak teacake-engine-aarch64.flatpak
+          for machine in x86_64 aarch64; do
+            echo "ENGINE_SHA256_$machine=$(sha256sum teacake-engine-$machine.flatpak | cut -d ' ' -f 1)" >>"$GITHUB_ENV"
+          done
       - run: PATH="$PATH:$(go env GOPATH)/bin" packaging/build.sh
       - uses: actions/upload-artifact@v7
         with:
@@ -35,28 +55,6 @@ jobs:
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null ||
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes
-          gh release upload "$GITHUB_REF_NAME" --clobber dist/*
-        env:
-          GH_TOKEN: ${{ github.token }}
-
-  # The engine with Teacake's fixes, which `teacake setup` downloads.
-  engine:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: packages
-    uses: ./.github/workflows/engine.yml
-
-  engine-files:
-    needs: engine
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: engine-*
-      - run: |
-          mv engine-X64/engine.flatpak teacake-engine-x86_64.flatpak
-          mv engine-ARM64/engine.flatpak teacake-engine-aarch64.flatpak
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber teacake-engine-*.flatpak
+          gh release upload "$GITHUB_REF_NAME" --clobber dist/* teacake-engine-*.flatpak
         env:
           GH_TOKEN: ${{ github.token }}

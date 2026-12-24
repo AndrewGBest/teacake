@@ -72,10 +72,10 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| 90 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 89 pass on x86-64 and 88 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
+| 90 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 89 pass on x86-64 and 85 of 87 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
 | Apps with code for 64-bit ARM only, on x86-64 | Work through APK Starter's translator, for example the game osu! |
 | A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
-| First open of an app | 1.5 to 40 seconds until the window; large apps such as VLC take longest. The very first one also prepares the engine |
+| First open of an app | 1.5 to 30 seconds until the window; games with their own large files take longest |
 | Opening it again | Under a second for the test app |
 | NVIDIA graphics (an RTX 2080 Ti on Ubuntu 26.04, GNOME and Wayland), with NVIDIA's own driver 595 | A race in SuperTuxKart, osu!, RetroArch, VLC and the browser Cromite work. Teacake fetches the driver's Flatpak part by itself |
 | Webcam and location in APK Starter with Teacake's fixes, on GNOME 50 | The desktop asks for permission the first time. Two QR code scanners and a camera app work with a (simulated) webcam, which is both the back and the front camera; two location apps show the desktop's position |
@@ -107,8 +107,34 @@ Known not to work:
 - In APK Starter, apps that lock themselves ask for one PIN, which you choose the
   first time. It keeps others at your computer out of the app; it does not
   encrypt the app's files.
-- Only open apps you trust. Teacake does not check them; how well apps are
-  shut in is up to the engine.
+- Teacake does not check apps for bad intentions. The next section says what
+  they can and cannot reach.
+
+## Security and privacy
+
+Teacake itself sends nothing and collects nothing. It goes online only to
+install an engine, and for the NVIDIA driver's Flatpak part when that is missing.
+
+In APK Starter with Teacake's fixes, on Linux 5.19 or newer, every app has an
+area of its own that the Linux kernel guards (Landlock and seccomp):
+
+- It cannot read the data of other apps, or your home folder.
+- Pictures, Videos, Music and Documents are open to it (read only), and
+  Downloads, only if its manifest names Android's permission for them. An app
+  without it gets a folder of its own in Downloads.
+- It is offline unless its manifest asks for the internet.
+- For the webcam and the location the desktop asks you first.
+
+What this does not do yet:
+
+- Android asks you when an app wants a permission. Here, what the manifest names
+  is granted; you can switch permissions off for each app in APK Starter's window.
+- An app that is made to break out still has ways: it can ask the desktop to
+  start another program in APK Starter's Flatpak, which can read the data of the
+  other Android apps there. On X11, any program can also watch the keyboard.
+- The microphone is not guarded against an app's own native code.
+
+Droidloom runs a real Android system with Android's own rules for apps.
 
 ## When an app does not work
 

@@ -107,7 +107,7 @@ impl ApkStarter {
 }
 
 impl Engine for ApkStarter {
-    fn install(&self, file: &AppFile) -> Result<()> {
+    fn install(&self, file: &AppFile, launch: bool) -> Result<()> {
         if !file.game_data.is_empty() && !self.flatpak {
             return Err(Error::new(
                 Code::Incompatible,
@@ -125,7 +125,11 @@ impl Engine for ApkStarter {
         } else {
             "--no-session-bus"
         };
-        let installed = self.run(&[quiet], Code::Install, |c| {
+        // An app that is started next needs not wait until it is compiled for
+        // this computer: that is done while it runs.
+        let mut options = vec![quiet];
+        options.extend(launch.then_some("--env=APK_STARTER_START_FOLLOWS=1"));
+        let installed = self.run(&options, Code::Install, |c| {
             c.arg("--install");
             for path in file.files_for(abis()) {
                 self.file(c, path);
@@ -284,6 +288,7 @@ pub fn setup() -> Result<()> {
         tempfile::tempdir().map_err(Error::with(Code::NoEngine, "cannot make a folder"))?;
     let bundle = folder.path().join("engine.flatpak");
     if download(&own_build(), &bundle) {
+        check(&bundle)?;
         install(&["--bundle".as_ref(), bundle.as_os_str()])
     } else {
         install(&[FLATPAK_REF.as_ref()])
@@ -297,6 +302,28 @@ fn own_build() -> String {
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH
     )
+}
+
+/// Flatpak does not check a bundle's origin, so a release knows the checksum of
+/// the one that belongs to it.
+fn check(bundle: &Path) -> Result<()> {
+    let expected = option_env!("TEACAKE_ENGINE_SHA256").unwrap_or_default();
+    if expected.is_empty() {
+        return Ok(()); // not a release
+    }
+    let sum = output(Command::new("sha256sum").arg(bundle), Code::NoEngine)?;
+    if String::from_utf8_lossy(&sum.stdout)
+        .split_whitespace()
+        .next()
+        == Some(expected)
+    {
+        return Ok(());
+    }
+    Err(Error::new(
+        Code::NoEngine,
+        "the downloaded engine is not the one that belongs to this version of Teacake. \
+         Please try again, and report it if it happens twice",
+    ))
 }
 
 /// Whether the file could be downloaded.

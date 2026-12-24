@@ -10,6 +10,9 @@ mkdir dist
 
 for machine in x86_64 aarch64; do
     target=$machine-unknown-linux-musl
+    # The checksum of the engine that belongs to this version, for a release.
+    eval "TEACAKE_ENGINE_SHA256=\${ENGINE_SHA256_$machine:-}"
+    export TEACAKE_ENGINE_SHA256
     # All dependencies are Rust, so Rust's own linker is enough for both.
     RUSTFLAGS="-C linker=rust-lld" cargo build --locked --release --target "$target"
     BINARY=target/$target/release/teacake

@@ -129,7 +129,7 @@ fn first_screen_closed(error: &Error) -> bool {
 }
 
 impl Engine for Droidloom {
-    fn install(&self, file: &AppFile) -> Result<()> {
+    fn install(&self, file: &AppFile, _launch: bool) -> Result<()> {
         let files = file.files_for(abis());
         let installed = if let [single] = files[..] {
             self.ctl(Code::Install, |c| {

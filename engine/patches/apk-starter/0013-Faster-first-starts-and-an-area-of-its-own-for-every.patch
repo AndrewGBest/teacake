@@ -1,0 +1,774 @@
+From 2ab98e64ed173d158465692009007985b56ce30b Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 20:45:25 +0000
+Subject: [PATCH] Faster first starts and an area of its own for every app
+
+- The build brings the code of Android's runtime along. Before, everybody's first start generated it: 10 to 20 seconds, and 130 MB for each user.
+- APK_STARTER_START_FOLLOWS: an install that a start follows compiles the app like a double click does, the rest while it runs.
+- Each app reaches only its own files, the user's folders its permissions name, and the internet if it asks for it (Landlock and seccomp, confine.py).
+- GTK's shaders are compiled once by the Starter for all new apps.
+- Without a graphics card GTK draws with OpenGL instead of Vulkan, which costs less there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ io.github.Jimbambuli.ApkStarter.yml |   6 +
+ src/apk_starter/cli.py              |  20 ++-
+ src/apk_starter/confine.py          | 215 ++++++++++++++++++++++++++++
+ src/apk_starter/dexopt.py           |  59 +++++++-
+ src/apk_starter/launch.py           |   8 ++
+ src/apk_starter/run.py              |  19 ++-
+ src/apk_starter/shaders.py          | 138 ++++++++++++++++++
+ tests/test_confine.py               | 108 ++++++++++++++
+ 8 files changed, 562 insertions(+), 11 deletions(-)
+ create mode 100644 src/apk_starter/confine.py
+ create mode 100644 src/apk_starter/shaders.py
+ create mode 100644 tests/test_confine.py
+
+diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
+index f6c6267..5227acc 100644
+--- a/io.github.Jimbambuli.ApkStarter.yml
++++ b/io.github.Jimbambuli.ApkStarter.yml
+@@ -62,6 +62,12 @@ build-options:
+   env:
+     JAVA_HOME: /usr/lib/sdk/openjdk21/jvm/openjdk-21
+ 
++# ART's boot image and the code of ATL's jars, once for everybody instead of at everybody's first start. After all
++# modules, since flatpak-builder strips each module's ELF files, which these are too.
++cleanup-commands:
++  - PYTHONPATH=/app/share/apk-starter python3 -c 'from apk_starter import dexopt, paths; import os;
++    dexopt.ship_runtime(paths.Paths.from_env(os.environ))'
++
+ modules:
+   # Not in org.gnome.Sdk//51 (tools/sdk-probe.sh): libbsd (+ libmd) for
+   # bionic_translation, OpenXR headers for ATL (the loader is dlopen()ed
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index e44ce2f..27c7088 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -13,11 +13,13 @@ import threading
+ from collections.abc import Callable, Iterator, Mapping, MutableMapping
+ from datetime import datetime
+ from pathlib import Path
++from urllib.parse import unquote, urlsplit
+ 
+ from .apkinfo import PACKAGE_RE, ApkInfo, read_apk_info, read_icon
+ from .errors import ApkError, NoMenuEntry, SignatureConflict, StarterError, UsageError, describe_error
+ from .i18n import _
+-from . import androidroot, dexopt, diag, i18n, isolation, splits
++from . import androidroot, confine, dexopt, diag, i18n, isolation, shaders, splits
++from .permissions import denied_permissions
+ from .launch import (DEFAULT_SIZE, build_command, build_env, cached_apk_info, parse_size, prepare_apk,
+                      remember_size, remembered_size, sdk_for)
+ from .paths import PROFILE_RE, Paths, apply_profile
+@@ -409,6 +411,7 @@ def data_size(paths: Paths, pkg: str) -> int:
+ 
+ def _delete_data(paths: Paths, pkg: str) -> None:
+     try:
++        shutil.rmtree(paths.data_home / "sandbox" / pkg, ignore_errors=True)     # isolation.py, confine.py
+         shutil.rmtree(paths.data(pkg), ignore_errors=False)
+     except FileNotFoundError:
+         pass
+@@ -572,7 +575,9 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
+             print(f"apk-starter: {line}", file=sys.stderr)
+         return 1 if errors else 0
+     if args.install:
+-        install_files(paths, [Path(args.install), *map(Path, more)], lang_from_env(env), env)
++        # APK_STARTER_START_FOLLOWS: another launcher starts the app right after, FULL then follows as for a double click
++        install_files(paths, [Path(args.install), *map(Path, more)], lang_from_env(env), env,
++                      flt=dexopt.QUICK if env.get("APK_STARTER_START_FOLLOWS") else dexopt.FULL)
+         return 0
+     if args.setup_microg:
+         setup_microg(paths, lang_from_env(env), env)
+@@ -670,7 +675,11 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+     if paths.meta(info.package).is_file():         # «last started» in the window
+         with contextlib.suppress(OSError):
+             paths.started(info.package).touch()
+-    background = threading.Thread(target=_compile_later, args=(paths, env, later), daemon=True)
++    def in_background() -> None:
++        if confine.enabled(env):
++            shaders.make(paths, child_env)              # for the next app's first start
++        _compile_later(paths, env, later)
++    background = threading.Thread(target=in_background, daemon=True)
+     background.start()
+     ended: dict = {}
+     try:
+@@ -680,6 +689,11 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+         elif isolation.enabled(env):               # a sandbox of its own, as Android's user ID per app
+             with isolation.Sandbox(paths, info.package, app_id, env) as sandbox:
+                 rc = run_atl(sandbox.command(cmd, child_env), dict(env), None, {}, ended)
++        elif confine.enabled(env):                 # in this sandbox, but only with its own files
++            opened = [Path(unquote(urlsplit(a[6:]).path)) for a in atl_args if a.startswith("--uri=file:")]
++            with confine.Confined(paths, info, app_id, env, denied_permissions(mine.denied), opened,
++                                  child_env) as confined:
++                rc = run_atl(cmd, confined.child_env(child_env), None, {}, ended, confined.apply)
+         else:
+             rc = run_atl(cmd, child_env, None, {}, ended)
+         _tell_crash(env, info.label, rc, ended.get("gpu_lost", False))
+diff --git a/src/apk_starter/confine.py b/src/apk_starter/confine.py
+new file mode 100644
+index 0000000..fba9132
+--- /dev/null
++++ b/src/apk_starter/confine.py
+@@ -0,0 +1,215 @@
++"""Every app keeps to its own files, and to itself if it does not ask for the internet, as on Android.
++
++Android gives each app a Linux user ID of its own; in the Flatpak all apps run as the same user with the same
++folders. The kernel can take rights away from a process and everything it starts, for good: files with Landlock, the
++network with a seccomp filter. Both cost next to nothing, and unlike a sandbox of its own (isolation.py) the app keeps
++what the Flatpak has: game controllers, Bluetooth, the system bus, WebKit's processes, the document portal.
++
++An app can use:
++- its data folder and XDG folders of its own; ART's code and the installed APKs read only, as on Android;
++- microG's data (Play Services run in the app's own process) and the keyring of ATL's accounts;
++- the user's Pictures, Videos, Music and Documents (read only) and Downloads, if its manifest names the permission for
++  them and it is not switched off in the window. Without it, it gets a folder of its own in Downloads;
++- the internet, if its manifest asks for android.permission.INTERNET.
++
++Install, uninstall and starting another app go over a socket to the Starter, which stays outside (isolation.py).
++
++What it does not close: the app has the desktop's session bus as the Flatpak has it, so a program made to break out can
++have the portal start a process beside it (org.freedesktop.portal.Flatpak, which WebKit needs); and what a display
++server or sound server lets every program do."""
++import ctypes
++import errno
++import os
++import platform
++import re
++import secrets
++import shutil
++import socket
++import struct
++import sys
++from collections.abc import Callable, Iterable, Mapping
++from pathlib import Path
++
++from . import isolation, shaders
++from .apkinfo import ApkInfo
++from .paths import Paths
++
++OFF_ENV = "APK_STARTER_CONFINE"         # "0": as before, every app can read what the Flatpak can
++P = "android.permission."
++ALL_FILES = ("MANAGE_EXTERNAL_STORAGE", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE")
++MEDIA = {"PICTURES": (*ALL_FILES, "READ_MEDIA_IMAGES"), "VIDEOS": (*ALL_FILES, "READ_MEDIA_VIDEO"),
++         "MUSIC": (*ALL_FILES, "READ_MEDIA_AUDIO"), "DOCUMENTS": ALL_FILES, "DOWNLOAD": ALL_FILES}
++# The sandbox's folders without anything of the user in them; /home and /var (where Flatpak shows the data of all
++# apps once more) are missing here on purpose
++SYSTEM = ("app", "usr", "etc", "bin", "sbin", "lib", "lib32", "lib64", "proc", "sys", "dev", "tmp", "run",
++          "data", "storage", "sdcard", "system", "apex")
++
++# linux/landlock.h; the system calls have the same numbers on all of Linux's architectures
++CREATE_RULESET, ADD_RULE, RESTRICT_SELF = 444, 445, 446
++VERSION = 1                             # LANDLOCK_CREATE_RULESET_VERSION
++PATH_BENEATH = 1
++EXECUTE, WRITE_FILE, READ_FILE, READ_DIR, TRUNCATE = 1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 14
++ALL = (1 << 15) - 1                     # up to TRUNCATE (version 3)
++READ = EXECUTE | READ_FILE | READ_DIR
++FILE = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE       # what a rule for a single file may hold
++PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP = 38, 22
++
++# asm/unistd: socket, io_uring_setup (could open sockets past the filter; Android keeps it from apps as well)
++ARCH = {"x86_64": (0xC000003E, 41), "aarch64": (0xC00000B7, 198)}
++IO_URING_SETUP = 425
++
++_libc = ctypes.CDLL(None, use_errno=True)
++
++
++def landlock_version() -> int:
++    """0 without Landlock."""
++    return max(0, _libc.syscall(CREATE_RULESET, None, ctypes.c_size_t(0), VERSION))
++
++
++def enabled(env: Mapping[str, str]) -> bool:
++    """Version 1 (before Linux 5.19) would not let an app move a file from one of its folders to another."""
++    return (Path("/.flatpak-info").is_file() and env.get(OFF_ENV) != "0" and platform.machine() in ARCH
++            and landlock_version() >= 2)
++
++
++def has(info: ApkInfo, denied: Iterable[str], names: Iterable[str]) -> bool:
++    """Does the manifest name one of the permissions, and did the user leave it on?"""
++    off = set(denied)
++    return any(P + n in info.permissions and P + n not in off for n in names)
++
++
++def _ruleset(rules: list[tuple[Path, int]]) -> int:
++    handled = ALL if landlock_version() >= 3 else ALL & ~TRUNCATE
++    attr = struct.pack("Q", handled)
++    ruleset = _libc.syscall(CREATE_RULESET, attr, ctypes.c_size_t(len(attr)), 0)
++    if ruleset < 0:
++        raise OSError(ctypes.get_errno(), "landlock_create_ruleset")
++    os.set_inheritable(ruleset, False)
++    for path, rights in rules:
++        try:
++            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
++        except OSError:
++            continue                    # not there
++        try:
++            allowed = rights & handled if os.path.isdir(f"/proc/self/fd/{fd}") else rights & handled & FILE
++            if _libc.syscall(ADD_RULE, ruleset, PATH_BENEATH, struct.pack("=Qi", allowed, fd), 0) < 0:
++                raise OSError(ctypes.get_errno(), "landlock_add_rule", str(path))
++        except BaseException:
++            os.close(ruleset)
++            raise
++        finally:
++            os.close(fd)
++    return ruleset
++
++
++def _filter(internet: bool) -> bytes:
++    """seccomp-bpf: no sockets of the internet protocols (Android's kernel answers EACCES as well)."""
++    arch, sys_socket = ARCH[platform.machine()]
++    load, equal, answer = 0x20, 0x15, 0x06                      # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_RET|K
++    allow, refuse = 0x7FFF0000, 0x00050000                      # SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO
++    program = [(load, 0, 0, 4), (equal, 1, 0, arch), (answer, 0, 0, refuse | errno.ENOSYS),
++               (load, 0, 0, 0), (0x35, 0, 1, 0x40000000), (answer, 0, 0, refuse | errno.ENOSYS),    # JGE: x32's calls
++               (equal, 0, 1, IO_URING_SETUP), (answer, 0, 0, refuse | errno.ENOSYS)]
++    if not internet:
++        program += [(equal, 0, 4, sys_socket), (load, 0, 0, 16), (equal, 1, 0, socket.AF_INET),
++                    (equal, 0, 1, socket.AF_INET6), (answer, 0, 0, refuse | errno.EACCES)]
++    program.append((answer, 0, 0, allow))
++    return b"".join(struct.pack("HBBI", *line) for line in program)
++
++
++class Confined(isolation.Sandbox):
++    """For one start of an app: its folders, the socket to the Starter, and apply() for the new process."""
++
++    def __init__(self, paths: Paths, info: ApkInfo, app_id: str, env: Mapping[str, str], denied: Iterable[str],
++                 files: Iterable[Path] = (), graphics: Mapping[str, str] | None = None):
++        super().__init__(paths, info.package, app_id, env)
++        self.graphics = graphics or env         # the app's environment, which chooses GTK's renderer
++        self.info, self.denied, self.files = info, tuple(denied), tuple(files)
++        # the process IDs of two Flatpak instances are often the same
++        self.relay = self.sockets / f"{secrets.token_hex(8)}.relay"
++        self.downloads: Path | None = None
++        self.apply: Callable[[], None] | None = None
++
++    def open(self) -> None:
++        self.sockets.mkdir(parents=True, exist_ok=True)
++        if len(os.fsencode(self.relay)) > isolation.SUN_PATH_MAX:
++            raise OSError(f"socket path too long for the app's sandbox: {self.relay}")
++        self._prepare_home(self._desktop_config())
++        # fontconfig's list of all fonts takes seconds to make; the Starter asks for fonts at each start and so keeps
++        # it (androidroot.py). Read only for the app
++        shared = self.paths.cache_home / "fontconfig"
++        shared.mkdir(exist_ok=True)
++        cache = self.home / "cache/fontconfig"
++        if not cache.is_symlink():
++            shutil.rmtree(cache, ignore_errors=True)
++        isolation._link(cache, shared)
++        shaders.copy_to(self.paths, self.graphics, self.home / "cache")
++        self.apply = self._prepare(self._rules())
++        self._start_relay()
++
++    def _user_dirs(self) -> dict[str, Path]:
++        home = Path(self.env.get("HOME", "/"))
++        return isolation.user_dirs(Path(self.env.get("XDG_CONFIG_HOME") or home / ".config"), home)
++
++    def _own_downloads(self, folder: Path) -> Path:
++        name = re.sub(r"[/\x00-\x1f\"$`\\]", "", self.info.label).strip(" .") or self.pkg
++        own = folder / name[:80]
++        own.mkdir(exist_ok=True)
++        config = self.home / "config/user-dirs.dirs"           # where ATL and GLib look for the folder
++        lines = [l for l in config.read_text(encoding="utf-8").splitlines() if "XDG_DOWNLOAD_DIR" not in l]
++        config.write_text("\n".join([*lines, f'XDG_DOWNLOAD_DIR="{own}"', ""]), encoding="utf-8")
++        return own
++
++    def _rules(self) -> list[tuple[Path, int]]:
++        rw, ro, _rw_try, _ro_try = self.exposed()
++        ro.append(self.paths.cache_home / "fontconfig")
++        home = Path(self.env.get("HOME", "/"))
++        ro += [*self._desktop_config().values(), home / ".themes", home / ".local/share/themes"]
++        code = Path(__file__).resolve().parent.parent
++        rules = [(Path("/", name), ALL) for name in SYSTEM]
++        rules += [(p, READ) for p in [*ro, code, *self.files]] + [(p, ALL) for p in rw]
++        for name, folder in self._user_dirs().items():
++            if name not in MEDIA or not folder.is_dir():
++                continue
++            if has(self.info, self.denied, MEDIA[name]):
++                rules.append((folder, ALL if name == "DOWNLOAD" else READ))
++            elif name == "DOWNLOAD":
++                try:
++                    self.downloads = self._own_downloads(folder)
++                    rules.append((self.downloads, ALL))
++                except (OSError, UnicodeError) as e:
++                    print(f"apk-starter: no folder in Downloads for {self.pkg}: {e}", file=sys.stderr)
++        return rules
++
++    def _prepare(self, rules: list[tuple[Path, int]]) -> Callable[[], None]:
++        """Everything is made here: between fork() and exec() only the three calls remain."""
++        ruleset = _ruleset(rules)
++        self._ruleset_fd = ruleset
++        code = _filter(has(self.info, (), ("INTERNET",)))
++        buffer = ctypes.create_string_buffer(code, len(code))
++        program = ctypes.create_string_buffer(struct.pack("HP", len(code) // 8, ctypes.addressof(buffer)))
++        prctl, syscall, zero = _libc.prctl, _libc.syscall, ctypes.c_ulong(0)
++
++        def apply() -> None:
++            keep = buffer                                       # `program` points into it
++            if (prctl(PR_SET_NO_NEW_PRIVS, ctypes.c_ulong(1), zero, zero, zero)
++                    or syscall(RESTRICT_SELF, ruleset, 0)
++                    or prctl(PR_SET_SECCOMP, ctypes.c_ulong(2), program, zero, zero)):
++                raise OSError(ctypes.get_errno(), "the app cannot be confined")
++            del keep
++        return apply
++
++    def child_env(self, env: Mapping[str, str]) -> dict[str, str]:
++        kept = {k: env[k] for k in isolation.NOT_INHERITED if k in env and k != isolation.RELAY_ENV}
++        return {**super().child_env(env), **kept}
++
++    def close(self) -> None:
++        super().close()
++        if self.apply is not None:
++            os.close(self._ruleset_fd)
++            self.apply = None
++        if self.downloads is not None:
++            try:
++                self.downloads.rmdir()                          # nothing was saved there
++            except OSError:
++                pass
+diff --git a/src/apk_starter/dexopt.py b/src/apk_starter/dexopt.py
+index 84a86b3..df132a3 100644
+--- a/src/apk_starter/dexopt.py
++++ b/src/apk_starter/dexopt.py
+@@ -4,7 +4,7 @@ Without this, ART does all of it inside the first start of an app (8.4 s for JW
+ boot image, compiles ATL's jars and the app (filter speed), and ATL unpacks the native libraries.
+ Here the same files are put where ART and ATL look for them, so the first start only loads them:
+ 
+-- runtime (shared by all apps, once per Flatpak build): ART itself (`dalvikvm`, same image location and
++- runtime (shared by all apps, once per Flatpak build, unless the build brought it along): ART itself (`dalvikvm`, same image location and
+   class path as ATL) checks the boot image and api-impl.jar and generates them if missing or invalid;
+   ghax.jar is compiled with dex2oat.
+ - app: dex2oat with the class loader context ATL loads it with (its PathClassLoader, then api-impl.jar), written to a
+@@ -15,6 +15,7 @@ Every path and argument is spelled exactly as ART/ATL spell them (see rundgang/s
+ ART only takes a file whose name and recorded class loader context match its own."""
+ import configparser
+ import contextlib
++import dataclasses
+ import fcntl
+ import hashlib
+ import json
+@@ -23,6 +24,7 @@ import platform
+ import shutil
+ import signal
+ import subprocess
++import tempfile
+ import time
+ import zipfile
+ from collections.abc import Callable, Iterator, Mapping
+@@ -232,7 +234,58 @@ def _clean_tmp(cache: Path) -> None:
+                     shutil.rmtree(d, ignore_errors=True)
+ 
+ 
++def _shipped_files(paths: Paths) -> dict[str, Path]:
++    """Where ART looks for ready-made code before the user's cache: next to the jars (GetSystemImageFilename(),
++    DexLocationToOdexFilename())."""
++    isa = ISAS[platform.machine()][0]
++    dex = paths.prefix / "lib/java/dex"
++    atl = dex / "android_translation_layer/oat" / isa
++    return {boot_image(paths): dex / "art/oat" / isa / "boot.art",
++            jar(paths, "api-impl.jar"): atl / "api-impl.odex", jar(paths, "ghax.jar"): atl / "ghax.odex"}
++
++
++def shipped(paths: Paths) -> bool:
++    """The build brought the runtime's code along (ship_runtime()). It suits every computer the build runs on:
++    dex2oat gets the processor features of the build, not of the computer."""
++    return all(f.is_file() for f in _shipped_files(paths).values())
++
++
++def ship_runtime(paths: Paths) -> None:
++    """At the end of a Flatpak build: generate the runtime's code once for everybody. On a slow computer it takes a
++    minute, and 130 MB for each user."""
++    with tempfile.TemporaryDirectory() as tmp:
++        env = {k: v for k, v in os.environ.items() if k != "ANDROID_DATA"} | {"XDG_CACHE_HOME": tmp, "HOME": tmp}
++        there = dataclasses.replace(paths, cache_home=Path(tmp))
++        for f in _shipped_files(paths).values():
++            shutil.rmtree(f.parent, ignore_errors=True)
++        ensure_runtime(there, env, print)
++        for location, target in _shipped_files(paths).items():
++            made = cache_file(there, location, env)
++            target.parent.mkdir(parents=True, exist_ok=True)
++            if target.suffix == ".odex":
++                shutil.move(made, target)
++                shutil.move(_vdex(made), _vdex(target))
++                continue
++            folder = made.name[:-len(target.name)]                  # one image for each jar of the class path
++            for f in list(made.parent.glob("*")):
++                if f.name.startswith(folder) and f.is_file():
++                    shutil.move(f, target.parent / f.name[len(folder):])
++
++
++def _forget_generated(paths: Paths, env: Mapping[str, str]) -> None:
++    """What an earlier build without shipped code generated; nobody reads it any more."""
++    if not _marker(paths).is_file():
++        return
++    prefix = f"{_dex_dir(paths)}/"[1:].replace("/", "@")
++    for f in list(dalvik_cache(paths, env).glob("*")):
++        if f.name.startswith(prefix) and f.is_file():
++            f.unlink(missing_ok=True)
++    _marker(paths).unlink(missing_ok=True)
++
++
+ def runtime_ready(paths: Paths, env: Mapping[str, str] | None = None) -> bool:
++    if shipped(paths):
++        return True
+     try:
+         ready = _marker(paths).read_text(encoding="utf-8") == runtime_key(paths)
+     except OSError:
+@@ -243,6 +296,10 @@ def runtime_ready(paths: Paths, env: Mapping[str, str] | None = None) -> bool:
+ 
+ def ensure_runtime(paths: Paths, env: Mapping[str, str], report: Callable[[str], None]) -> None:
+     """Boot image + ATL's jars for this computer, once per Flatpak build; waits while another process does it."""
++    if shipped(paths):
++        with contextlib.suppress(OSError):
++            _forget_generated(paths, env)
++        return
+     if runtime_ready(paths, env):
+         return
+     with _flock(paths.cache_home / "apk-starter" / "locks" / "runtime.lock"):
+diff --git a/src/apk_starter/launch.py b/src/apk_starter/launch.py
+index 5d9b2fe..c94dc8f 100644
+--- a/src/apk_starter/launch.py
++++ b/src/apk_starter/launch.py
+@@ -94,6 +94,12 @@ def build_command(paths: Paths, apk_path: Path, *, size: tuple[int, int], sdk: i
+     return cmd + atl_args
+ 
+ 
++def software_graphics(dev: Path = Path("/dev")) -> bool:
++    """No graphics card that programs can compute with. GTK then draws with Mesa's Vulkan for the processor, which
++    takes a third more time than its OpenGL and 45 MB more memory for a small app."""
++    return not any(dev.glob("dri/renderD*")) and not (dev / "nvidiactl").exists()
++
++
+ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]:
+     env = dict(base)
+     data = paths.data(pkg)
+@@ -124,6 +130,8 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]
+     env.pop("ATL_APP_ICON", None)
+     if paths.icon(pkg).is_file():
+         env["ATL_APP_ICON"] = str(paths.icon(pkg))     # for ATL's title bar; ATL cannot draw adaptive icons
++    if "GSK_RENDERER" not in env and software_graphics():
++        env["GSK_RENDERER"] = "gl"
+     art = f"{paths.prefix}/lib/art"
+     old = base.get("LD_LIBRARY_PATH", "")
+     env["LD_LIBRARY_PATH"] = f"{art}:{old}" if old else art
+diff --git a/src/apk_starter/run.py b/src/apk_starter/run.py
+index 5676de1..5db710e 100644
+--- a/src/apk_starter/run.py
++++ b/src/apk_starter/run.py
+@@ -8,6 +8,7 @@ import select
+ import subprocess
+ import sys
+ import time
++from collections.abc import Callable
+ from datetime import datetime
+ from pathlib import Path
+ 
+@@ -93,9 +94,10 @@ def _emit_stderr(chunk: bytes) -> None:
+ 
+ 
+ def run_atl(cmd: list[str], env: dict[str, str], log: Path | None, header: dict[str, str],
+-            ended: dict | None = None) -> int:
++            ended: dict | None = None, confine: Callable[[], None] | None = None) -> int:
+     """ATL's exit status (128+N for signal N, also when ART reported a fatal signal N and then hard-exited);
+-    `ended` gets "gpu_lost": True if the graphics driver reported a lost GPU."""
++    `ended` gets "gpu_lost": True if the graphics driver reported a lost GPU;
++    `confine` runs in the new process before ATL (confine.py)."""
+     logf = None
+     if log is not None:
+         try:
+@@ -110,7 +112,7 @@ def run_atl(cmd: list[str], env: dict[str, str], log: Path | None, header: dict[
+     restarts = 0
+     while True:
+         seen: dict = {}
+-        rc, last = _run_once(cmd, env, log, logf, seen)
++        rc, last = _run_once(cmd, env, log, logf, seen, confine)
+         if rc != EXIT_RESTART or restarts == MAX_RESTARTS:
+             break
+         restarts += 1
+@@ -142,21 +144,24 @@ def run_atl(cmd: list[str], env: dict[str, str], log: Path | None, header: dict[
+     return rc
+ 
+ 
+-def _run_once(cmd: list[str], env: dict[str, str], log: Path | None, logf, seen: dict) -> tuple[int, bytes]:
++def _run_once(cmd: list[str], env: dict[str, str], log: Path | None, logf, seen: dict,
++              confine: Callable[[], None] | None = None) -> tuple[int, bytes]:
+     """One ATL process: its exit status (negative: the signal) and the last byte of its output; `seen` gets
+     the fatal signal ART reported and whether the GPU was lost. The output goes on to stderr (and the log)."""
+     try:
+-        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                                preexec_fn=confine)
+     except FileNotFoundError:
+         if logf:
+             logf.close()
+             log.unlink(missing_ok=True)
+         raise StarterError(_("android-translation-layer not found")) from None
+-    except OSError as e:
++    except (OSError, subprocess.SubprocessError) as e:
+         if logf:
+             logf.close()
+             log.unlink(missing_ok=True)
+-        raise StarterError(_("cannot start android-translation-layer: {reason}").format(reason=e.strerror)) from None
++        raise StarterError(_("cannot start android-translation-layer: {reason}").format(
++            reason=getattr(e, "strerror", None) or e)) from None
+ 
+     previous = {}
+     try:
+diff --git a/src/apk_starter/shaders.py b/src/apk_starter/shaders.py
+new file mode 100644
+index 0000000..c9e5bca
+--- /dev/null
++++ b/src/apk_starter/shaders.py
+@@ -0,0 +1,138 @@
++"""GTK's shaders for this computer's graphics, compiled once by the Starter.
++
++The graphics driver compiles them for the first window of a program, which takes seconds on a slow computer, and then
++keeps them in the program's cache folder. The apps have a cache each: what one app wrote there would be run by all the
++others. So the Starter makes one that no app can write, by drawing the usual things once without showing them, and a new
++app gets a copy."""
++import os
++import shutil
++import subprocess
++import sys
++from collections.abc import Mapping
++from pathlib import Path
++
++from .dexopt import _write, runtime_key
++from .paths import Paths
++
++NAME = "mesa_shader_cache"
++
++
++def _folder(paths: Paths) -> Path:
++    return paths.cache_home / "apk-starter" / "shaders"
++
++
++def _key(paths: Paths, env: Mapping[str, str]) -> str:
++    return f"{runtime_key(paths)} {env.get('GSK_RENDERER', '')}"
++
++
++def _current(paths: Paths, env: Mapping[str, str]) -> bool:
++    try:
++        return (_folder(paths) / "key").read_text(encoding="utf-8") == _key(paths, env)
++    except OSError:
++        return False
++
++
++def copy_to(paths: Paths, env: Mapping[str, str], cache: Path) -> None:
++    """Into the cache folder of an app that has no shaders yet."""
++    target = cache / NAME
++    if target.exists() or not _current(paths, env):
++        return
++    tmp = cache / f"{NAME}.{os.getpid()}.tmp"
++    try:
++        shutil.copytree(_folder(paths) / NAME, tmp)
++        os.replace(tmp, target)
++    except OSError:
++        shutil.rmtree(tmp, ignore_errors=True)
++
++
++def make(paths: Paths, env: Mapping[str, str]) -> None:
++    """In the background, while the first app runs."""
++    if _current(paths, env):
++        return
++    folder = _folder(paths)
++    shutil.rmtree(folder, ignore_errors=True)
++    folder.mkdir(parents=True)
++    code = str(Path(__file__).resolve().parent.parent)
++    try:
++        done = subprocess.run([sys.executable, "-m", "apk_starter.shaders"], timeout=120, preexec_fn=lambda: os.nice(19),
++                              env={**env, "XDG_CACHE_HOME": str(folder), "PYTHONPATH": code},
++                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    except (OSError, subprocess.SubprocessError):
++        return
++    if done.returncode == 0:
++        (folder / NAME).mkdir(exist_ok=True)            # a driver without such a cache
++        _write(folder / "key", _key(paths, env))
++
++
++def _draw() -> None:
++    import gi
++    for name, version in (("Gtk", "4.0"), ("Gdk", "4.0"), ("Gsk", "4.0"), ("Graphene", "1.0"), ("Pango", "1.0")):
++        gi.require_version(name, version)
++    from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk, Pango
++    window = Gtk.Window(default_width=400, default_height=400)
++    window.realize()                                    # chooses GTK's renderer for this display; shows nothing
++    renderer = window.get_renderer()
++
++    def color(text: str) -> Gdk.RGBA:
++        rgba = Gdk.RGBA()
++        rgba.parse(text)
++        return rgba
++
++    def rect(x: float, y: float, w: float, h: float) -> Graphene.Rect:
++        return Graphene.Rect().init(x, y, w, h)
++
++    def rounded(bounds: Graphene.Rect, radius: float) -> Gsk.RoundedRect:
++        outline = Gsk.RoundedRect()
++        outline.init_from_rect(bounds, radius)
++        return outline
++
++    pixels = GLib.Bytes.new(bytes(range(256)) * 16)
++    textures = [Gdk.MemoryTexture.new(32, 32, kind, pixels, 128) for kind in
++                (Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, Gdk.MemoryFormat.R8G8B8A8_PREMULTIPLIED,
++                 Gdk.MemoryFormat.R8G8B8A8)]
++    text = window.create_pango_layout("Aa 1 \u2764\ufe0f")
++    text.set_font_description(Pango.FontDescription.from_string("sans 14"))
++    stops = []
++    for offset, name in ((0, "red"), (1, "#0000ff80")):
++        stop = Gsk.ColorStop()
++        stop.offset, stop.color = offset, color(name)
++        stops.append(stop)
++
++    def shapes(s: Gtk.Snapshot) -> None:
++        area = rect(10.5, 10.5, 60, 40)
++        s.append_color(color("white"), rect(0, 0, 200, 200))
++        s.append_color(color("#0008"), area)
++        for texture in textures:
++            s.append_texture(texture, area)
++            for scale in (Gsk.ScalingFilter.NEAREST, Gsk.ScalingFilter.TRILINEAR):
++                s.append_scaled_texture(texture, scale, area)
++        s.append_layout(text, color("black"))
++        s.append_linear_gradient(area, Graphene.Point().init(0, 0), Graphene.Point().init(50, 50), stops)
++        s.append_border(rounded(area, 8), [1] * 4, [color("gray")] * 4)
++        s.append_outset_shadow(rounded(area, 8), color("#0004"), 0, 2, 1, 4)
++        s.append_inset_shadow(rounded(area, 8), color("#0004"), 0, 2, 1, 4)
++
++    for scale in (1, 1.5):
++        s = Gtk.Snapshot()
++        s.scale(scale, scale)
++        shapes(s)
++        for bounds in (rounded(rect(5, 5, 90, 90), 12), rounded(rect(5.5, 5.5, 90, 90), 0)):
++            s.push_rounded_clip(bounds)
++            shapes(s)
++            s.pop()
++        s.push_clip(rect(3.5, 3.5, 80, 80))
++        shapes(s)
++        s.pop()
++        s.push_opacity(0.5)
++        shapes(s)
++        s.pop()
++        s.save()
++        s.rotate(30)
++        shapes(s)
++        s.restore()
++        renderer.render_texture(s.to_node(), rect(0, 0, 400, 400))
++    window.destroy()
++
++
++if __name__ == "__main__":
++    _draw()
+diff --git a/tests/test_confine.py b/tests/test_confine.py
+new file mode 100644
+index 0000000..7c0d388
+--- /dev/null
++++ b/tests/test_confine.py
+@@ -0,0 +1,108 @@
++"""confine.py: what an app can and cannot reach. The kernel decides here, so the tests run real processes."""
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++from apk_starter import confine
++from apk_starter.apkinfo import ApkInfo
++from apk_starter.paths import Paths
++
++pytestmark = pytest.mark.skipif(confine.landlock_version() < 2 or confine.platform.machine() not in confine.ARCH,
++                                reason="this kernel has no Landlock")
++
++
++def info(*permissions, label="Notes: a/b"):
++    return ApkInfo(path=Path("x.apk"), package="org.example.notes", label=label, version_name="1", version_code=1,
++                   min_sdk=21, target_sdk=35, icon=None, permissions=tuple("android.permission." + p for p in permissions))
++
++
++@pytest.fixture
++def home(tmp_path, monkeypatch):
++    # /tmp belongs to the app in its sandbox, but these tests keep the "home" there
++    monkeypatch.setattr(confine, "SYSTEM", tuple(s for s in confine.SYSTEM if s != "tmp"))
++    home = tmp_path / "home"
++    for name in ("Downloads", "Pictures", ".config", "data/data/org.example.notes", "data/data/org.example.bank",
++                 "data/apps"):
++        (home / name).mkdir(parents=True)
++    for file in ("Downloads/tax.pdf", "Pictures/cat.jpg", "data/data/org.example.bank/key", "data/apps/a.apk", ".secret"):
++        (home / file).write_text("content")
++    (home / ".config/user-dirs.dirs").write_text(
++        'XDG_DOWNLOAD_DIR="$HOME/Downloads"\nXDG_PICTURES_DIR="$HOME/Pictures"\n')
++    return home
++
++
++def run(home, app, script, denied=(), files=()):
++    paths = Paths(home / "data", home / "cache", Path("/app"))
++    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
++    with confine.Confined(paths, app, "id", env, denied, files) as confined:
++        done = subprocess.run([sys.executable, "-c", script], env=confined.child_env(env), cwd="/",
++                              preexec_fn=confined.apply, capture_output=True, text=True)
++    return done.stdout.strip() or done.stderr.strip().rsplit("\n", 1)[-1]
++
++
++def reading(path):
++    return f"print(open({str(path)!r}).read())"
++
++
++def test_reads_its_own_files_only(home):
++    own = home / "data/data/org.example.notes/note"
++    assert run(home, info(), f"open({str(own)!r}, 'w').write('mine'); {reading(own)}") == "mine"
++    assert run(home, info(), reading(home / "data/apps/a.apk")) == "content"
++    for file in ("data/data/org.example.bank/key", ".secret", "Pictures/cat.jpg", "Downloads/tax.pdf"):
++        assert "PermissionError" in run(home, info(), reading(home / file)), file
++    assert "PermissionError" in run(home, info(), f"open({str(home / 'data/apps/a.apk')!r}, 'w')")
++    assert "PermissionError" in run(home, info(), f"import os; print(os.listdir({str(home / 'data/data')!r}))")
++
++
++def test_programs_that_it_starts_are_confined_too(home):
++    script = f"import subprocess; print(subprocess.run(['cat', {str(home / '.secret')!r}]).returncode)"
++    assert run(home, info(), script) == "1"
++
++
++def test_moves_files_between_its_folders(home):
++    own = home / "data/data/org.example.notes"
++    script = f"import os; os.makedirs({str(own / 'a')!r}); open({str(own / 'f')!r}, 'w'); " \
++             f"os.rename({str(own / 'f')!r}, {str(own / 'a/f')!r}); print('moved')"
++    assert run(home, info(), script) == "moved"
++
++
++def test_the_users_files_need_the_permission(home):
++    pictures = reading(home / "Pictures/cat.jpg")
++    assert run(home, info("READ_MEDIA_IMAGES"), pictures) == "content"
++    assert run(home, info("READ_EXTERNAL_STORAGE"), pictures) == "content"
++    assert "PermissionError" in run(home, info("READ_MEDIA_AUDIO"), pictures)
++    assert "PermissionError" in run(home, info("READ_MEDIA_IMAGES"), pictures,
++                                    denied=["android.permission.READ_MEDIA_IMAGES"])
++    assert "PermissionError" in run(home, info("READ_MEDIA_IMAGES"), f"open({str(home / 'Pictures/new')!r}, 'w')")
++    assert run(home, info("WRITE_EXTERNAL_STORAGE"), reading(home / "Downloads/tax.pdf")) == "content"
++
++
++def test_a_file_opened_with_the_app(home):
++    assert run(home, info(), reading(home / "Downloads/tax.pdf"), files=[home / "Downloads/tax.pdf"]) == "content"
++
++
++def test_a_folder_of_its_own_in_downloads(home):
++    script = "import os; dirs = open(os.environ['XDG_CONFIG_HOME'] + '/user-dirs.dirs').read(); " \
++             "folder = dirs.split('XDG_DOWNLOAD_DIR=\"')[1].split('\"')[0]; print(folder); {}"
++    own = home / "Downloads/Notes: ab"
++    assert run(home, info(), script.format("open(folder + '/saved', 'w')")) == str(own)
++    assert (own / "saved").exists()
++    (own / "saved").unlink()
++    assert run(home, info(), script.format("pass")) == str(own)
++    assert not own.exists()                             # nothing saved, no trace
++
++
++def test_the_internet_needs_the_permission(home):
++    script = "import socket; socket.socket(socket.{}); print('socket')"
++    for family in ("AF_INET", "AF_INET6"):
++        assert "PermissionError" in run(home, info(), script.format(family))
++        assert run(home, info("INTERNET"), script.format(family)) in ("socket", "OSError: [Errno 97] Address family "
++                                                                      "not supported by protocol")
++    assert run(home, info(), script.format("AF_UNIX")) == "socket"
++
++
++def test_no_io_uring(home):
++    script = "import ctypes; l = ctypes.CDLL(None, use_errno=True); print(l.syscall(425, 1, None), ctypes.get_errno())"
++    assert run(home, info("INTERNET"), script) == "-1 38"

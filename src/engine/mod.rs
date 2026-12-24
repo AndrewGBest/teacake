@@ -42,7 +42,7 @@ pub struct MenuEntry {
 
 pub trait Engine {
     /// Installs or updates the app.
-    fn install(&self, file: &AppFile) -> Result<()>;
+    fn install(&self, file: &AppFile, launch: bool) -> Result<()>;
     /// Starts an installed app and returns once the engine has taken it.
     fn launch(&self, package: &str, link: Option<&str>) -> Result<()>;
     fn uninstall(&self, package: &str) -> Result<()>;
