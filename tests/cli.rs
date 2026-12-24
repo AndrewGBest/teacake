@@ -1,0 +1,308 @@
+//! Runs the program against stand-in engines: shell scripts on `PATH` that
+//! answer like the real ones and write down how they were called.
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+/// Answers as `droidloomctl --json` does. `$HOME/no-app` makes a launch fail
+/// once; `$HOME/refuse` makes an installation fail with its text.
+const DROIDLOOMCTL: &str = r#"#!/bin/sh
+echo "droidloomctl $*" >>"$HOME/calls"
+fail() { printf '{"ok":false,"state":"running","message":"%s"}\n' "$1"; echo "droidloomctl: $1" >&2; exit 1; }
+case "$2" in
+install) [ ! -f "$HOME/refuse" ] || fail "$(cat "$HOME/refuse")" ;;
+launch) if [ -f "$HOME/no-app" ]; then rm "$HOME/no-app"; fail "no such package"; fi ;;
+applications)
+    echo '{"ok":true,"state":"running","message":"","applications":[{"name":"Hello","package":"org.example.hello","component":"org.example.hello/.Hello","icon_key":""}]}'
+    exit ;;
+esac
+echo '{"ok":true,"state":"running","message":"done"}'
+"#;
+
+const ADB: &str = r#"#!/bin/sh
+echo "adb $*" >>"$HOME/calls"
+echo Success
+"#;
+
+const APK_STARTER: &str = r#"#!/bin/sh
+echo "apk-starter $*" >>"$HOME/calls"
+[ "$1" != --list ] || printf 'org.example.hello\tHello\t1.2\n'
+if [ "$1" = --install ] && [ -f "$HOME/no-menu" ]; then
+    echo "apk-starter: Hello is installed without a menu entry: no portal" >&2; exit 1
+fi
+"#;
+
+struct Computer {
+    folder: TempDir,
+}
+
+impl Computer {
+    fn new(engines: &[(&str, &str)]) -> Self {
+        let computer = Self {
+            folder: tempfile::tempdir().unwrap(),
+        };
+        fs::create_dir(computer.path("bin")).unwrap();
+        for (name, script) in engines {
+            let file = computer.path("bin").join(name);
+            fs::write(&file, script).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The scripts need a few tools, but no real engine may be found.
+        for tool in ["sh", "cat", "rm"] {
+            let real = ["/bin", "/usr/bin"].map(|dir| Path::new(dir).join(tool));
+            let real = real.iter().find(|path| path.exists()).unwrap();
+            std::os::unix::fs::symlink(real, computer.path("bin").join(tool)).unwrap();
+        }
+        computer
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_teacake"))
+            .args(arguments)
+            .env_clear()
+            .env("HOME", self.folder.path())
+            .env("PATH", self.path("bin"))
+            .env("LANG", "de_DE.UTF-8")
+            .output()
+            .unwrap()
+    }
+
+    /// Runs with `--json`; the exit status and the answer.
+    fn json(&self, arguments: &[&str]) -> (i32, Value) {
+        let output = self.run(&[&["--json"], arguments].concat());
+        let answer = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("not JSON: {output:?}"));
+        (output.status.code().unwrap(), answer)
+    }
+
+    /// The engine calls since the last look.
+    fn calls(&self) -> Vec<String> {
+        let calls = fs::read_to_string(self.path("calls")).unwrap_or_default();
+        let _ = fs::remove_file(self.path("calls"));
+        calls.lines().map(str::to_owned).collect()
+    }
+}
+
+fn droidloom() -> Computer {
+    Computer::new(&[("droidloomctl", DROIDLOOMCTL), ("adb", ADB)])
+}
+
+fn fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn reads_names_in_the_users_language() {
+    let computer = Computer::new(&[]);
+    for file in ["hello.apk", "compact.apk", "hello.apks", "hello.xapk"] {
+        let (status, answer) = computer.json(&["info", &fixture(file)]);
+        assert_eq!(status, 0, "{answer}");
+        assert_eq!(answer["data"]["label"], "Grüß dich", "{file}");
+        assert_eq!(answer["data"]["package"], "org.example.hello");
+        assert_eq!(answer["data"]["version_name"], "1.2");
+        assert_eq!(answer["data"]["version_code"], 7);
+    }
+}
+
+#[test]
+fn installs_once_then_only_starts() {
+    let computer = droidloom();
+    let file = fixture("hello.apk");
+    let (status, answer) = computer.json(&["open", &file]);
+    assert_eq!(
+        (status, &answer["data"]["installed"]),
+        (0, &Value::Bool(true)),
+        "{answer}"
+    );
+    assert_eq!(answer["data"]["engine"], "droidloom");
+    let launch = "droidloomctl --json launch -- org.example.hello";
+    assert_eq!(
+        computer.calls(),
+        [
+            format!("droidloomctl --json install -- {file}"),
+            launch.into()
+        ]
+    );
+
+    let (status, answer) = computer.json(&["open", &file]);
+    assert_eq!(
+        (status, &answer["data"]["installed"]),
+        (0, &Value::Bool(false)),
+        "{answer}"
+    );
+    assert_eq!(computer.calls(), [launch]);
+
+    // Removed inside Android: opening the file brings it back.
+    fs::write(computer.path("no-app"), "").unwrap();
+    let (status, answer) = computer.json(&["open", &file]);
+    assert_eq!(
+        (status, &answer["data"]["installed"]),
+        (0, &Value::Bool(true)),
+        "{answer}"
+    );
+}
+
+#[test]
+fn a_changed_file_is_an_update() {
+    let computer = droidloom();
+    let file = computer.path("app.apk");
+    let file = file.to_str().unwrap();
+    fs::copy(fixture("hello.apk"), file).unwrap();
+    computer.json(&["open", file]);
+    computer.calls();
+    fs::copy(fixture("compact.apk"), file).unwrap();
+    let (_, answer) = computer.json(&["open", file]);
+    assert_eq!(answer["data"]["installed"], true);
+}
+
+#[test]
+fn installs_the_parts_for_this_processor() {
+    let computer = droidloom();
+    let (status, answer) = computer.json(&["open", &fixture("hello.apks")]);
+    assert_eq!(status, 0, "{answer}");
+    let calls = computer.calls();
+    let install = calls
+        .iter()
+        .find(|call| call.contains("install-multiple -r"))
+        .unwrap();
+    // Base, this processor's code and French, but not the other processor's.
+    assert_eq!(install.matches(".apk").count(), 3, "{install}");
+    // The unpacked parts are gone.
+    assert_eq!(
+        fs::read_dir(computer.path(".cache/teacake"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn copies_game_data() {
+    let computer = droidloom();
+    let (status, answer) = computer.json(&["open", &fixture("hello.xapk")]);
+    assert_eq!(status, 0, "{answer}");
+    let target = "/sdcard/Android/obb/org.example.hello/main.7.org.example.hello.obb";
+    let calls = computer.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.contains(" push ") && c.ends_with(target)),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn a_newer_installed_version_is_started() {
+    let computer = droidloom();
+    fs::write(computer.path("refuse"), "INSTALL_FAILED_VERSION_DOWNGRADE").unwrap();
+    assert_eq!(computer.json(&["open", &fixture("hello.apk")]).0, 0);
+    assert!(computer.calls().last().unwrap().contains("launch"));
+}
+
+#[test]
+fn failures_have_their_own_codes() {
+    let computer = droidloom();
+    let check = |computer: &Computer, arguments: &[&str], status: i32, code: &str| {
+        let answer = computer.json(arguments);
+        assert_eq!(
+            (answer.0, answer.1["error"]["code"].as_str()),
+            (status, Some(code)),
+            "{arguments:?}"
+        );
+    };
+    check(&computer, &["open", "/nowhere.apk"], 3, "bad_file");
+    check(&computer, &["open", &fixture("README.md")], 3, "bad_file");
+    check(
+        &computer,
+        &["open", &fixture("config.fr.apk")],
+        3,
+        "bad_file",
+    );
+    check(
+        &computer,
+        &["open", &fixture("arm32.apk")],
+        7,
+        "incompatible",
+    );
+    check(&computer, &["launch", "not a package"], 1, "general");
+    check(
+        &computer,
+        &["launch", "org.example.hello", "--", "-link:"],
+        1,
+        "general",
+    );
+    assert!(computer.calls().is_empty());
+    fs::write(
+        computer.path("refuse"),
+        "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
+    )
+    .unwrap();
+    check(&computer, &["open", &fixture("hello.apk")], 6, "install");
+    check(
+        &Computer::new(&[]),
+        &["open", &fixture("hello.apk")],
+        4,
+        "no_engine",
+    );
+}
+
+#[test]
+fn falls_back_to_the_other_engine_and_stays_there() {
+    let computer = Computer::new(&[("droidloomctl", DROIDLOOMCTL), ("apk-starter", APK_STARTER)]);
+    fs::write(computer.path("refuse"), "INSTALL_FAILED_OLDER_SDK").unwrap();
+    let file = fixture("hello.apk");
+    let (status, answer) = computer.json(&["open", &file]);
+    assert_eq!(
+        (status, &answer["data"]["engine"]),
+        (0, &"apk-starter".into()),
+        "{answer}"
+    );
+    computer.calls();
+    fs::remove_file(computer.path("refuse")).unwrap();
+    // The app's data is with APK Starter now.
+    let (_, answer) = computer.json(&["launch", "org.example.hello"]);
+    assert_eq!(answer["data"]["engine"], "apk-starter");
+    // A choice moves it.
+    assert_eq!(
+        computer
+            .json(&["use", "droidloom", "--app", "org.example.hello"])
+            .0,
+        0
+    );
+    let (_, answer) = computer.json(&["open", &file]);
+    assert_eq!(answer["data"]["engine"], "droidloom");
+}
+
+#[test]
+fn a_missing_menu_entry_is_no_failure() {
+    let computer = Computer::new(&[("apk-starter", APK_STARTER)]);
+    fs::write(computer.path("no-menu"), "").unwrap();
+    let (status, answer) = computer.json(&["open", &fixture("hello.apk")]);
+    assert_eq!(status, 0, "{answer}");
+}
+
+#[test]
+fn uninstall_forgets_the_app() {
+    let computer = droidloom();
+    let file = fixture("hello.apk");
+    computer.json(&["open", &file]);
+    assert_eq!(computer.json(&["uninstall", "org.example.hello"]).0, 0);
+    let calls = computer.calls();
+    assert_eq!(
+        calls.last().unwrap(),
+        "adb -s device:droidloom uninstall org.example.hello"
+    );
+    let (_, answer) = computer.json(&["open", &file]);
+    assert_eq!(answer["data"]["installed"], true);
+}

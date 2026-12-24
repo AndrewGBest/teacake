@@ -1,0 +1,22 @@
+# Packages for deb, rpm and Arch, made by packaging/build.sh with nfpm.
+name: teacake
+arch: ${ARCH}
+version: ${VERSION}
+maintainer: AndrewGBest <7053299+AndrewGBest@users.noreply.github.com>
+description: Open Android apps on Linux with a double-click
+homepage: https://github.com/AndrewGBest/teacake
+license: GPL-3.0-or-later
+contents:
+  - {src: "${BINARY}", dst: /usr/bin/teacake, expand: true, file_info: {mode: 0755}}
+  - {src: data/teacake.desktop, dst: /usr/share/applications/teacake.desktop}
+  - {src: data/teacake.xml, dst: /usr/share/mime/packages/teacake.xml}
+  - {src: data/teacake.svg, dst: /usr/share/icons/hicolor/scalable/apps/teacake.svg}
+  - {src: LICENSE, dst: /usr/share/licenses/teacake/LICENSE}
+  - {src: README.md, dst: /usr/share/doc/teacake/README.md}
+# Dialogs, notifications, the default app, Droidloom's bundles, APK Starter.
+recommends: [xdg-utils, flatpak, zenity]
+overrides:
+  deb:
+    recommends: [xdg-utils, libnotify-bin, flatpak, "zenity | kdialog", adb]
+  rpm:
+    recommends: [xdg-utils, libnotify, flatpak, "(zenity or kdialog)", android-tools]

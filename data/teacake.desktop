@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Teacake
+Comment=Open an Android app
+TryExec=teacake
+Exec=teacake --gui open %f
+Icon=teacake
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+MimeType=application/vnd.android.package-archive;application/vnd.teacake.app-bundle;

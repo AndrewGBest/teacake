@@ -1,2 +1,84 @@
-# teacake
-Double-click an Android app on Linux and use it. Works with Droidloom and other engines.
+# Teacake
+
+Double-click an Android app on Linux and use it, the way Proton does it for
+Windows programs. No Android home screen to go through, no setup for each app.
+
+Teacake is a small launcher. The apps run in an *engine*, a separate project
+that Teacake finds, drives and can install:
+
+| Engine | What it is | Good for |
+|---|---|---|
+| [Droidloom](https://github.com/denialwm/droidloom) | Real Android in Linux namespaces, no virtual machine | Most apps and games. Needs an administrator once, and Wayland |
+| [APK Starter](https://github.com/Jimbambuli/apk-starter) | A Flatpak around Android Translation Layer, no Android system | A light start without an administrator |
+
+Teacake uses Droidloom when it is installed and APK Starter otherwise. If an
+app does not suit one engine, it tries the other, and you can choose for each
+app.
+
+> **Status: early.** The automated tests use stand-ins for the engines. Runs
+> with the real ones, on x86 and ARM and on NVIDIA and AMD, are still to come.
+
+## What it does
+
+- Opens `.apk` files, and the bundles `.apks`, `.xapk` and `.apkm`: it picks
+  the parts for your processor and puts extra game data in place (with
+  Droidloom).
+- Installs a file the first time you open it. After that a double-click only
+  starts the app, and a newer file updates it.
+- Starts Droidloom when an app needs it.
+- Says in plain words why an app cannot run, such as code for 32-bit
+  processors only.
+
+## Install
+
+Take the file for your system from the releases page:
+
+- Debian, Ubuntu, Mint: `sudo apt install ./teacake_*_amd64.deb`
+- Fedora, openSUSE: `sudo dnf install ./teacake-*.x86_64.rpm`
+- Arch: `sudo pacman -U teacake-*-x86_64.pkg.tar.zst`
+- Anything else, also without an administrator: unpack the `.tar.gz` and run
+  `./install.sh`
+
+ARM computers take the `arm64` or `aarch64` files. Then run this once, so that
+a double-click on an app opens it with Teacake (`install.sh` does it for you):
+
+    teacake register
+
+On the first double-click without an engine, Teacake offers to install APK
+Starter. For Droidloom, run `teacake setup droidloom` in a terminal.
+
+## Commands
+
+    teacake open app.apk                      install if needed, then start
+    teacake launch org.videolan.vlc           start an installed app
+    teacake list                              apps in every engine
+    teacake info app.apk                      what is in a file
+    teacake uninstall org.videolan.vlc        remove an app and its data
+    teacake engines                           which engines are here
+    teacake use droidloom                     one engine for all apps
+    teacake use apk-starter --app org.videolan.vlc
+
+Other programs can use all of these with `--json`; see
+[docs/INTERFACE.md](docs/INTERFACE.md).
+
+## Limits
+
+- Apps with 32-bit code only do not run in either engine.
+- Droidloom needs a Wayland session, and its ARM packages are for Arch Linux
+  ARM only.
+- After its first start, Droidloom starts Android at every login. To have it
+  start only when an app needs it: `systemctl --user disable droidloom.service`
+- Only open apps you trust. Teacake does not check them; how well apps are
+  shut in is up to the engine.
+
+## Build
+
+    cargo build --release
+    cargo test
+
+`packaging/build.sh` makes the packages for x86-64 and 64-bit ARM.
+
+## Licence
+
+GPL-3.0-or-later. Android is a trademark of Google LLC. Teacake is not
+affiliated with Google or with the engines' authors.

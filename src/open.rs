@@ -1,0 +1,138 @@
+//! What a double-click does: read the file, pick the engine, install the app
+//! if this file is new, start it.
+
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::app::{App, AppFile};
+use crate::engine::{self, Engine, EngineId};
+use crate::error::{Code, Error, Result};
+use crate::store::{Config, Record, Records, Store};
+
+#[derive(Debug, Serialize)]
+pub struct Opened {
+    #[serde(flatten)]
+    pub app: App,
+    pub engine: EngineId,
+    /// False when this file was installed before and the app only started.
+    pub installed: bool,
+}
+
+pub type Found = (EngineId, Box<dyn Engine>);
+
+/// The engines to try for a package, in order. A choice stands alone, and so
+/// does the engine that already has the app, because the app's data is there.
+pub fn candidates(
+    package: &str,
+    asked: Option<EngineId>,
+    config: &Config,
+    records: &Records,
+    find: impl Fn(EngineId) -> Option<Box<dyn Engine>>,
+) -> Result<Vec<Found>> {
+    let chosen = asked.or_else(|| config.apps.get(package).copied());
+    let has_app = records.get(package).map(|record| record.engine);
+    if let Some(id) = chosen {
+        return find(id)
+            .map(|engine| vec![(id, engine)])
+            .ok_or_else(|| Error::new(Code::NoEngine, format!("{} is not installed", id.label())));
+    }
+    if let Some((id, engine)) = has_app.and_then(|id| Some((id, find(id)?))) {
+        return Ok(vec![(id, engine)]);
+    }
+    if let Some(id) = config.engine {
+        return find(id)
+            .map(|engine| vec![(id, engine)])
+            .ok_or_else(|| Error::new(Code::NoEngine, format!("{} is not installed", id.label())));
+    }
+    let found: Vec<Found> = EngineId::ALL
+        .into_iter()
+        .filter_map(|id| Some((id, find(id)?)))
+        .collect();
+    if found.is_empty() {
+        return Err(Error::new(
+            Code::NoEngine,
+            format!(
+                "no engine to run Android apps is installed. Run: {} setup",
+                crate::brand::COMMAND
+            ),
+        ));
+    }
+    Ok(found)
+}
+
+pub fn read(path: &Path, store: &Store) -> Result<AppFile> {
+    AppFile::read(path, language().as_deref(), &store.scratch)
+}
+
+/// `installing` is called before an installation, which can take a while.
+pub fn open(
+    file: &AppFile,
+    asked: Option<EngineId>,
+    launch: bool,
+    store: &Store,
+    find: impl Fn(EngineId) -> Option<Box<dyn Engine>>,
+    installing: impl Fn(&App),
+) -> Result<Opened> {
+    engine::check_abis(file)?;
+    let package = file.app.package.as_str();
+    let _lock = store.lock()?;
+    let records = store.records()?;
+    let engines = candidates(package, asked, &store.config()?, &records, find)?;
+    let opened = |engine, installed| Opened {
+        app: file.app.clone(),
+        engine,
+        installed,
+    };
+
+    // The same file again. If the app was removed inside Android meanwhile,
+    // its start fails and it is installed like a new one.
+    if launch
+        && let [(id, engine)] = &engines[..]
+        && records.get(package) == Some(&Record::new(*id, file)?)
+        && engine.launch(package, None).is_ok()
+    {
+        return Ok(opened(*id, false));
+    }
+
+    installing(&file.app);
+    let mut failures: Vec<(EngineId, Error)> = Vec::new();
+    for (id, engine) in &engines {
+        match engine.install(file) {
+            Ok(()) => {
+                let record = Record::new(*id, file)?;
+                store.update(|records| {
+                    records.insert(package.to_owned(), record);
+                })?;
+                if launch {
+                    engine.launch(package, None)?;
+                }
+                return Ok(opened(*id, true));
+            }
+            // Another engine can do better at these; the rest is about the
+            // file or the computer.
+            Err(error) if matches!(error.code, Code::Incompatible | Code::EngineStart) => {
+                failures.push((*id, error));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let code = failures[0].1.code;
+    let reasons: Vec<String> = failures
+        .iter()
+        .map(|(id, error)| format!("{}: {error}", id.label()))
+        .collect();
+    Err(Error::new(
+        code,
+        format!("{} did not install. {}", file.app.label, reasons.join("\n")),
+    ))
+}
+
+/// The desktop's language, as "de"; none for the C locale.
+fn language() -> Option<String> {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))?;
+    let language = locale.split(['_', '.', '@']).next()?;
+    (language.len() == 2).then(|| language.to_owned())
+}
