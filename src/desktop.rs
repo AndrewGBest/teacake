@@ -136,6 +136,22 @@ impl Progress {
             notify(self.id.as_deref(), summary, "", 3000);
         }
     }
+
+    /// Takes it off the screen, where it would cover an app that is in front now.
+    pub fn close(self) {
+        let Some(id) = self.id else { return };
+        let bus = "org.freedesktop.Notifications";
+        // if this fails, the message stays until it is clicked
+        let _ = Command::new("gdbus")
+            .args(["call", "--session", "--dest", bus])
+            .args(["--object-path", "/org/freedesktop/Notifications"])
+            .arg("--method")
+            .arg(format!("{bus}.CloseNotification"))
+            .arg(id)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 fn notify(replace: Option<&str>, summary: &str, body: &str, timeout_ms: u32) -> Option<String> {

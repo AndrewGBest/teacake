@@ -302,10 +302,11 @@ fn open(
         opened = go();
     }
     if let Some(progress) = progress.take() {
-        progress.done(&match &opened {
-            Ok(opened) => format!("{} is ready", opened.app.label),
-            Err(_) => format!("{} did not open", file.app.label),
-        });
+        match &opened {
+            Ok(_) if launch => progress.close(),
+            Ok(opened) => progress.done(&format!("{} is installed", opened.app.label)),
+            Err(_) => progress.done(&format!("{} did not open", file.app.label)),
+        }
     }
     let opened = opened?;
     let action = match (opened.installed, launch) {
