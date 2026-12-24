@@ -80,6 +80,7 @@ an X11 display, as of December 2026:
 | Opening it again | Under a second for the test app |
 | NVIDIA graphics (an RTX 2080 Ti on Ubuntu 26.04, GNOME and Wayland), with NVIDIA's own driver 595 | A race in SuperTuxKart, osu!, RetroArch, VLC and the browser Cromite work. Teacake fetches the driver's Flatpak part by itself |
 | Droidloom on the same NVIDIA computer | A script opened the 81 apps of a list much like the one in APPS.md: 80 show their first screen, each in its own window. The last one, the emulator Dolphin, needs USB support that Droidloom lacks; Teacake opens it in APK Starter instead. A new app opens after 2 to 19 seconds, or 10 seconds for a small one when Android is not running yet |
+| Well-known apps from their makers' sites, in Droidloom there | Telegram, Signal, WhatsApp, Brave, Proton Pass, Proton VPN, Kodi (ARM only), Steam Link, Delta Chat, the Unity game Daggerfall (ARM only) and the Godot editor open. None was signed in to an account |
 | Installing the engines through Teacake | Works for both |
 
 Not tested with the real thing yet:
@@ -99,6 +100,8 @@ Known not to work:
   ARM only.
 - After its first start, Droidloom starts Android at every login. To have it
   start only when an app needs it: `systemctl --user disable droidloom.service`
+- GNOME takes a few seconds to notice a new app, so the first window of an app
+  in Droidloom can show another app's icon until you open it again.
 - Only open apps you trust. Teacake does not check them; how well apps are
   shut in is up to the engine.
 
