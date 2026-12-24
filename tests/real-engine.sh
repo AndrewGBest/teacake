@@ -10,26 +10,31 @@ work=$(mktemp -d)
 mkdir -p screens
 failed=0
 
-# try NAME FILE: opens the file, and looks whether the app has a window
+# A window the size of an app; the desktop's helpers only have tiny ones.
+has_window() {
+    xwininfo -root -tree | grep -qE '^ +0x[0-9a-f]+ ".* [0-9]{3,4}x[0-9]{3,4}\+'
+}
+
+# try NAME FILE: opens the file, and waits for the app's window
 try() {
-    local name=$1 file=$2 answer start=$EPOCHREALTIME
-    if ! answer=$($teacake --json open "$file" 2>/dev/null); then
-        echo "RESULT $name: FAILED $answer"
-        failed=1
-        return
-    fi
-    local seconds
-    seconds=$(echo "$EPOCHREALTIME - $start" | bc)
-    sleep 8
-    import -window root "screens/$name.png"
-    xwininfo -root -tree | grep -E '^ +0x[0-9a-f]+ "' >"screens/$name.txt" || true
-    local shown=window
-    if ! grep -qE ' [3-9][0-9]{2}x[0-9]{3}' "screens/$name.txt"; then
-        shown="NO WINDOW"
-        failed=1
-    fi
-    echo "RESULT $name: $shown, open took $seconds s: $(jq -c '.data | {label, version_name, abis, installed}' <<<"$answer")"
+    local name=$1 file=$2 start=$EPOCHREALTIME shown="NO WINDOW" opener
+    $teacake --json open "$file" >"$work/answer" 2>/dev/null &
+    opener=$!
+    for _ in $(seq 240); do
+        if has_window; then
+            shown="window after $(echo "$EPOCHREALTIME - $start" | bc) s"
+            break
+        fi
+        sleep 0.25
+    done
+    wait "$opener" || shown="FAILED, $shown"
+    # Time to draw more than a splash screen.
+    sleep 4
+    has_window || shown="NO WINDOW at the end, $shown"
+    case $shown in window*) ;; *) failed=1 ;; esac
+    echo "RESULT $name: $shown: $(jq -c '.error // (.data | {label, version_name, abis, installed})' "$work/answer")"
     # Small enough for the log, where it can be read without a download.
+    import -window root "screens/$name.png"
     echo "SCREEN $name $(convert "screens/$name.png" -resize 480x -quality 50 jpg:- | base64 -w 0)"
     flatpak kill "$engine" || true
     sleep 1
