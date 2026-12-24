@@ -213,7 +213,7 @@ steps = ["tap Settings", "see Rendering|Backend|Graphics"]
 name = "Shattered Pixel Dungeon"
 package = "com.shatteredpixel.shatteredpixeldungeon"
 kind = "game"
-steps = ["tap Enter the Dungeon", "wait 4", "tap 20 50", "wait 2", "see Start|Warrior"]
+steps = ["tap Enter the Dungeon", "wait 4", "tap 10 38", "wait 2", "tap Start", "wait 6", "changes 50 40"]
 
 [[app]]
 name = "SuperTuxKart"
@@ -225,7 +225,7 @@ steps = ["wait 60", "see Story|Singleplayer|Accept|OK"]
 name = "Mindustry"
 package = "io.anuke.mindustry"
 kind = "game"
-steps = ["tap Custom", "wait 3", "see Custom|Play"]
+steps = ["wait 5", "tap 57 55", "wait 2", "tap Fork", "wait 2", "tap Play", "wait 10", "moves"]
 
 [[app]]
 name = "Luanti"
@@ -261,7 +261,7 @@ steps = ["see Black Box|Bridges|Cube", "tap Cube", "wait 3", "changes 50 40"]
 name = "Pixel Wheels"
 package = "com.agateau.tinywheels.android"
 kind = "game"
-steps = ["tap QUICK RACE", "wait 3", "changes 50 50"]
+steps = ["tap QUICK RACE", "wait 3", "tap 95 85", "wait 2", "tap 95 85", "wait 6", "moves"]
 
 [[app]]
 name = "Freedoom"
@@ -272,4 +272,4 @@ kind = "game"
 name = "DroidFish"
 package = "org.petero.droidfish"
 kind = "game"
-steps = ["changes 50 50"]
+steps = ["tap 36.5 79", "tap 36.5 56.5", "wait 5", "see e4"]

@@ -77,7 +77,7 @@ def download(url, path):
 
 def app_file(app, folder):
     """The app's file; the newest one on F-Droid with code for this computer, or
-    with code for `abi` only."""
+    with code for `abi` only. When none fits, the newest one, which cannot run."""
     if url := app.get("url", {}):
         url = url if isinstance(url, str) else url.get(ABI)
         if url is None:
@@ -92,8 +92,9 @@ def app_file(app, folder):
         abis = teacake("info", str(path)).get("data", {}).get("abis", [])
         if abis == [only] if only else not abis or ABI in abis:
             return path
-        path.unlink()
-    raise Failed(f"F-Droid has no version for {only or ABI}")
+    if only:
+        raise Failed(f"F-Droid has no version for {only} alone")
+    return folder / f"{package}_{versions[0]['versionCode']}.apk"
 
 
 # The screen
