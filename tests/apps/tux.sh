@@ -38,8 +38,32 @@ for i in range(40):
     if not x: break
 print()
 G
-for i in 1 2 3 4 5 6; do sudo gdb -p $P -batch -x /tmp/fp.py 2>/dev/null | grep -a CHAIN; sleep 0.37; done
-sudo apt-get install -y strace >/dev/null 2>&1
-sudo timeout 2 strace -tt -p $T 2>&1 | cut -c1-150 | tail -40
+
+B=0x$(grep -a "libtuxpaint.so" /proc/$P/maps | head -1 | cut -d- -f1); S=0x$(grep -a "libSDL2.so" /proc/$P/maps | head -1 | cut -d- -f1)
+tool(){ sudo gdb -p $P -batch -ex "printf \"TOOL %d\n\", *(int*)($B+0x95a00)" 2>/dev/null | grep -a TOOL; }
+echo "before"; tool
+xdotool mousemove $(at 6 27) sleep 0.2 click 1; sleep 2; echo "after a click at Lines"; tool; shot lines2 5
+xdotool mousemove $(at 6 41) sleep 0.2 click 1; sleep 2; echo "after a click at Fill"; tool; shot fill 5
+cat > /tmp/bp.gdb <<G
+set pagination off
+set breakpoint pending off
+handle all nostop noprint pass
+break *($S+0xd7590)
+commands
+silent
+echo HIT-PRESENT\n
+continue
+end
+break *($S+0xd15f4)
+commands
+silent
+echo HIT-UPDATE\n
+continue
+end
+continue
+G
+(sleep 5; xdotool mousemove $(at 6 20) sleep 0.2 click 1 sleep 1 mousemove $(at 30 30) mousedown 1; for i in $(seq 30 60); do xdotool mousemove $(at $i $((i+5))) sleep 0.05; done; xdotool mouseup 1) &
+sudo timeout -s INT 15 gdb -p $P -batch -x /tmp/bp.gdb 2>&1 | tail -400 | sort | uniq -c | sort -rn | cut -c1-150 | head -20
+W2=$(xdotool search --onlyvisible --name "Tux" | tail -1); xdotool windowsize $W2 1000 700; sleep 4; shot resized 10
 grep -a "r-xp" /proc/$P/maps | cut -c1-240 | sed 's/ .* / /'
 echo ENDMAPS
