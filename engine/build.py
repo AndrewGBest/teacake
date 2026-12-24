@@ -21,6 +21,11 @@ SOURCE = "https://github.com/Jimbambuli/apk-starter.git"
 COMMIT = "24b2dc3"
 ID = "io.github.Jimbambuli.ApkStarter"
 BRANCH = "teacake"
+# The same files (their checksums are checked) at places that answer reliably.
+MIRRORS = {
+    "https://libbsd.freedesktop.org/releases/libmd-1.1.0.tar.xz": "http://archive.ubuntu.com/ubuntu/pool/main/libm/libmd/libmd_1.1.0.orig.tar.xz",
+    "https://libbsd.freedesktop.org/releases/libbsd-0.12.2.tar.xz": "http://archive.ubuntu.com/ubuntu/pool/main/libb/libbsd/libbsd_0.12.2.orig.tar.xz",
+}
 
 
 def run(*command, **options):
@@ -37,6 +42,10 @@ def main():
 
     manifest = yaml.safe_load((source / f"{ID}.yml").read_text())
     for module in manifest["modules"]:
+        for part in module["sources"]:
+            if mirror := MIRRORS.get(part.get("url")):
+                part["mirror-urls"] = [part["url"]]
+                part["url"] = mirror
         for patch in sorted((HERE / "patches" / module["name"]).glob("*.patch")):
             module["sources"].append({"type": "patch", "path": str(patch)})
     # Older flatpak-builders would choose lib64, where the runtime does not look.
