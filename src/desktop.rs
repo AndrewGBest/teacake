@@ -19,6 +19,14 @@ const MIME_TYPES: [&str; 2] = [
 
 /// Makes the installed desktop entry the user's default for app files.
 pub fn register() -> Result<()> {
+    // xdg-mime also accepts an entry that is not there, and nothing changes.
+    let entry = format!("applications/{}.desktop", brand::COMMAND);
+    if !data_folders().any(|folder| folder.join(&entry).is_file()) {
+        return Err(Error::new(
+            Code::General,
+            "Teacake is not installed: use its package or install.sh first",
+        ));
+    }
     let status = Command::new("xdg-mime")
         .args(["default", &format!("{}.desktop", brand::COMMAND)])
         .args(MIME_TYPES)
@@ -37,12 +45,25 @@ pub fn register() -> Result<()> {
     }
 }
 
-fn entry_path(package: &str) -> Option<PathBuf> {
-    let data = env::var_os("XDG_DATA_HOME")
+fn data_home() -> Option<PathBuf> {
+    env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| Some(env::home_dir()?.join(".local/share")))?;
-    Some(data.join(format!("applications/{}-{package}.desktop", brand::COMMAND)))
+        .or_else(|| Some(env::home_dir()?.join(".local/share")))
+}
+
+/// Where the desktop looks for menu entries (XDG base directories).
+fn data_folders() -> impl Iterator<Item = PathBuf> {
+    let system = env::var_os("XDG_DATA_DIRS")
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    data_home()
+        .into_iter()
+        .chain(env::split_paths(&system).collect::<Vec<_>>())
+}
+
+fn entry_path(package: &str) -> Option<PathBuf> {
+    Some(data_home()?.join(format!("applications/{}-{package}.desktop", brand::COMMAND)))
 }
 
 /// Puts an app into the desktop's menu. The app also runs without an entry,
