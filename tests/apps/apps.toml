@@ -1,0 +1,275 @@
+# The apps that Teacake is tested with, and what "works" means for each: steps
+# that use what the app is for. use.py explains them. An app that fails stays
+# here. Apps come from F-Droid, or from their makers' own releases with `url`.
+
+[[app]]
+name = "VLC"
+package = "org.videolan.vlc"
+kind = "media"
+steps = ["try SKIP", "try No thanks", "tap testclip", "moves"]
+
+[[app]]
+name = "Wikipedia"
+package = "org.wikipedia"
+kind = "reading"
+steps = ["tap 97 95", "tap 97 95", "tap 97 95", "try Get started|Accept", "tap Search", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
+
+[[app]]
+name = "NewPipe"
+package = "org.schabi.newpipe"
+kind = "media"
+steps = ["try OK", "tap 97 6", "type big buck bunny", "key Return", "see Blender|bunny"]
+
+[[app]]
+name = "AntennaPod"
+package = "de.danoeh.antennapod"
+kind = "media"
+steps = ["tap Subscriptions", "tap 95 80", "see Add podcast"]
+
+[[app]]
+name = "K-9 Mail"
+package = "com.fsck.k9"
+kind = "communication"
+steps = ["tap Get started", "see Email address", "tap Email address", "type someone@example.org", "tap Next|Continue", "see Password|Incoming|Configuration"]
+
+[[app]]
+name = "Feeder"
+package = "com.nononsenseapps.feeder"
+kind = "reading"
+steps = ["tap Add more feeds", "see Search|URL"]
+
+[[app]]
+name = "Fossify Calculator"
+package = "org.fossify.math"
+kind = "tool"
+steps = ["tap 9 54", "tap 70 67", "tap 9 67", "tap 50 92", "see 28"]
+
+[[app]]
+name = "Fossify Notes"
+package = "org.fossify.notes"
+kind = "tool"
+steps = ["tap 50 50", "type Milk and bread", "see Milk and bread"]
+
+[[app]]
+name = "Fossify Gallery"
+package = "org.fossify.gallery"
+kind = "media"
+steps = ["wait 2", "tap 12 33", "wait 2", "tap 12 33", "wait 2", "see testpicture"]
+
+[[app]]
+name = "Markor"
+package = "net.gsantner.markor"
+kind = "tool"
+steps = ["tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "try OK", "tap 41 96", "tap 50 50", "type Hello Markor", "see Hello Markor"]
+
+[[app]]
+name = "Material Files"
+package = "me.zhanghai.android.files"
+kind = "tool"
+steps = ["see shared_prefs", "tap 95 93", "tap Folder|Directory", "tap 50 52", "type Testfolder", "key Return", "see Testfolder"]
+
+[[app]]
+name = "Amaze"
+package = "com.amaze.filemanager"
+kind = "tool"
+steps = ["see Folders", "tap Android", "wait 2", "see Amaze"]
+
+[[app]]
+name = "AnkiDroid"
+package = "com.ichi2.anki"
+kind = "learning"
+steps = ["tap 48 63", "see Collection is empty", "tap 94 93", "wait 1", "tap 92 93", "wait 4", "see Front", "tap 40 35", "type Bonjour", "see Bonjour"]
+
+[[app]]
+name = "KeePassDX"
+package = "com.kunzisoft.keepass.libre"
+kind = "tool"
+steps = ["tap 28 96", "wait 3", "key Return", "see master key", "tap 40 28", "type secret", "tap 40 35", "type secret", "tap 70 95", "wait 6", "see keepass|General|Internet"]
+
+[[app]]
+name = "Aegis"
+package = "com.beemdevelopment.aegis"
+kind = "tool"
+steps = ["tap 95 93", "see Security", "tap None", "tap 95 93"]
+
+[[app]]
+name = "Organic Maps"
+package = "app.organicmaps"
+kind = "maps"
+steps = ["tap DOWNLOAD", "wait 40", "moves"]
+
+[[app]]
+name = "OsmAnd"
+package = "net.osmand.plus"
+kind = "maps"
+steps = ["tap SKIP DOWNLOAD", "changes 97 60"]
+
+[[app]]
+name = "Element"
+package = "im.vector.app"
+kind = "communication"
+steps = ["tap 50 85", "see Who will you chat", "tap Friends and family", "see Create your account|username"]
+
+[[app]]
+name = "Fennec"
+package = "org.mozilla.fennec_fdroid"
+kind = "browser"
+steps = ["tap 47 80", "wait 3", "tap 50 77", "wait 5", "try Not now", "tap Search or enter address", "type example.org", "key Return", "see Example Domain"]
+
+[[app]]
+name = "DuckDuckGo"
+package = "com.duckduckgo.mobile.android"
+kind = "browser"
+steps = ["wait 20", "try Skip", "try Let's do it", "try Start Browsing", "tap Search or|Search", "type example.org", "key Return", "see Example Domain"]
+
+[[app]]
+name = "Tusky"
+package = "com.keylesspalace.tusky"
+kind = "communication"
+steps = ["tap What's an instance", "see address or domain"]
+
+[[app]]
+name = "Termux"
+package = "com.termux"
+kind = "tool"
+steps = ["see Welcome to Termux", "type expr 40 + 2", "key Return", "see 42"]
+
+[[app]]
+name = "Jellyfin"
+package = "org.jellyfin.mobile"
+kind = "media"
+steps = ["see Host|server", "tap Host", "type demo.jellyfin.org/stable", "tap Connect", "see Please sign in|User"]
+
+[[app]]
+name = "Nextcloud"
+package = "com.nextcloud.client"
+kind = "tool"
+steps = ["tap 36 87", "wait 3", "type demo.nextcloud.com", "key Return", "wait 10"]
+
+[[app]]
+name = "Librera"
+package = "com.foobnix.pro.pdf.reader"
+kind = "reading"
+steps = ["tap 7 25", "wait 5", "changes 90 50"]
+
+[[app]]
+name = "Open Camera"
+package = "net.sourceforge.opencamera"
+kind = "media"
+steps = ["tap OK", "tap 4 3", "see Settings|Camera"]
+
+[[app]]
+name = "Breezy Weather"
+package = "org.breezyweather"
+kind = "tool"
+steps = ["tap Add a new location", "type Zurich", "key Return", "see Switzerland"]
+
+[[app]]
+name = "Loop Habits"
+package = "org.isoron.uhabits"
+kind = "tool"
+steps = ["tap 96 93", "tap 96 93", "tap 96 93", "wait 1", "tap 89 9", "tap 10 45", "wait 1", "tap 30 19", "type Read", "tap 94 10", "see Read", "changes 50 21"]
+
+[[app]]
+name = "SimpleX"
+package = "chat.simplex.app"
+kind = "communication"
+[app.url]
+x86_64 = "https://github.com/simplex-chat/simplex-chat/releases/latest/download/simplex-x86-64.apk"
+arm64-v8a = "https://github.com/simplex-chat/simplex-chat/releases/latest/download/simplex-aarch64.apk"
+
+[[app]]
+name = "Home Assistant"
+package = "io.homeassistant.companion.android"
+kind = "Google services"
+url = "https://github.com/home-assistant/android/releases/latest/download/app-full-release.apk"
+steps = ["tap Connect to my", "wait 12", "see manually|address"]
+
+[[app]]
+name = "Bitwarden"
+package = "com.x8bit.bitwarden"
+kind = "Google services"
+url = "https://github.com/bitwarden/android/releases/latest/download/com.x8bit.bitwarden.apk"
+
+[[app]]
+name = "Immich"
+package = "app.alextran.immich"
+kind = "Google services"
+url = "https://github.com/immich-app/immich/releases/latest/download/app-release.apk"
+
+[[app]]
+name = "RetroArch"
+package = "com.retroarch"
+kind = "game"
+steps = ["tap Information", "wait 1", "see System Information|Core Information"]
+
+[[app]]
+name = "PPSSPP"
+package = "org.ppsspp.ppsspp"
+kind = "game"
+steps = ["tap Settings", "see Rendering|Backend|Graphics"]
+
+[[app]]
+name = "Shattered Pixel Dungeon"
+package = "com.shatteredpixel.shatteredpixeldungeon"
+kind = "game"
+steps = ["tap Enter the Dungeon", "wait 4", "tap 20 50", "wait 2", "see Start|Warrior"]
+
+[[app]]
+name = "SuperTuxKart"
+package = "org.supertuxkart.stk"
+kind = "game"
+steps = ["wait 60", "see Story|Singleplayer|Accept|OK"]
+
+[[app]]
+name = "Mindustry"
+package = "io.anuke.mindustry"
+kind = "game"
+steps = ["tap Custom", "wait 3", "see Custom|Play"]
+
+[[app]]
+name = "Luanti"
+package = "net.minetest.minetest"
+kind = "game"
+steps = ["wait 30", "see Start Game|Content"]
+
+[[app]]
+name = "Unciv"
+package = "com.unciv.app"
+kind = "game"
+steps = ["tap 88 91", "wait 8", "tap Quickstart", "wait 30", "see Next turn|Move|Found city|Turn"]
+
+[[app]]
+name = "2048"
+package = "org.secuso.privacyfriendly2048"
+kind = "game"
+steps = ["tap SKIP", "tap START NEW GAME", "wait 2", "changes 50 95", "key Left", "key Up"]
+
+[[app]]
+name = "Antimine"
+package = "dev.lucanlm.antimine"
+kind = "game"
+steps = ["tap 50 18", "wait 3", "changes 50 50"]
+
+[[app]]
+name = "Puzzles"
+package = "name.boyle.chris.sgtpuzzles"
+kind = "game"
+steps = ["see Black Box|Bridges|Cube", "tap Cube", "wait 3", "changes 50 40"]
+
+[[app]]
+name = "Pixel Wheels"
+package = "com.agateau.tinywheels.android"
+kind = "game"
+steps = ["tap QUICK RACE", "wait 3", "changes 50 50"]
+
+[[app]]
+name = "Freedoom"
+package = "net.nullsum.freedoom"
+kind = "game"
+
+[[app]]
+name = "DroidFish"
+package = "org.petero.droidfish"
+kind = "game"
+steps = ["changes 50 50"]

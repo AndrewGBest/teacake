@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Uses real apps the way a person does and says which ones work.
+
+    use.py [--shots DIR] [--look] [NAME...]
+
+Opens each app of apps.toml with Teacake, follows its steps on the X display
+(taps, typing, reading the screen with Tesseract) and prints a line of JSON.
+--look only opens the apps and takes screenshots, to write the steps from.
+
+Steps:
+    tap TEXT        waits for the text and clicks it
+    tap X Y         clicks at a place, in percent of the window
+    hold X Y        presses there for a second
+    drag X Y X Y    drags from the first place to the second
+    try TEXT        like tap, but goes on when the text does not come
+    type TEXT       types with the keyboard
+    key KEY         presses a key, by its X name
+    see TEXT        waits until the text is on the screen; a|b takes either
+    gone TEXT       waits until it is not
+    moves           the picture changes by itself, as in a game or a video
+    changes X Y     clicks there, and the picture changes
+    wait SECONDS
+"""
+
+import argparse
+import base64
+import difflib
+import itertools
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TEACAKE = os.environ.get("TEACAKE", str(HERE / "../../target/debug/teacake"))
+ENGINE = "io.github.Jimbambuli.ApkStarter"
+ABI = {"x86_64": "x86_64", "aarch64": "arm64-v8a"}[platform.machine()]
+FIRST_WINDOW = 120
+PATIENCE = 30
+
+
+class Failed(Exception):
+    pass
+
+
+def run(*command, **options):
+    return subprocess.run(command, capture_output=True, text=True, **options)
+
+
+def teacake(*arguments):
+    answer = run(TEACAKE, "--json", *arguments)
+    try:
+        return json.loads(answer.stdout)
+    except ValueError:
+        return {"ok": False, "error": {"code": "none", "message": answer.stderr[-300:]}}
+
+
+# Files
+
+
+def download(url, path):
+    if not path.exists():
+        part = path.with_suffix(".part")
+        request = urllib.request.Request(url, headers={"User-Agent": "teacake-tests"})
+        with urllib.request.urlopen(request, timeout=60) as source, open(part, "wb") as target:
+            while block := source.read(1 << 20):
+                target.write(block)
+        part.rename(path)
+    return path
+
+
+def app_file(app, folder):
+    """The app's file; the newest one on F-Droid with code for this computer, or
+    with code for `abi` only."""
+    if url := app.get("url", {}):
+        url = url if isinstance(url, str) else url.get(ABI)
+        if url is None:
+            return None
+        return download(url, folder / f"{app['package']}-{url.rsplit('/', 1)[1]}")
+    package, only = app["package"], app.get("abi")
+    with urllib.request.urlopen(f"https://f-droid.org/api/v1/packages/{package}", timeout=60) as answer:
+        versions = json.load(answer)["packages"]
+    for version in versions[:8]:
+        name = f"{package}_{version['versionCode']}.apk"
+        path = download(f"https://f-droid.org/repo/{name}", folder / name)
+        abis = teacake("info", str(path)).get("data", {}).get("abis", [])
+        if abis == [only] if only else not abis or ABI in abis:
+            return path
+        path.unlink()
+    raise Failed(f"F-Droid has no version for {only or ABI}")
+
+
+# The screen
+
+
+def windows():
+    """The windows the size of an app: id, x, y, width, height; topmost first."""
+    found = []
+    for line in run("xwininfo", "-root", "-tree").stdout.splitlines():
+        match = re.match(r" +(0x[0-9a-f]+) (?:\"|\(has no name).*?(\d+)x(\d+)\+-?\d+\+-?\d+ +\+(-?\d+)\+(-?\d+)$", line)
+        if match and int(match[2]) >= 200 and int(match[3]) >= 100:
+            found.append((match[1], int(match[4]), int(match[5]), int(match[2]), int(match[3])))
+    return found
+
+
+def picture(path):
+    run("import", "-window", "root", str(path), check=True)
+    return path
+
+
+def words(path):
+    """The words on the screen with their centres, as three readings: each way
+    misses words that another one finds."""
+    big = path.with_suffix(".big.png")
+    readings = []
+    for mode, change in ("11", []), ("6", []), ("11", ["-lat", "40x40+8%"]):
+        run("convert", str(path), "-colorspace", "Gray", "-resize", "200%", *change, str(big), check=True)
+        found = []
+        for line in run("tesseract", str(big), "-", "--psm", mode, "tsv").stdout.splitlines()[1:]:
+            cells = line.split("\t")
+            if len(cells) == 12 and cells[11].strip() and float(cells[10]) > 20:
+                x, y, width, height = map(int, cells[6:10])
+                found.append((cells[11].strip(), (x + width // 2) // 2, (y + height // 2) // 2))
+        readings.append(found)
+    big.unlink()
+    return readings
+
+
+def plain(text):
+    return re.sub(r"[^\w]", "", text).lower()
+
+
+def find(text, readings):
+    """Where the text is, forgiving small reading mistakes."""
+    for choice, found in itertools.product(text.split("|"), readings):
+        wanted = [plain(word) for word in choice.split() if plain(word)]
+        for i in range(len(found) - len(wanted) + 1):
+            part = found[i : i + len(wanted)]
+            if all(
+                difflib.SequenceMatcher(None, want, plain(have)).ratio() >= (0.8 if len(want) > 3 else 1)
+                for want, (have, _, _) in zip(wanted, part)
+            ):
+                return sum(x for _, x, _ in part) // len(part), sum(y for _, _, y in part) // len(part)
+    return None
+
+
+class Screen:
+    def __init__(self, scratch):
+        self.scratch = scratch
+
+    def window(self):
+        found = windows()
+        # The engine's message about a crash is all there is then.
+        if len(found) == 1 and found[0][3] < 700:
+            if find("ended unexpectedly", words(picture(self.scratch / "dialog.png"))):
+                raise Failed("crashed")
+        if not found:
+            raise Failed("the window is gone")
+        return found[0]
+
+    def place(self, x, y):
+        _, left, top, width, height = self.window()
+        return left + round(float(x) * width / 100), top + round(float(y) * height / 100)
+
+    def click(self, x, y):
+        run("xdotool", "mousemove", str(x), str(y), "sleep", "0.1", "click", "1")
+
+    def wait_for(self, text, patience, there=True):
+        end = time.monotonic() + patience
+        while True:
+            place = find(text, words(picture(self.scratch / "screen.png")))
+            if bool(place) == there:
+                return place
+            if time.monotonic() > end:
+                return None if there else False
+            self.window()
+            time.sleep(0.5)
+
+    def changed(self, seconds):
+        """How much of the window is different after some seconds, in percent."""
+        window = self.window()
+        area = f"{window[3]}x{window[4]}+{max(window[1], 0)}+{max(window[2], 0)}"
+        pictures = []
+        for name in "before", "after":
+            path = self.scratch / f"{name}.png"
+            run("import", "-window", "root", "-crop", area, "+repage", str(path), check=True)
+            pictures.append(path)
+            if name == "before":
+                yield
+                time.sleep(seconds)
+        answer = run("compare", "-metric", "AE", "-fuzz", "4%", *map(str, pictures), "null:")
+        yield 100 * float(answer.stderr.split()[0]) / (window[3] * window[4])
+
+    def do(self, step):
+        verb, _, rest = step.partition(" ")
+        places = rest.split()
+        numbers = bool(places) and all(re.fullmatch(r"[\d.]+", place) for place in places)
+        if verb == "tap" and numbers:
+            self.click(*self.place(*places))
+        elif verb in ("tap", "try"):
+            place = self.wait_for(rest, PATIENCE if verb == "tap" else 6)
+            if place:
+                self.click(*place)
+            elif verb == "tap":
+                raise Failed(f"no “{rest}” to tap")
+        elif verb == "hold":
+            x, y = self.place(*places)
+            run("xdotool", "mousemove", str(x), str(y), "mousedown", "1", "sleep", "1", "mouseup", "1")
+        elif verb == "drag":
+            (x, y), (to_x, to_y) = self.place(*places[:2]), self.place(*places[2:])
+            run("xdotool", "mousemove", str(x), str(y), "mousedown", "1")
+            for i in range(1, 21):
+                run("xdotool", "mousemove", str(x + (to_x - x) * i // 20), str(y + (to_y - y) * i // 20), "sleep", "0.02")
+            run("xdotool", "mouseup", "1")
+        elif verb == "type":
+            run("xdotool", "type", "--delay", "60", rest)
+        elif verb == "key":
+            run("xdotool", "key", rest)
+        elif verb == "see":
+            if not self.wait_for(rest, PATIENCE):
+                raise Failed(f"“{rest}” did not appear")
+        elif verb == "gone":
+            if self.wait_for(rest, PATIENCE, there=False) is False:
+                raise Failed(f"“{rest}” stayed")
+        elif verb == "moves":
+            for _ in range(5):
+                change = self.changed(2)
+                next(change)
+                if next(change) > 0.2:
+                    break
+            else:
+                raise Failed("the picture stands still")
+        elif verb == "changes":
+            change = self.changed(3)
+            next(change)
+            self.click(*self.place(*places))
+            if next(change) < 0.2:
+                raise Failed(f"nothing happened after a click at {rest}")
+        elif verb == "wait":
+            time.sleep(float(rest))
+        else:
+            sys.exit(f"unknown step: {step}")
+        time.sleep(1)
+
+
+def use(app, shots, downloads, look):
+    name = app.get("name", app["package"])
+    result = {"name": name, "package": app["package"], "kind": app.get("kind", ""), "machine": platform.machine()}
+    screen, done = Screen(shots), []
+
+    def shoot(label):
+        picture(shots / f"{name.replace(' ', '-')}-{label}.png")
+
+    try:
+        path = app_file(app, downloads)
+        if path is None:
+            return result | {"result": "skipped", "reason": f"no version for {ABI}"}
+        start = time.monotonic()
+        answer = teacake("open", str(path))
+        if not answer["ok"]:
+            raise Failed(answer["error"]["message"])
+        result |= {key: answer["data"].get(key) for key in ("version_name", "abis", "engine")}
+        while not windows():
+            if time.monotonic() - start > FIRST_WINDOW:
+                raise Failed("no window")
+            time.sleep(0.25)
+        result["window_after"] = round(time.monotonic() - start, 1)
+        if look:
+            for seconds in 5, 12:
+                time.sleep(seconds)
+                shoot(f"look{seconds}")
+            screen.window()
+            return result | {"result": "looked"}
+        time.sleep(3)
+        for step in app.get("steps", []):
+            screen.do(step)
+            done.append(step)
+        screen.window()
+        shoot("end")
+        return result | {"result": "works"}
+    except Failed as problem:
+        shoot("failed")
+        return result | {"result": "fails", "reason": str(problem), "steps_done": len(done)}
+    except (OSError, subprocess.CalledProcessError) as problem:
+        return result | {"result": "not tested", "reason": str(problem)}
+    finally:
+        run("flatpak", "kill", ENGINE)
+        for _ in range(20):
+            if not windows():
+                break
+            time.sleep(0.25)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--shots", type=Path, default=Path("screens"))
+    parser.add_argument("--downloads", type=Path, default=Path("downloads"))
+    parser.add_argument("--look", action="store_true")
+    parser.add_argument("--log-pictures", action="store_true", help="print small pictures as base64")
+    parser.add_argument("--fresh", action="store_true", help="remove each app and its data first")
+    parser.add_argument("--part", default="1/1", help="2/5: the second fifth of the apps")
+    parser.add_argument("names", nargs="*")
+    options = parser.parse_args()
+    options.shots.mkdir(parents=True, exist_ok=True)
+    options.downloads.mkdir(parents=True, exist_ok=True)
+    apps = tomllib.loads((HERE / "apps.toml").read_text())["app"]
+    part, parts = map(int, options.part.split("/"))
+    apps = apps[part - 1 :: parts]
+    if options.names:
+        apps = [app for app in apps if {app["package"], app.get("name")} & set(options.names)]
+    bad = 0
+    for app in apps:
+        if options.fresh:
+            teacake("uninstall", app["package"])
+        result = use(app, options.shots, options.downloads, options.look)
+        bad += result["result"] in ("fails", "not tested")
+        print("RESULT", json.dumps(result, ensure_ascii=False), flush=True)
+        if options.log_pictures:
+            for path in sorted(options.shots.glob(f"{result['name'].replace(' ', '-')}-*.png")):
+                small = subprocess.run(
+                    ["convert", str(path), "-resize", "640x", "-quality", "55", "jpg:-"], capture_output=True
+                ).stdout
+                print("SCREEN", path.stem, base64.b64encode(small).decode(), flush=True)
+    sys.exit(bool(bad))
+
+
+if __name__ == "__main__":
+    main()

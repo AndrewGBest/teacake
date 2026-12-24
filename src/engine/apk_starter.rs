@@ -155,7 +155,7 @@ impl Engine for ApkStarter {
 
     fn uninstall(&self, package: &str) -> Result<()> {
         self.run(&[], Code::General, |c| {
-            c.args(["--remove", package]);
+            c.args(["--remove", package, "--purge"]);
         })
         .map(drop)
     }

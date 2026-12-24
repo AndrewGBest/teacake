@@ -1,0 +1,40 @@
+# Uses the apps of tests/apps/apps.toml with the real APK Starter, on x86-64
+# and 64-bit ARM. Downloads a few gigabytes, so only when the tests change.
+name: Apps
+on:
+  workflow_dispatch:
+    inputs:
+      names:
+        description: Only these packages
+        default: ""
+  push:
+    paths: [tests/apps/**, .github/workflows/apps.yml]
+permissions:
+  contents: read
+
+jobs:
+  use:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        part: [1, 2, 3, 4, 5, 6]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo build --locked
+      - name: Install the engine and the tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q flatpak xvfb openbox imagemagick dbus-x11 x11-utils xdotool \
+            tesseract-ocr ffmpeg xdg-user-dirs xdg-utils
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          target/debug/teacake setup apk-starter
+          tests/apps/media.sh
+      - name: Use the apps
+        env:
+          NAMES: ${{ inputs.names }}
+        run: |
+          xvfb-run --server-args="-screen 0 1280x900x24" dbus-run-session -- sh -c 'openbox & exec "$@"' - \
+            tests/apps/use.py --part ${{ matrix.part }}/6 --log-pictures $NAMES
