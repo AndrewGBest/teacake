@@ -72,7 +72,7 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| 84 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 83 pass on x86-64 and 79 of 81 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
+| 90 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 89 pass on x86-64 and 85 of 87 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
 | Apps with code for 64-bit ARM only, on x86-64 | Work through APK Starter's translator, for example the game osu! |
 | A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
 | First open of an app | 1.5 to 40 seconds until the window; large apps such as VLC take longest. The very first one also prepares the engine |

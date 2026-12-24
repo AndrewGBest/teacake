@@ -1,0 +1,209 @@
+From b043472e4c55ed815aff68530a26d2727000e0e8 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 19:07:36 +0000
+Subject: [PATCH] EGL: offer RGB_565 configs where the desktop has none
+
+libgdx's old GLSurfaceView20 accepts nothing else and crashed (Virus Attack).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../egl/com_google_android_gles_jni_EGLImpl.c |   2 +-
+ src/libandroid/egl.c                          | 128 +++++++++++++++++-
+ src/libandroid/native_window.h                |   1 +
+ 3 files changed, 129 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c b/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
+index 2a6bad4..3fbf121 100644
+--- a/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
++++ b/src/api-impl-jni/egl/com_google_android_gles_jni_EGLImpl.c
+@@ -41,7 +41,7 @@ JNIEXPORT jlong JNICALL Java_com_google_android_gles_1jni_EGLImpl_native_1eglCre
+ 
+ 	jint *attrib_base = get_int_array_crit(env, attrib_list);
+ 
+-	EGLContext egl_context = eglCreateContext(_PTR(egl_display), _PTR(egl_config), _PTR(share_context), attrib_base);
++	EGLContext egl_context = bionic_eglCreateContext(_PTR(egl_display), _PTR(egl_config), _PTR(share_context), attrib_base);
+ 
+ 	if (!egl_context) {
+ 		/* GLES1 (explicit EGL_CONTEXT_CLIENT_VERSION=1, or the legacy default of no
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index f2ee991..fbcfbbe 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -251,6 +251,115 @@ static bool is_android_config_attrib(EGLint attribute)
+ 	return attribute == EGL_RECORDABLE_ANDROID || attribute == EGL_FRAMEBUFFER_TARGET_ANDROID;
+ }
+ 
++/* Every Android device has RGB_565 configs, and apps rely on it: libgdx's old GLSurfaceView20 takes exactly 5/6/5/0 and
++ * has no fallback. A desktop (24 bit X11 visuals, many Wayland compositors) has none. Then the configs with 8 bits per
++ * channel are offered a second time, as aliases that report 5/6/5/0; what is made from one gets the real config. */
++static struct config_alias {
++	EGLConfig real;
++} rgb565_aliases[128];
++static int rgb565_alias_count;
++
++static bool is_config_alias(EGLConfig config)
++{
++	return (struct config_alias *)config >= rgb565_aliases && (struct config_alias *)config < rgb565_aliases + G_N_ELEMENTS(rgb565_aliases);
++}
++
++static EGLConfig real_config(EGLConfig config)
++{
++	return is_config_alias(config) ? ((struct config_alias *)config)->real : config;
++}
++
++static EGLConfig rgb565_alias_of(EGLConfig real)
++{
++	EGLConfig alias = NULL;
++	g_mutex_lock(&tables_lock);
++	for (int i = 0; i < rgb565_alias_count && !alias; i++) {
++		if (rgb565_aliases[i].real == real)
++			alias = &rgb565_aliases[i];
++	}
++	if (!alias && rgb565_alias_count < G_N_ELEMENTS(rgb565_aliases)) {
++		rgb565_aliases[rgb565_alias_count].real = real;
++		alias = &rgb565_aliases[rgb565_alias_count++];
++	}
++	g_mutex_unlock(&tables_lock);
++	return alias;
++}
++
++static bool config_has_colors(EGLDisplay display, EGLConfig config, EGLint red, EGLint green, EGLint blue, EGLint alpha)
++{
++	EGLint r = 0, g = 0, b = 0, a = 0;
++	eglGetConfigAttrib(display, config, EGL_RED_SIZE, &r);
++	eglGetConfigAttrib(display, config, EGL_GREEN_SIZE, &g);
++	eglGetConfigAttrib(display, config, EGL_BLUE_SIZE, &b);
++	eglGetConfigAttrib(display, config, EGL_ALPHA_SIZE, &a);
++	return r == red && g == green && b == blue && (a == alpha || alpha < 0);
++}
++
++/* whether a request matches a 5/6/5/0 config, as far as the colors go */
++static bool wants_rgb565(const EGLint *attrib_list)
++{
++	for (; *attrib_list != EGL_NONE; attrib_list += 2) {
++		EGLint value = attrib_list[1];
++		if (value == EGL_DONT_CARE)
++			continue;
++		switch (attrib_list[0]) {
++			case EGL_RED_SIZE:
++			case EGL_BLUE_SIZE:
++				if (value > 5)
++					return false;
++				break;
++			case EGL_GREEN_SIZE:
++				if (value > 6)
++					return false;
++				break;
++			case EGL_ALPHA_SIZE:
++				if (value > 0)
++					return false;
++				break;
++			case EGL_BUFFER_SIZE:
++				if (value > 16)
++					return false;
++				break;
++			case EGL_CONFIG_ID:
++				return false;
++		}
++	}
++	return true;
++}
++
++/* eglChooseConfig(), with the aliases after the real configs */
++static EGLBoolean choose_config(EGLDisplay display, const EGLint *attrib_list, EGLConfig *configs, EGLint config_size, EGLint *num_config)
++{
++	EGLint count = 0;
++	if (!num_config || !wants_rgb565(attrib_list) || !eglChooseConfig(display, attrib_list, NULL, 0, &count) || count == 0)
++		return eglChooseConfig(display, attrib_list, configs, config_size, num_config);
++	EGLConfig *all = g_new0(EGLConfig, 2 * count);
++	if (!eglChooseConfig(display, attrib_list, all, count, &count)) {
++		g_free(all);
++		return EGL_FALSE;
++	}
++	bool has_rgb565 = false, has_opaque = false;
++	for (int i = 0; i < count; i++) {
++		has_rgb565 |= config_has_colors(display, all[i], 5, 6, 5, 0);
++		has_opaque |= config_has_colors(display, all[i], 8, 8, 8, 0);
++	}
++	EGLint total = count;
++	for (int i = 0; i < count && !has_rgb565; i++) {
++		if (!config_has_colors(display, all[i], 8, 8, 8, has_opaque ? 0 : -1))
++			continue;
++		EGLConfig alias = rgb565_alias_of(all[i]);
++		if (alias)
++			all[total++] = alias;
++	}
++	if (configs) {
++		total = CLAMP(config_size, 0, total);
++		memcpy(configs, all, total * sizeof(EGLConfig));
++	}
++	*num_config = total;
++	g_free(all);
++	return EGL_TRUE;
++}
++
+ EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLConfig *configs, EGLint config_size, EGLint *num_config)
+ {
+ 	if (!attrib_list)
+@@ -276,7 +385,7 @@ EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLCo
+ 		new_attrib_list[n++] = value;
+ 	}
+ 	new_attrib_list[n] = EGL_NONE;
+-	EGLBoolean ret = eglChooseConfig(display, new_attrib_list, configs, config_size, num_config);
++	EGLBoolean ret = choose_config(display, new_attrib_list, configs, config_size, num_config);
+ 	free(new_attrib_list);
+ 	if (ret && none_match)
+ 		*num_config = 0;
+@@ -285,6 +394,16 @@ EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLCo
+ 
+ EGLBoolean bionic_eglGetConfigAttrib(EGLDisplay display, EGLConfig config, EGLint attribute, EGLint *value)
+ {
++	if (is_config_alias(config)) {
++		static const EGLint rgb565[][2] = {{EGL_RED_SIZE, 5}, {EGL_GREEN_SIZE, 6}, {EGL_BLUE_SIZE, 5}, {EGL_ALPHA_SIZE, 0}, {EGL_BUFFER_SIZE, 16}};
++		for (int i = 0; i < G_N_ELEMENTS(rgb565); i++) {
++			if (attribute == rgb565[i][0]) {
++				*value = rgb565[i][1];
++				return EGL_TRUE;
++			}
++		}
++		config = real_config(config);
++	}
+ 	if (!is_android_config_attrib(attribute))
+ 		return eglGetConfigAttrib(display, config, attribute, value);
+ 	EGLint config_id;
+@@ -301,8 +420,14 @@ static GHashTable *wayland_pbuffers = NULL;
+  * the wl_display, so they go to a queue of their own (nobody dispatches it: an unmapped surface gets no events). */
+ static struct wl_event_queue *pbuffer_queue;
+ 
++EGLContext bionic_eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext share_context, EGLint const *attrib_list)
++{
++	return eglCreateContext(display, real_config(config), share_context, attrib_list);
++}
++
+ EGLSurface bionic_eglCreatePbufferSurface(EGLDisplay display, EGLConfig config, EGLint const *attrib_list)
+ {
++	config = real_config(config);
+ 	if (atl_display_info.is_x11) {
+ 		/* X11 supports pbuffers just fine */
+ 		return eglCreatePbufferSurface(display, config, attrib_list);
+@@ -521,6 +646,7 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
+ 	if (!native_window)
+ 		return NULL;
+ 
++	config = real_config(config);
+ 	ANativeWindow_acquire(native_window);
+ 
+ 	PrintConfigAttributes(display, config);
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index 79174fd..461e5e8 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -77,6 +77,7 @@ EGLBoolean bionic_eglQuerySurface(EGLDisplay display, EGLSurface surface, EGLint
+ EGLBoolean bionic_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surface, int64_t time);
+ EGLBoolean bionic_eglChooseConfig(EGLDisplay display, EGLint *attrib_list, EGLConfig *configs, EGLint config_size, EGLint *num_config);
+ EGLBoolean bionic_eglGetConfigAttrib(EGLDisplay display, EGLConfig config, EGLint attribute, EGLint *value);
++EGLContext bionic_eglCreateContext(EGLDisplay display, EGLConfig config, EGLContext share_context, EGLint const *attrib_list);
+ EGLSurface bionic_eglCreatePbufferSurface(EGLDisplay display, EGLConfig config, EGLint const *attrib_list);
+ void bionic_glBindFramebuffer(GLenum target, GLuint framebuffer);
+ void bionic_glGetIntegerv(GLenum pname, GLint *data);

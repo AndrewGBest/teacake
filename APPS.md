@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 83 of 84 on x86 and 79 of 81 on ARM.
+Working now: 89 of 90 on x86 and 85 of 87 on ARM.
 
 ## Tools
 
@@ -31,12 +31,15 @@ Working now: 83 of 84 on x86 and 79 of 81 on ARM.
 | LocalSend | 1.19.1 | works | works |
 | LocalSend (in parts, for ARM only) | 1.19.1 | works | not tested |
 | Loop Habits | 2.3.2 | works | works |
+| MA Passwords | v2.7.0 | works | works |
 | Markor | 2026.10.0 | works | works |
 | Material Files | 1.7.5 | works | works |
+| MetaJammer | 0.6.2 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
+| usageDirect Plus | 0.9.3 | works | works |
 
 ## Communication
 
@@ -76,6 +79,7 @@ Working now: 83 of 84 on x86 and 79 of 81 on ARM.
 | Auxio | 4.1.5 | works | works |
 | Fossify Gallery | 1.14.3 | works | works |
 | Jellyfin | 2.7.3 | works | works |
+| Karasu | 1.85.0.995 | works | works |
 | LibreTube | 32.1 | works | works |
 | NewPipe | 0.29.3 | works | works |
 | Open Camera | 1.57 | works | works |
@@ -88,7 +92,7 @@ Working now: 83 of 84 on x86 and 79 of 81 on ARM.
 |---|---|---|---|
 | Krita | 5.1.5 | works | works |
 | Saber | 1.37.1 | works | works |
-| Tux Paint | 0.9.35 | works | **fails**: “Brushes” did not appear |
+| Tux Paint | 0.9.35 | works | **fails**: nothing happened after a click at drag 30 30 60 70 |
 
 ## Maps
 
@@ -124,7 +128,9 @@ Working now: 83 of 84 on x86 and 79 of 81 on ARM.
 | Chess | v2.7.0 | works | works |
 | Dolphin | 2603a | works | works |
 | DroidFish | 1.90 | works | works |
+| FreeCell | 2.2 | works | works |
 | Freedoom | 0.4.3 | works | works |
+| GCompris | 26.2 | works | works |
 | Godot Dice Roller | 1.5.3 | works | works |
 | Lexica | 3.13.1 | works | works |
 | Lichess | 0.32.4 | works | works |

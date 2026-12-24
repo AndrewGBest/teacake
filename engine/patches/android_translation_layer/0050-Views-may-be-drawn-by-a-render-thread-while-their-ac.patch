@@ -1,0 +1,98 @@
+From 5d2b32301cced17d09b87c7ec45eab20564c2135 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 19:07:37 +0000
+Subject: [PATCH] Views may be drawn by a render thread while their activity
+ goes away
+
+Stop The Balls crashed at the end of a game.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/views/android_view_View.c     | 18 ++++++++++++++----
+ .../views/android_view_ViewGroup.c             |  5 +++--
+ src/api-impl-jni/widgets/WrapperWidget.h       |  2 ++
+ src/api-impl/android/view/SurfaceView.java     |  4 +++-
+ 4 files changed, 22 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index fea646e..1ced6a2 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1441,19 +1441,29 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1queueAllocate(JNIEnv *env,
+ 	atl_safe_gtk_widget_queue_allocate(GTK_WIDGET(_PTR(widget_ptr)));
+ }
+ 
++/* The wrapper of a view that is being drawn, or NULL: an app's render thread may still draw a view into its own canvas
++ * while the activity goes away and the widgets with it. */
++WrapperWidget *view_drawn_wrapper(jlong widget_ptr)
++{
++	GtkWidget *widget = _PTR(widget_ptr);
++	GtkWidget *wrapper = widget ? gtk_widget_get_parent(widget) : NULL;
++	return wrapper ? WRAPPER_WIDGET(wrapper) : NULL;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1drawBackground(JNIEnv *env, jobject this, jlong widget_ptr, jlong snapshot_ptr)
+ {
+-	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
++	WrapperWidget *wrapper = view_drawn_wrapper(widget_ptr);
+ 	GdkSnapshot *snapshot = GDK_SNAPSHOT(_PTR(snapshot_ptr));
+-	if (wrapper->background)
++	if (wrapper && wrapper->background)
+ 		gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->background, snapshot);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_native_1drawContent(JNIEnv *env, jobject this, jlong widget_ptr, jlong snapshot_ptr)
+ {
+-	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
++	WrapperWidget *wrapper = view_drawn_wrapper(widget_ptr);
+ 	GdkSnapshot *snapshot = GDK_SNAPSHOT(_PTR(snapshot_ptr));
+-	gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
++	if (wrapper)
++		gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, jobject this, jlong widget_ptr, jboolean fullscreen)
+diff --git a/src/api-impl-jni/views/android_view_ViewGroup.c b/src/api-impl-jni/views/android_view_ViewGroup.c
+index 3bba5e6..6879db0 100644
+--- a/src/api-impl-jni/views/android_view_ViewGroup.c
++++ b/src/api-impl-jni/views/android_view_ViewGroup.c
+@@ -57,9 +57,10 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1removeView(JNIEnv *en
+ 
+ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1drawChildren(JNIEnv *env, jobject this, jlong widget_ptr, jlong snapshot_ptr)
+ {
+-	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
++	WrapperWidget *wrapper = view_drawn_wrapper(widget_ptr);
+ 	GdkSnapshot *snapshot = GDK_SNAPSHOT(_PTR(snapshot_ptr));
+-	gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
++	if (wrapper)
++		gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1drawChild(JNIEnv *env, jobject this, jlong widget_ptr, jlong child_ptr, jlong snapshot_ptr)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 15157b3..b886213 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -95,4 +95,6 @@ GskRenderNode *atl_stretch_node(GskRenderNode *node, float width, float height,
+ 
+ void _setOnTouchListener(JNIEnv *env, jobject this, GtkWidget *widget);
+ 
++WrapperWidget *view_drawn_wrapper(jlong widget_ptr); /* android_view_View.c */
++
+ #endif
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index 38286e9..aa02e18 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -362,7 +362,9 @@ public class SurfaceView extends View {
+ 	 * widget goes into the same drawing: before the view's own drawing, or after it for a surface above the window */
+ 	@Override
+ 	public void draw(android.graphics.Canvas canvas) {
+-		boolean surface = canvas instanceof android.atl.GskCanvas;
++		/* a render thread that draws the view into the surface's own canvas (a common mistake that works on Android)
++		 * gets only what the view draws */
++		boolean surface = canvas instanceof android.atl.GskCanvas && android.os.Looper.getMainLooper().isCurrentThread();
+ 		if (surface && !isAboveParent())
+ 			native_drawContent(widget, ((android.atl.GskCanvas)canvas).snapshot);
+ 		super.draw(canvas);

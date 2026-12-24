@@ -1,0 +1,48 @@
+From 3304883f56ccbb0e0d758c5b86ffc7f199cc5a7d Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 19:07:36 +0000
+Subject: [PATCH] Menu: no hidden setOptionalIconsVisible(), androidx's
+ MenuBuilder has one that is not public
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/view/Menu.java                  | 12 +++---------
+ .../com/android/internal/view/menu/MenuBuilder.java  |  1 -
+ 2 files changed, 3 insertions(+), 10 deletions(-)
+
+diff --git a/src/api-impl/android/view/Menu.java b/src/api-impl/android/view/Menu.java
+index 3ad40b5..a6ec15e 100644
+--- a/src/api-impl/android/view/Menu.java
++++ b/src/api-impl/android/view/Menu.java
+@@ -356,15 +356,9 @@ public interface Menu {
+      */
+     public void setGroupVisible(int group, boolean visible);
+ 
+-    /**
+-     * Sets the optional icon visible.
+-     * @param visible true for visible, false for hidden.
+-     *
+-     * @hide
+-     */
+-    default void setOptionalIconsVisible(boolean visible) {
+-    }
+-    
++    /* AOSP's hidden setOptionalIconsVisible() is left to MenuBuilder: androidx's MenuBuilder has a method of the
++     * same name that is not public, which the class linker refuses where the interface has it. */
++
+     /**
+      * Enable or disable all menu items that are in the given group.
+      *
+diff --git a/src/api-impl/com/android/internal/view/menu/MenuBuilder.java b/src/api-impl/com/android/internal/view/menu/MenuBuilder.java
+index 0fd8f03..7b2cc77 100644
+--- a/src/api-impl/com/android/internal/view/menu/MenuBuilder.java
++++ b/src/api-impl/com/android/internal/view/menu/MenuBuilder.java
+@@ -1291,7 +1291,6 @@ public class MenuBuilder implements Menu {
+      * @param visible true for visible, false for hidden.
+      */
+     @UnsupportedAppUsage
+-    @Override
+     public void setOptionalIconsVisible(boolean visible) {
+         mOptionalIconsVisible = visible;
+     }

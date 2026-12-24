@@ -1,0 +1,118 @@
+From ec2f04d67fafa1cebc99da6f26e0b58abfcb824e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 19:07:36 +0000
+Subject: [PATCH] Windows of portrait-only apps are shaped like a phone
+
+An activity with android:screenOrientation=portrait gets a portrait configuration, as on Android: US Travel Converter lacks views in its landscape layout. The launcher sets ATL_DEFAULT_WINDOW_SIZE when the user chose no size.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/Activity.java | 52 ++++++++++++++++++++++++++
+ src/main-executable/main.c             |  4 +-
+ 2 files changed, 55 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 2cb17cb..6dbf34d 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -127,11 +127,60 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 			if (target != null)
+ 				app = target;
+ 		}
++		followOrientation(isPortraitOnly(app, className));
+ 		Activity activity = app.createActivity(className, intent);
+ 		activity.window.set_native_window(native_window);
+ 		return activity;
+ 	}
+ 
++	/** whether the activity's manifest entry asks for portrait only (android:screenOrientation) */
++	private static boolean isPortraitOnly(ATLLoadedApp app, String className) {
++		for (PackageParser.Activity activity : app.pkg.activities) {
++			if (!className.equals(activity.className))
++				continue;
++			switch (activity.info.screenOrientation) {
++				case ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:
++				case ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT:
++				case ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT:
++				case ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT:
++					return true;
++				default:
++					return false;
++			}
++		}
++		return false;
++	}
++
++	private boolean isPortraitOnly() {
++		return component != null && isPortraitOnly(ATLLoadedApp.getPrimaryApplication(), component.getClassName());
++	}
++
++	private static int windowOrientation(boolean portraitOnly) {
++		return portraitOnly || Display.window_width <= Display.window_height
++		    ? Configuration.ORIENTATION_PORTRAIT : Configuration.ORIENTATION_LANDSCAPE;
++	}
++
++	/* An activity that asks for portrait only never sees a landscape configuration on Android, and may have no
++	 * complete resources for it. The configuration's orientation follows the window otherwise. */
++	private static void followOrientation(boolean portraitOnly) {
++		int orientation = windowOrientation(portraitOnly);
++		if (sys_config.orientation == orientation)
++			return;
++		sys_config.orientation = orientation;
++		ATLLoadedApp.applyConfigurationToResources(sys_config);
++	}
++
++	/* The first window of an app whose first activity asks for portrait only is shaped like a phone, unless the
++	 * user chose a size (the launcher sets ATL_DEFAULT_WINDOW_SIZE otherwise). */
++	private static void shapeFirstWindow(String className) {
++		if (System.getenv("ATL_DEFAULT_WINDOW_SIZE") == null || Display.window_width <= Display.window_height
++		    || !isPortraitOnly(ATLLoadedApp.getPrimaryApplication(), className))
++			return;
++		Display.window_width = Display.window_height * 9 / 16;
++		native_updateConfig(sys_config);
++		ATLLoadedApp.applyConfigurationToResources(sys_config);
++	}
++
+ 	/**
+ 	 * Helper function to be called from native code to construct main activity
+ 	 *
+@@ -195,6 +244,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 			             .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+ 		}
+ 		ATLLoadedApp.setTaskBaseIntent(intent);
++		shapeFirstWindow(className);
+ 		return internalCreateActivity(className, native_window, intent);
+ 	}
+ 
+@@ -1379,6 +1429,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		newConfig.screenHeightDp = sys_config.screenHeightDp;
+ 		newConfig.smallestScreenWidthDp = sys_config.smallestScreenWidthDp;
+ 		newConfig.screenLayout = sys_config.screenLayout;
++		sys_config.orientation = windowOrientation(isPortraitOnly());
+ 		newConfig.orientation = sys_config.orientation;
+ 		int diff = oldConfig.diff(newConfig);
+ 		if (diff == 0)
+@@ -1415,6 +1466,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	 * change, otherwise ActivityThread.shouldReportChange() decides on onConfigurationChanged(). */
+ 	@Export
+ 	void ensureActivityConfiguration() {
++		followOrientation(isPortraitOnly());
+ 		ensureActivityConfiguration(getResources().getConfiguration());
+ 	}
+ 
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 97f223e..3ec8334 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -1296,7 +1296,9 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	 * (WindowDecorTaskResourceLoader: pm.getApplicationLabel()) */
+ 	if (!d->apk_instrumentation_class)
+ 		gtk_window_set_title(GTK_WINDOW(window), app_label_jstr ? _CSTRING(app_label_jstr) : package_name);
+-	gtk_window_set_default_size(GTK_WINDOW(window), d->window_width, d->window_height);
++	/* Activity.shapeFirstWindow() may have made it narrower */
++	gtk_window_set_default_size(GTK_WINDOW(window), (*env)->GetStaticIntField(env, _CACHED_CLASS(Display), _STATIC_FIELD_ID(_CACHED_CLASS(Display), "window_width", "I")),
++	                            (*env)->GetStaticIntField(env, _CACHED_CLASS(Display), _STATIC_FIELD_ID(_CACHED_CLASS(Display), "window_height", "I")));
+ 	g_signal_connect(window, "close-request", G_CALLBACK(app_exit), env);
+ 	g_signal_connect(window, "map", G_CALLBACK(window_first_mapped), NULL);
+ 
