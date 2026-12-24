@@ -6,6 +6,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 use crate::brand;
@@ -92,6 +93,16 @@ fn entries() -> impl Iterator<Item = PathBuf> {
 pub fn has_entry_for_window(class: &str) -> bool {
     let line = format!("StartupWMClass={class}");
     entries().any(|path| has_line(&path, &line))
+}
+
+/// Whether that entry was only just made, so that a desktop may not know it yet:
+/// GNOME takes up to five seconds.
+pub fn has_new_entry_for_window(class: &str) -> bool {
+    let line = format!("StartupWMClass={class}");
+    entries()
+        .filter(|path| has_line(path, &line))
+        .filter_map(|path| path.metadata().ok()?.modified().ok()?.elapsed().ok())
+        .any(|age| age < Duration::from_secs(10))
 }
 
 /// Puts an app into the desktop's menu. The app also runs without an entry,

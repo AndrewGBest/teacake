@@ -15,7 +15,7 @@ use std::{
 
 use super::{Engine, Installed, MenuEntry, abis, output, program, said};
 use crate::app::AppFile;
-use crate::desktop::Progress;
+use crate::desktop::{Progress, has_new_entry_for_window};
 use crate::error::{Code, Error, Result};
 
 const FLATPAK: &str = "io.github.Jimbambuli.ApkStarter";
@@ -158,7 +158,14 @@ impl Engine for ApkStarter {
         if self.flatpak {
             graphics_driver();
         }
-        let mut command = self.command(&[]);
+        // The engine then makes the desktop look for the entry again.
+        let new = self.flatpak && has_new_entry_for_window(&format!("{FLATPAK}.{package}"));
+        let options: &[&str] = if new {
+            &["--env=ATL_NEW_MENU_ENTRY=1"]
+        } else {
+            &[]
+        };
+        let mut command = self.command(options);
         if let Some(link) = link {
             command.args(["--uri", link]);
         }

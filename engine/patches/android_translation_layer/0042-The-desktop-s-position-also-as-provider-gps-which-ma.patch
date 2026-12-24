@@ -1,0 +1,73 @@
+From 3c6556fcdd3070fb976517d6ebc28d7b74848bd2 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 18:03:34 +0000
+Subject: [PATCH] The desktop's position also as provider "gps", which many
+ apps insist on
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../location/LocationManagerService.java      | 20 ++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl/com/android/server/location/LocationManagerService.java b/src/api-impl/com/android/server/location/LocationManagerService.java
+index 3e70c93..c36340c 100644
+--- a/src/api-impl/com/android/server/location/LocationManagerService.java
++++ b/src/api-impl/com/android/server/location/LocationManagerService.java
+@@ -63,6 +63,16 @@ public class LocationManagerService {
+ 	        .setPowerUsage(ProviderProperties.POWER_USAGE_LOW)
+ 	        .setAccuracy(ProviderProperties.ACCURACY_FINE)
+ 	        .build();
++	/* GnssLocationProvider.PROPERTIES. Many apps want the provider "gps" and nothing else: they get the desktop's best
++	 * position, which comes from a GPS receiver if GeoClue has one (a modem or a phone) */
++	private static final ProviderProperties GPS_PROPERTIES = new ProviderProperties.Builder()
++	        .setHasSatelliteRequirement(true)
++	        .setHasAltitudeSupport(true)
++	        .setHasSpeedSupport(true)
++	        .setHasBearingSupport(true)
++	        .setPowerUsage(ProviderProperties.POWER_USAGE_HIGH)
++	        .setAccuracy(ProviderProperties.ACCURACY_FINE)
++	        .build();
+ 	/* the desktop as a network location provider: needs the network (WiFi/GeoIP lookups), GeoClue reports altitude,
+ 	 * speed and heading when its source knows them; coarse like the network providers of microG and Play services */
+ 	private static final ProviderProperties NETWORK_PROPERTIES = new ProviderProperties.Builder()
+@@ -79,6 +89,7 @@ public class LocationManagerService {
+ 	public final Object mLock = new Object();
+ 	private final Handler mHandler = new Handler(Looper.getMainLooper()); // AOSP AlarmHelper
+ 	private final LocationProviderManager mPassiveManager;
++	private final LocationProviderManager mGpsManager;
+ 	private final LocationProviderManager mNetworkManager;
+ 	private final LocationProviderManager mFusedManager;
+ 	private final List<LocationProviderManager> mProviderManagers;
+@@ -92,9 +103,10 @@ public class LocationManagerService {
+ 
+ 	private LocationManagerService() {
+ 		mPassiveManager = new LocationProviderManager(this, LocationManager.PASSIVE_PROVIDER, PASSIVE_PROPERTIES, null);
++		mGpsManager = new LocationProviderManager(this, LocationManager.GPS_PROVIDER, GPS_PROPERTIES, mPassiveManager);
+ 		mNetworkManager = new LocationProviderManager(this, LocationManager.NETWORK_PROVIDER, NETWORK_PROPERTIES, mPassiveManager);
+ 		mFusedManager = new LocationProviderManager(this, LocationManager.FUSED_PROVIDER, FUSED_PROPERTIES, mPassiveManager);
+-		mProviderManagers = Arrays.asList(mPassiveManager, mNetworkManager, mFusedManager);
++		mProviderManagers = Arrays.asList(mPassiveManager, mNetworkManager, mFusedManager, mGpsManager);
+ 	}
+ 
+ 	public void setContext(Context context) {
+@@ -316,15 +328,17 @@ public class LocationManagerService {
+ 
+ 	/* ---- the desktop ---- */
+ 
+-	/* any registration came or went: the desktop session follows the merged request of network and fused (the
++	/* any registration came or went: the desktop session follows the merged request of gps, network and fused (the
+ 	 * fused provider asks the network provider for its own request) */
+ 	public void onRegistrationsChanged() {
+-		DesktopLocationProvider.setRequest(Math.max(mNetworkManager.getDesktopAccuracy(), mFusedManager.getDesktopAccuracy()));
++		DesktopLocationProvider.setRequest(Math.max(mGpsManager.getDesktopAccuracy(),
++		                                             Math.max(mNetworkManager.getDesktopAccuracy(), mFusedManager.getDesktopAccuracy())));
+ 	}
+ 
+ 	public void onDesktopLocation(Location location) {
+ 		List<Runnable> ops = new ArrayList<>();
+ 		synchronized (mLock) {
++			mGpsManager.onReportLocation(location, ops);
+ 			mNetworkManager.onReportLocation(location, ops);
+ 			mFusedManager.onReportLocation(location, ops);
+ 		}

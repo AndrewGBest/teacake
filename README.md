@@ -78,6 +78,7 @@ an X11 display, as of December 2026:
 | First open of an app | 1.5 to 40 seconds until the window; large apps such as VLC take longest. The very first one also prepares the engine |
 | Opening it again | Under a second for the test app |
 | NVIDIA graphics (an RTX 2080 Ti on Ubuntu 26.04, GNOME and Wayland), with NVIDIA's own driver 595 | A race in SuperTuxKart, osu!, RetroArch, VLC and the browser Cromite work. Teacake fetches the driver's Flatpak part by itself |
+| Webcam and location in APK Starter with Teacake's fixes, on GNOME 50 | The desktop asks for permission the first time. Two QR code scanners and a camera app work with a (simulated) webcam, which is both the back and the front camera; two location apps show the desktop's position |
 | Droidloom on the same NVIDIA computer | A script opened the 81 apps of a list much like the one in APPS.md: 80 show their first screen, each in its own window. The last one, the emulator Dolphin, needs USB support that Droidloom lacks; Teacake opens it in APK Starter instead. A new app opens after 2 to 19 seconds, or 10 seconds for a small one when Android is not running yet |
 | Well-known apps from their makers' sites, in Droidloom there | Telegram, Signal, WhatsApp, Brave, Proton Pass, Proton VPN, Kodi (ARM only), Steam Link, Delta Chat, the Unity game Daggerfall (ARM only) and the Godot editor open. None was signed in to an account |
 | Installing the engines through Teacake | Works for both |

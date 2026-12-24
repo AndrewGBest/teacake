@@ -1,0 +1,51 @@
+From b6caf8528067205c31a2dff2bb226660cac99ee7 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 18:07:53 +0000
+Subject: [PATCH] The start time of the process is the real one
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/os/Process.java | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl/android/os/Process.java b/src/api-impl/android/os/Process.java
+index 201fbec..5c9e650 100644
+--- a/src/api-impl/android/os/Process.java
++++ b/src/api-impl/android/os/Process.java
+@@ -893,8 +893,9 @@ public class Process {
+ 	public static final native boolean is64Bit();
+ 
+ 	public static long getStartUptimeMillis() {
+-		return 1000;
+-	};
++		long slept = android.os.SystemClock.elapsedRealtime() - android.os.SystemClock.uptimeMillis();
++		return Math.max(0, getStartElapsedRealtime() - slept);
++	}
+ 
+ 	/* AOSP getStartRequestedUptimeMillis(): the time the zygote was asked to fork; ATL has no zygote, so the
+ 	 * request is the start */
+@@ -953,7 +954,21 @@ public class Process {
+ 		return uid >= 20000 && uid <= 29999;
+ 	}
+ 
++	/* the start in /proc/self/stat, in clock ticks since the boot; bionic's and the kernel's USER_HZ is 100 */
++	private static final long START_ELAPSED_REALTIME = readStartElapsedRealtime();
++
++	private static long readStartElapsedRealtime() {
++		long now = android.os.SystemClock.elapsedRealtime();
++		try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader("/proc/self/stat"))) {
++			String stat = reader.readLine();
++			String[] fields = stat.substring(stat.lastIndexOf(')') + 2).split(" ");
++			return Math.min(now, Long.parseLong(fields[19]) * 10);
++		} catch (java.io.IOException | RuntimeException e) {
++			return now;
++		}
++	}
++
+ 	public static long getStartElapsedRealtime() {
+-		return 1000;
+-	};
++		return START_ELAPSED_REALTIME;
++	}
+ }

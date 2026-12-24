@@ -1,0 +1,30 @@
+From 171de391b3293e9e1747103899480f0ae5828d26 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 18:27:46 +0000
+Subject: [PATCH] WebView: no view transitions, which lose navigations in React
+ Router pages
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/widgets/android_webkit_WebView.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index b814e55..05ba12d 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -1536,6 +1536,13 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 	    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+ 	webkit_user_content_manager_add_script(content_manager, console_script);
+ 	webkit_user_script_unref(console_script);
++	/* With WebKitGTK's document.startViewTransition(), React Router pages (Karasu) lose every second navigation: the
++	 * transition finishes and the page stays the old one. Pages have to work without view transitions, which are
++	 * only there for the looks. WebKitGTK has a setting for those between documents only. */
++	WebKitUserScript *view_transition_script = webkit_user_script_new("delete Document.prototype.startViewTransition;",
++	    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
++	webkit_user_content_manager_add_script(content_manager, view_transition_script);
++	webkit_user_script_unref(view_transition_script);
+ 	/* see native_firePointerCancel(): fire the pointercancel that Android's WebView fires on ACTION_CANCEL. Mouse input
+ 	 * keeps its pointerType "mouse", as on Android with a mouse: the MotionEvents are mouse events too. */
+ 	WebKitUserScript *pointer_script = webkit_user_script_new(

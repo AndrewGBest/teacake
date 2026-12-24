@@ -1,0 +1,512 @@
+From 1f6f878add4c2df55d0f4c9b33b52880b51b02fb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 18:03:34 +0000
+Subject: [PATCH] Camera and location ask the user on GNOME, a webcam is the
+ back and the front camera, new menu entries are found
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Activity.c   | 71 +++++++++++++++++++
+ src/api-impl-jni/app/android_app_Activity.h   |  8 +++
+ ...rdware_camera2_impl_ExternalCameraDevice.c | 63 ++++++++++++++++
+ ...ocation_provider_DesktopLocationProvider.c | 20 +++++-
+ src/api-impl/android/app/Activity.java        | 26 +++++--
+ .../android/content/pm/PackageManager.java    | 21 +++++-
+ src/api-impl/android/hardware/Camera.java     |  2 +-
+ .../android/hardware/Camera2Client.java       |  5 +-
+ .../camera2/impl/ExternalCameraDevice.java    | 42 +++++++++--
+ src/main-executable/main.c                    |  4 ++
+ 10 files changed, 241 insertions(+), 21 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 84b883f..e181b6b 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -1463,6 +1463,77 @@ static gboolean window_ready_when_sized(gpointer user_data)
+ static char *starter_handle = NULL;
+ static char *child_app_id = NULL;
+ 
++const char *atl_window_app_id(void)
++{
++	return child_app_id ? child_app_id : g_application_get_application_id(g_application_get_default());
++}
++
++void atl_set_window_app_id(const char *app_id)
++{
++	g_free(child_app_id);
++	child_app_id = g_strdup(app_id);
++}
++
++/* GNOME Shell shows a portal's question only while an app is focused whose id is the Flatpak's (accessDialog.js), and
++ * the windows of the apps have ids of their own, for their icons and menu entries. So the focused window carries the
++ * Flatpak's id while the question is asked. */
++static GtkWindow *asking_window;
++
++static GtkWindow *focused_window(void)
++{
++	GListModel *toplevels = gtk_window_get_toplevels();
++	for (guint i = 0; i < g_list_model_get_n_items(toplevels); i++) {
++		g_autoptr(GtkWindow) window = g_list_model_get_item(toplevels, i);
++		if (gtk_window_is_active(window))
++			return window;
++	}
++	return NULL;
++}
++
++gboolean atl_take_portal_identity(void)
++{
++	GtkWindow *window = focused_window();
++	if (!window)
++		return FALSE;
++	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
++	if (GDK_IS_WAYLAND_TOPLEVEL(surface)) {
++		g_autoptr(GKeyFile) info = g_key_file_new();
++		g_autofree char *id = NULL;
++		if (g_key_file_load_from_file(info, "/.flatpak-info", G_KEY_FILE_NONE, NULL))
++			id = g_key_file_get_string(info, "Application", "name", NULL);
++		if (id) {
++			gdk_wayland_toplevel_set_application_id(GDK_TOPLEVEL(surface), id);
++			gdk_display_sync(gdk_surface_get_display(surface));
++			g_set_weak_pointer(&asking_window, window);
++		}
++	}
++	return TRUE;
++}
++
++void atl_drop_portal_identity(void)
++{
++	if (asking_window) {
++		GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(asking_window));
++		if (surface && GDK_IS_WAYLAND_TOPLEVEL(surface))
++			gdk_wayland_toplevel_set_application_id(GDK_TOPLEVEL(surface), atl_window_app_id());
++		g_clear_weak_pointer(&asking_window);
++	}
++}
++
++/* GNOME Shell takes some seconds to notice a menu entry made just before the app opened, and finds the entry of a
++ * window, with its name and icon, only when its id is set: so set it anew */
++static gboolean find_menu_entry_again(gpointer unused)
++{
++	if (!asking_window && atl_take_portal_identity())
++		atl_drop_portal_identity();
++	return G_SOURCE_REMOVE;
++}
++
++void atl_new_menu_entry(void)
++{
++	g_timeout_add_seconds(6, find_menu_entry_again, NULL);
++}
++
+ /* the window of another process (starter_below()): shown transient for the starter's window */
+ static void child_window_show(void)
+ {
+diff --git a/src/api-impl-jni/app/android_app_Activity.h b/src/api-impl-jni/app/android_app_Activity.h
+index cc4c8d5..d4c4034 100644
+--- a/src/api-impl-jni/app/android_app_Activity.h
++++ b/src/api-impl-jni/app/android_app_Activity.h
+@@ -1,6 +1,14 @@
+ #include <gtk/gtk.h>
+ #include <jni.h>
+ 
++/* the application ID of the app's windows on Wayland, and main.c's setting of one that GApplication does not have */
++const char *atl_window_app_id(void);
++void atl_set_window_app_id(const char *app_id);
++/* on the main thread, around a question of the desktop's portals (camera, location): FALSE while no window is focused */
++gboolean atl_take_portal_identity(void);
++void atl_drop_portal_identity(void);
++/* the menu entry of the app is new */
++void atl_new_menu_entry(void);
+ void activity_start(JNIEnv *env, jobject activity_object);
+ void activity_window_ready(void);
+ void activity_close_all(void);
+diff --git a/src/api-impl-jni/hardware/android_hardware_camera2_impl_ExternalCameraDevice.c b/src/api-impl-jni/hardware/android_hardware_camera2_impl_ExternalCameraDevice.c
+index ce9389e..6b8b770 100644
+--- a/src/api-impl-jni/hardware/android_hardware_camera2_impl_ExternalCameraDevice.c
++++ b/src/api-impl-jni/hardware/android_hardware_camera2_impl_ExternalCameraDevice.c
+@@ -28,6 +28,7 @@
+ 
+ #include "../defines.h"
+ #include "../util.h"
++#include "../app/android_app_Activity.h"
+ #include "../graphics/surface_target.h"
+ #include "../media/sws_cache.h"
+ #include "../media/video_rotate.h"
+@@ -272,6 +273,66 @@ static void camera_access_done(GObject *source, GAsyncResult *result, gpointer d
+ 	}
+ }
+ 
++/* atl_take_portal_identity() for a thread that is not the main one */
++struct portal_identity {
++	GMutex lock;
++	GCond cond;
++	gboolean done;
++	gboolean focused;
++	int refs;
++};
++
++static void portal_identity_unref(struct portal_identity *identity)
++{
++	if (g_atomic_int_dec_and_test(&identity->refs)) {
++		g_mutex_clear(&identity->lock);
++		g_cond_clear(&identity->cond);
++		g_free(identity);
++	}
++}
++
++static gboolean take_portal_identity_idle(gpointer data)
++{
++	struct portal_identity *identity = data;
++	g_mutex_lock(&identity->lock);
++	if (!identity->done) { /* else nobody waits any more */
++		identity->focused = atl_take_portal_identity();
++		identity->done = TRUE;
++		g_cond_signal(&identity->cond);
++	}
++	g_mutex_unlock(&identity->lock);
++	portal_identity_unref(identity);
++	return G_SOURCE_REMOVE;
++}
++
++/* waits until a window of the app is focused, for up to 10 seconds, and gives it the Flatpak's id. On the main thread
++ * nothing can be waited for */
++static void prepare_portal_question(void)
++{
++	if (g_main_context_is_owner(g_main_context_default())) {
++		atl_take_portal_identity();
++		return;
++	}
++	gint64 end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
++	gboolean focused = FALSE;
++	while (!focused && g_get_monotonic_time() < end) {
++		struct portal_identity *identity = g_new0(struct portal_identity, 1);
++		g_mutex_init(&identity->lock);
++		g_cond_init(&identity->cond);
++		identity->refs = 2;
++		g_idle_add(take_portal_identity_idle, identity);
++		g_mutex_lock(&identity->lock);
++		while (!identity->done && g_cond_wait_until(&identity->cond, &identity->lock, end))
++			;
++		identity->done = TRUE;
++		focused = identity->focused;
++		g_mutex_unlock(&identity->lock);
++		portal_identity_unref(identity);
++		if (!focused)
++			g_usleep(100000);
++	}
++}
++
+ /* the PipeWire remote of the camera portal (org.freedesktop.portal.Camera). OpenPipeWireRemote succeeds without a
+  * dialog once the user has allowed the app (the portal's permission store says yes) and fails otherwise; only
+  * with request_access, ATL asks with AccessCamera first, which shows the desktop's dialog if the user has not
+@@ -286,9 +347,11 @@ static int portal_camera_remote(gboolean request_access, gboolean *denied)
+ 		fd = xdp_portal_open_pipewire_remote_for_camera(portal);
+ 		if (fd < 0 && request_access) {
+ 			int state = 0;
++			prepare_portal_question();
+ 			xdp_portal_access_camera(portal, NULL, XDP_CAMERA_FLAG_NONE, NULL, camera_access_done, &state);
+ 			while (!state)
+ 				g_main_context_iteration(ctx, TRUE);
++			g_idle_add_once((GSourceOnceFunc)atl_drop_portal_identity, NULL);
+ 			if (state == 1)
+ 				fd = xdp_portal_open_pipewire_remote_for_camera(portal);
+ 			else
+diff --git a/src/api-impl-jni/location/com_android_server_location_provider_DesktopLocationProvider.c b/src/api-impl-jni/location/com_android_server_location_provider_DesktopLocationProvider.c
+index b06ae8a..d256ac8 100644
+--- a/src/api-impl-jni/location/com_android_server_location_provider_DesktopLocationProvider.c
++++ b/src/api-impl-jni/location/com_android_server_location_provider_DesktopLocationProvider.c
+@@ -5,6 +5,7 @@
+ 
+ #include "../defines.h"
+ #include "../util.h"
++#include "../app/android_app_Activity.h"
+ #include "../generated_headers/com_android_server_location_provider_DesktopLocationProvider.h"
+ 
+ /*
+@@ -66,10 +67,14 @@ static void portal_location_updated(XdpPortal *self, gdouble latitude, gdouble l
+ 		deliver(latitude, longitude, altitude, accuracy, speed, heading, timestamp_s, timestamp_us);
+ }
+ 
++static gboolean allowed; /* the portal gave the position before: it asks nothing any more */
++
+ static void portal_started(GObject *source, GAsyncResult *result, gpointer data)
+ {
+ 	g_autoptr(GError) error = NULL;
++	atl_drop_portal_identity();
+ 	if (xdp_portal_location_monitor_start_finish(XDP_PORTAL(source), result, &error)) {
++		allowed = TRUE;
+ 		started(TRUE);
+ 		return;
+ 	}
+@@ -183,6 +188,17 @@ static void geoclue_got_client(GObject *source, GAsyncResult *result, gpointer d
+ 
+ /* ---- one session at a time ---- */
+ 
++static gboolean start_portal(gpointer data)
++{
++	static int tries;
++	/* the portal may ask the user, which needs a focused window: wait for one, for up to 10 seconds */
++	if (!allowed && !atl_take_portal_identity() && ++tries < 100)
++		return G_SOURCE_CONTINUE;
++	xdp_portal_location_monitor_start(portal, NULL, 0, 0, session_accuracy, XDP_LOCATION_MONITOR_FLAG_NONE, NULL,
++	                                  portal_started, NULL);
++	return G_SOURCE_REMOVE;
++}
++
+ static void apply(void)
+ {
+ 	if (starting || (running && wanted == session_accuracy) || (!running && wanted >= 0 && wanted == failed))
+@@ -203,8 +219,8 @@ static void apply(void)
+ 			portal = xdp_portal_new();
+ 			g_signal_connect(portal, "location-updated", G_CALLBACK(portal_location_updated), NULL);
+ 		}
+-		xdp_portal_location_monitor_start(portal, NULL, 0, 0, session_accuracy, XDP_LOCATION_MONITOR_FLAG_NONE, NULL,
+-		                                  portal_started, NULL);
++		if (start_portal(NULL) == G_SOURCE_CONTINUE)
++			g_timeout_add(100, start_portal, NULL);
+ 	} else {
+ 		g_dbus_connection_call(system_bus, GEOCLUE_NAME, "/org/freedesktop/GeoClue2/Manager",
+ 		                       "org.freedesktop.GeoClue2.Manager", "GetClient", NULL, G_VARIANT_TYPE("(o)"),
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index c717601..2cb17cb 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -2964,17 +2964,29 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	public void requestPermissions(String[] permissions, final int requestCode, final int deviceId) {
+ 		if (requestCode < 0)
+ 			throw new IllegalArgumentException("requestCode should be >= 0");
+-		// ATL has no permission dialog: like AOSP, the answer always arrives later on the main thread,
+-		// here with the current grant state of each permission
++		// ATL has no permission dialog: like AOSP, the answer always arrives later on the main thread, here with the
++		// current grant state of each permission. The camera is the exception: the desktop asks for it
+ 		final String[] requested = permissions.clone();
+-		final int[] results = new int[requested.length];
+-		for (int i = 0; i < requested.length; i++)
+-			results[i] = checkSelfPermission(requested[i]);
+-		new Handler(Looper.getMainLooper()).post(new Runnable() {
++		final Runnable answer = new Runnable() {
+ 			public void run() {
++				int[] results = new int[requested.length];
++				for (int i = 0; i < requested.length; i++)
++					results[i] = checkSelfPermission(requested[i]);
+ 				onRequestPermissionsResult(requestCode, requested, results, deviceId);
+ 			}
+-		});
++		};
++		final Handler handler = new Handler(Looper.getMainLooper());
++		if (java.util.Arrays.asList(requested).contains(android.Manifest.permission.CAMERA)
++		    && PackageManager.canAskForCamera(getPackageName())) {
++			new Thread("camera permission") {
++				public void run() {
++					android.hardware.camera2.impl.ExternalCameraDevice.askUser();
++					handler.post(answer);
++				}
++			}.start();
++		} else {
++			handler.post(answer);
++		}
+ 	}
+ 
+ 	public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {}
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index a4a9561..c3ef443 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2564,6 +2564,15 @@ public class PackageManager {
+ 		return permName != null && deniedByUser.contains(permName);
+ 	}
+ 
++	/** @hide the desktop still has to ask the user for the camera, and the app is one that asks for permissions; the
++	 * camera of older apps asks when it is opened */
++	public static boolean canAskForCamera(String pkgName) {
++		return !deniedByUser(android.Manifest.permission.CAMERA)
++		    && ATLLoadedApp.getPrimaryApplication().pkg.applicationInfo.targetSdkVersion >= 23
++		    && requestedPermissions(pkgName).contains(android.Manifest.permission.CAMERA)
++		    && android.hardware.camera2.impl.ExternalCameraDevice.needsQuestion();
++	}
++
+ 	public int checkPermission(String permName, String pkgName) {
+ 		if (deniedByUser(permName))
+ 			return PERMISSION_DENIED;
+@@ -2635,6 +2644,9 @@ public class PackageManager {
+ 				return ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions.contains(permName) ? PERMISSION_GRANTED : PERMISSION_DENIED;
+ 			// the camera of PipeWire; in a Flatpak the camera portal asks the user
+ 			case "android.permission.CAMERA":
++				/* a runtime permission: not granted until the app asked for it and the user agreed */
++				if (canAskForCamera(pkgName))
++					return PERMISSION_DENIED;
+ 				if (android.hardware.camera2.impl.ExternalCameraDevice.available())
+ 					return PERMISSION_GRANTED;
+ 				else
+@@ -2986,7 +2998,7 @@ public class PackageManager {
+ 		 * offers no app to a device without them (android.hardware.touchscreen is implied by most apps) */
+ 		String[] names = {FEATURE_TOUCHSCREEN, "android.hardware.touchscreen.multitouch.distinct", FEATURE_FAKETOUCH, FEATURE_SCREEN_PORTRAIT,
+ 		                  FEATURE_SCREEN_LANDSCAPE, FEATURE_AUDIO_OUTPUT, FEATURE_MICROPHONE, FEATURE_LOCATION,
+-		                  FEATURE_LOCATION_NETWORK, FEATURE_WIFI, FEATURE_AUTOMOTIVE,
++		                  FEATURE_LOCATION_GPS, FEATURE_LOCATION_NETWORK, FEATURE_WIFI, FEATURE_AUTOMOTIVE,
+ 		                  FEATURE_LEANBACK, FEATURE_TELEVISION, FEATURE_WATCH, FEATURE_PICTURE_IN_PICTURE,
+ 		                  FEATURE_BLUETOOTH, FEATURE_BLUETOOTH_LE,
+ 		                  FEATURE_TELEPHONY, FEATURE_TELEPHONY_RADIO_ACCESS, FEATURE_TELEPHONY_SUBSCRIPTION, FEATURE_TELEPHONY_GSM,
+@@ -3031,6 +3043,7 @@ public class PackageManager {
+ 			/* LocationManager (the desktop's position as network provider, no GNSS hardware); Google Play implies
+ 			 * android.hardware.location from ACCESS_COARSE_LOCATION */
+ 			case FEATURE_LOCATION:
++			case FEATURE_LOCATION_GPS:
+ 			case FEATURE_LOCATION_NETWORK:
+ 				return true;
+ 			/* WifiManager over the desktop's NetworkManager. Without a Wi-Fi device (or without NetworkManager, in a
+@@ -3075,8 +3088,10 @@ public class PackageManager {
+ 			/* the fprintd fingerprint sensor (com.android.server.biometrics.FprintdSensor) */
+ 			case FEATURE_FINGERPRINT:
+ 				return com.android.server.biometrics.FprintdSensor.isPresent();
+-			/* a PipeWire camera is an external camera (AOSP external camera HAL: LENS_FACING_EXTERNAL); AOSP
+-			 * devices with one declare android.hardware.camera.external, and camera.any for any camera */
++			/* a PipeWire camera is an external camera, and stands for the back and the front camera
++			 * (ExternalCameraDevice.getLensFacing()) */
++			case FEATURE_CAMERA:
++			case FEATURE_CAMERA_FRONT:
+ 			case FEATURE_CAMERA_ANY:
+ 			case FEATURE_CAMERA_EXTERNAL:
+ 				return android.hardware.camera2.impl.ExternalCameraDevice.available();
+diff --git a/src/api-impl/android/hardware/Camera.java b/src/api-impl/android/hardware/Camera.java
+index 2b58e54..06dcfd1 100644
+--- a/src/api-impl/android/hardware/Camera.java
++++ b/src/api-impl/android/hardware/Camera.java
+@@ -116,7 +116,7 @@ public class Camera {
+ 	public static void getCameraInfo(int cameraId, CameraInfo cameraInfo) {
+ 		if (cameraId < 0 || cameraId >= getNumberOfCameras())
+ 			throw new RuntimeException("Unknown camera ID");
+-		int facing = android.hardware.camera2.impl.ExternalCameraDevice.getLensFacing();
++		int facing = android.hardware.camera2.impl.ExternalCameraDevice.getLensFacing(android.hardware.camera2.impl.ExternalCameraDevice.getCameraIds()[cameraId]);
+ 		cameraInfo.facing = facing == android.hardware.camera2.CameraMetadata.LENS_FACING_BACK ? CameraInfo.CAMERA_FACING_BACK : CameraInfo.CAMERA_FACING_FRONT;
+ 		cameraInfo.orientation = android.hardware.camera2.impl.ExternalCameraDevice.getSensorOrientation();
+ 		cameraInfo.canDisableShutterSound = true;
+diff --git a/src/api-impl/android/hardware/Camera2Client.java b/src/api-impl/android/hardware/Camera2Client.java
+index 4e115f7..3be864d 100644
+--- a/src/api-impl/android/hardware/Camera2Client.java
++++ b/src/api-impl/android/hardware/Camera2Client.java
+@@ -85,8 +85,8 @@ final class Camera2Client implements ExternalCameraDevice.FrameListener {
+ 	private boolean mPlayShutterSound = true;
+ 	private int mPreviewTransform;
+ 	private boolean mFocusFixed;
+-	/* API 1 facing FRONT (an external camera is reported so): the preview transform mirrors */
+-	private final boolean mMirror = ExternalCameraDevice.getLensFacing() != CameraMetadata.LENS_FACING_BACK;
++	/* API 1 facing FRONT (also of an external camera): the preview transform mirrors */
++	private final boolean mMirror;
+ 	/* takePicture(): a still capture waits for the next frame of the picture size */
+ 	private boolean mCapturePending;
+ 	private boolean mCaptureRestartsStream;
+@@ -99,6 +99,7 @@ final class Camera2Client implements ExternalCameraDevice.FrameListener {
+ 	Camera2Client(ExternalCameraDevice hal, Callbacks callbacks) {
+ 		mHal = hal;
+ 		mInfo = hal.getCharacteristics();
++		mMirror = ExternalCameraDevice.getLensFacing(hal.getId()) != CameraMetadata.LENS_FACING_BACK;
+ 		mCallbacks = callbacks;
+ 	}
+ 
+diff --git a/src/api-impl/android/hardware/camera2/impl/ExternalCameraDevice.java b/src/api-impl/android/hardware/camera2/impl/ExternalCameraDevice.java
+index a16eeae..6f383f1 100644
+--- a/src/api-impl/android/hardware/camera2/impl/ExternalCameraDevice.java
++++ b/src/api-impl/android/hardware/camera2/impl/ExternalCameraDevice.java
+@@ -128,20 +128,22 @@ public final class ExternalCameraDevice {
+ 					if (!formats.isEmpty())
+ 						sDevices.add(new ExternalCameraDevice(i, sDevices.size(), formats));
+ 				}
++				if (sDevices.size() == 1) // the only camera is the back and the front one, see getLensFacing()
++					sDevices.add(new ExternalCameraDevice(sDevices.get(0).mIndex, 1, sDevices.get(0).mSupportedFormats));
+ 			}
+ 		}
+ 		return sDevices != null ? sDevices : java.util.Collections.<ExternalCameraDevice>emptyList();
+ 	}
+ 
+ 	/** the camera ids without asking the user: the cameras if PipeWire is connected, else, inside a Flatpak, one
+-	 * camera (the first id) if the portal's IsCameraPresent says there is one and the user did not refuse */
++	 * camera (the back and the front id) if the portal's IsCameraPresent says there is one and the user did not refuse */
+ 	public static synchronized String[] getCameraIds() {
+ 		List<ExternalCameraDevice> devices = getDevices(false);
+ 		if (sDevices == null && !sDenied && new java.io.File("/.flatpak-info").exists()) {
+ 			if (sPresent == null)
+ 				sPresent = nativeIsCameraPresent();
+ 			if (sPresent)
+-				return new String[] {String.valueOf(CAMERA_ID_OFFSET)};
++				return new String[] {String.valueOf(CAMERA_ID_OFFSET), String.valueOf(CAMERA_ID_OFFSET + 1)};
+ 		}
+ 		String[] ids = new String[devices.size()];
+ 		for (int i = 0; i < ids.length; i++)
+@@ -154,6 +156,30 @@ public final class ExternalCameraDevice {
+ 		return sDenied;
+ 	}
+ 
++	private static volatile boolean sAsking; /* the desktop's question is on the screen */
++
++	/** whether the user has to be asked before the camera works: inside a Flatpak with a camera, until they answered */
++	public static boolean needsQuestion() {
++		if (sAsking)
++			return true;
++		synchronized (ExternalCameraDevice.class) {
++			return getCameraIds().length > 0 && sDevices == null;
++		}
++	}
++
++	/** asks the user for the camera (Activity.requestPermissions()), not on the main thread: waits for the answer */
++	public static void askUser() {
++		sAsking = true;
++		try {
++			synchronized (ExternalCameraDevice.class) {
++				sDenied = false; // asked again: the portal remembers a "no" itself
++				getDevices(true);
++			}
++		} finally {
++			sAsking = false;
++		}
++	}
++
+ 	/** a camera can be used: one is present and the user did not switch the camera off for the app */
+ 	public static boolean available() {
+ 		return !android.content.pm.PackageManager.deniedByUser("android.permission.CAMERA") && getCameraIds().length > 0;
+@@ -167,11 +193,15 @@ public final class ExternalCameraDevice {
+ 		return null;
+ 	}
+ 
+-	/** android.lens.facing and android.sensor.orientation of every camera of the HAL (initDefaultCharsKeys()) */
+-	public static int getLensFacing() {
+-		return CameraMetadata.LENS_FACING_EXTERNAL;
++	/** android.lens.facing. AOSP's HAL calls all its cameras external, but most apps ask for the back camera (scanners)
++	 * or the front camera (video calls) only: the first camera is the back one and the second the front one, and a
++	 * single camera is there as both */
++	public static int getLensFacing(String cameraId) {
++		int number = Integer.parseInt(cameraId) - CAMERA_ID_OFFSET;
++		return number == 0 ? CameraMetadata.LENS_FACING_BACK : number == 1 ? CameraMetadata.LENS_FACING_FRONT : CameraMetadata.LENS_FACING_EXTERNAL;
+ 	}
+ 
++	/** android.sensor.orientation of every camera of the HAL (initDefaultCharsKeys()) */
+ 	public static int getSensorOrientation() {
+ 		return ORIENTATION;
+ 	}
+@@ -310,7 +340,7 @@ public final class ExternalCameraDevice {
+ 		md.put(CameraCharacteristics.JPEG_AVAILABLE_THUMBNAIL_SIZES, new Size[] {new Size(0, 0), new Size(176, 144), new Size(240, 144), new Size(256, 144), new Size(240, 160), new Size(256, 154), new Size(240, 180)});
+ 		md.put(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION, CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED);
+ 		md.put(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, new int[] {CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF});
+-		md.put(CameraCharacteristics.LENS_FACING, getLensFacing());
++		md.put(CameraCharacteristics.LENS_FACING, getLensFacing(mId));
+ 		md.put(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, new int[] {CameraMetadata.NOISE_REDUCTION_MODE_OFF});
+ 		md.put(CameraCharacteristics.REQUEST_PARTIAL_RESULT_COUNT, 1);
+ 		md.put(CameraCharacteristics.REQUEST_PIPELINE_MAX_DEPTH, (byte)4);
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 6918f78..97f223e 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -1325,9 +1325,13 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	const char *app_id = g_application_get_application_id(G_APPLICATION(app));
+ 	GdkToplevel *toplevel = GDK_TOPLEVEL(gtk_native_get_surface(GTK_NATIVE(window)));
+ 	if (GDK_IS_WAYLAND_TOPLEVEL(toplevel) && !d->apk_instrumentation_class && !strcmp(app_id, "com.example.demo_application")) {
++		atl_set_window_app_id(package_name);
+ 		gdk_wayland_toplevel_set_application_id(GDK_WAYLAND_TOPLEVEL(toplevel), package_name);
+ 	}
+ 
++	if (!atl_process_name && getenv("ATL_NEW_MENU_ENTRY"))
++		atl_new_menu_entry();
++
+ 	if (!atl_process_name) // in another process, once its window shows (Activity.nativeShowWindowFor())
+ 		update_config_for_window(GTK_WINDOW(window));
+ 
