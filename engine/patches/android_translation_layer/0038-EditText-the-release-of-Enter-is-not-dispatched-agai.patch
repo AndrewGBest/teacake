@@ -1,0 +1,94 @@
+From a77a7f48f094642770905de6fcbd8b4ba804016c Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 17:27:30 +0000
+Subject: [PATCH] EditText: the release of Enter is not dispatched again to the
+ view that got the focus
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/widgets/WrapperWidget.c      | 29 +++++++++++++++----
+ src/api-impl-jni/widgets/WrapperWidget.h      |  1 +
+ .../widgets/android_widget_EditText.c         |  4 +--
+ 3 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index dd2871a..0ffacf1 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -1029,12 +1029,30 @@ int atl_android_meta_state(GdkModifierType state)
+ #define ACTION_DOWN 0
+ #define ACTION_UP   1
+ 
++/* an EditText's GtkText sent Enter down and up already (android_widget_EditText.c): the release of the key is not
++ * dispatched again, also not to the view that got the focus meanwhile (it would move the focus on) */
++static gboolean enter_sent = FALSE;
++static guint32 enter_release_time;
++
++static gboolean is_enter(guint keyval)
++{
++	return keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_ISO_Enter;
++}
++
++void atl_enter_was_sent(void)
++{
++	enter_sent = TRUE;
++	enter_release_time = 0;
++}
++
+ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
+ 
+ 	if (g_object_get_data(G_OBJECT(wrapper), "key-focus-only") && !gtk_widget_has_focus(GTK_WIDGET(wrapper)))
+ 		return FALSE;
++	if (is_enter(keyval))
++		enter_sent = FALSE;
+ 	jobject key_event = J_new__KeyEvent(env, (jlong)0, (jlong)0, ACTION_DOWN, atl_android_key_code(controller, keyval, keycode), 0, atl_android_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", atl_android_unicode_char(keyval));
+ 	gboolean ret = J__View__dispatchKeyEvent(env, wrapper->jobj, key_event);
+@@ -1051,11 +1069,12 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 
+ 	if (g_object_get_data(G_OBJECT(wrapper), "key-focus-only") && !gtk_widget_has_focus(GTK_WIDGET(wrapper)))
+ 		return FALSE;
+-	/* an EditText's GtkText sent Enter down and up already (android_widget_EditText.c) */
+-	if (wrapper->child && g_object_get_data(G_OBJECT(wrapper->child), "atl-enter-sent") &&
+-	    (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_ISO_Enter)) {
+-		g_object_set_data(G_OBJECT(wrapper->child), "atl-enter-sent", NULL);
+-		return FALSE;
++	if (is_enter(keyval) && enter_sent) {
++		guint32 time = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(controller));
++		if (!enter_release_time)
++			enter_release_time = MAX(time, 1);
++		if (enter_release_time == MAX(time, 1))
++			return FALSE;
+ 	}
+ 	jobject key_event = J_new__KeyEvent(env, (jlong)0, (jlong)0, ACTION_UP, atl_android_key_code(controller, keyval, keycode), 0, atl_android_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", atl_android_unicode_char(keyval));
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 4d28e26..15157b3 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -87,6 +87,7 @@ void wrapper_widget_set_outline_clip(WrapperWidget *wrapper, gboolean enabled, g
+ void wrapper_widget_snapshot_shadow(GtkWidget *parent, GtkWidget *child, GdkSnapshot *snapshot);
+ void atl_snapshot_shadow(GdkSnapshot *snapshot, const graphene_rect_t *rect, float radius, GskPath *path, float z, const GdkRGBA *ambient_color,
+                          const GdkRGBA *spot_color, float light_x, float light_y, float light_z, float light_radius, gboolean transparent);
++void atl_enter_was_sent(void);
+ void wrapper_widget_consume_touch_events(WrapperWidget *wrapper);
+ void wrapper_widget_register_invalidation_listener(WrapperWidget *wrapper);
+ void wrapper_widget_set_animating(WrapperWidget *wrapper, gboolean animating);
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index e77dfac..f92d094 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -198,8 +198,8 @@ static void on_activate(GtkText *gtk_text, gpointer user_data)
+ 	if (!this)
+ 		return;
+ 	GdkDevice *keyboard = gdk_seat_get_keyboard(gdk_display_get_default_seat(gtk_widget_get_display(GTK_WIDGET(gtk_text))));
+-	/* the release of Enter still comes to the wrapper's key controller: it has been sent already */
+-	g_object_set_data(G_OBJECT(gtk_text), "atl-enter-sent", GINT_TO_POINTER(1));
++	/* the release of Enter still comes to a wrapper's key controller: it has been sent already */
++	atl_enter_was_sent();
+ 	J__EditText__sendEnterKey(env, this, keyboard ? atl_android_meta_state(gdk_device_get_modifier_state(keyboard)) : 0);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);

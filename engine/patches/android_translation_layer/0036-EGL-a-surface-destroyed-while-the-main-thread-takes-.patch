@@ -1,0 +1,70 @@
+From 0076a381dfa5e2ed74837fb3a721daa76525adeb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 17:27:30 +0000
+Subject: [PATCH] EGL: a surface destroyed while the main thread takes its
+ frame no longer crashes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/libandroid/egl.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 13504e0..f2ee991 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -588,6 +588,9 @@ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, s
+ 	return surface;
+ }
+ 
++/* queue_texture() takes the EGLImage of a buffer on the main thread; an app may destroy the surface at that moment */
++static GMutex egl_image_lock;
++
+ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ {
+ 	table_remove(&wayland_pbuffers, surface);
+@@ -601,9 +604,10 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ 		ret = eglDestroySurface(display, surface);
+ 	} else {
+ 		ATLSurface *atl_surface = surface;
+-		atl_surface->destroyed = TRUE;
+ 		if (atl_surface->remote)
+ 			ANativeWindow_remoteSetHandler(atl_surface->remote, NULL, NULL);
++		g_mutex_lock(&egl_image_lock);
++		atl_surface->destroyed = TRUE;
+ 		for (int i = 0; i < NUM_BUFFERS; i++) {
+ 			if (atl_surface->buffers[i].egl_image)
+ 				eglDestroyImage(display, atl_surface->buffers[i].egl_image);
+@@ -613,6 +617,7 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ 			if (atl_surface->buffers[i].gl_texture)
+ 				glDeleteTextures(1, &atl_surface->buffers[i].gl_texture);
+ 		}
++		g_mutex_unlock(&egl_image_lock);
+ 		for (int i = 0; i < CONSUMER_SLOTS; i++) {
+ 			if (atl_surface->slots[i].gl_framebuffer)
+ 				glDeleteFramebuffers(1, &atl_surface->slots[i].gl_framebuffer);
+@@ -994,12 +999,15 @@ static gboolean queue_texture(gpointer data)
+ {
+ 	static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = NULL;
+ 	ATLSurface *atl_surface = data;
++	g_mutex_lock(&egl_image_lock);
+ 	if (atl_surface->destroyed) {
++		g_mutex_unlock(&egl_image_lock);
+ 		g_object_unref(atl_surface);
+ 		return G_SOURCE_REMOVE;
+ 	}
+ 	struct atl_surface_buffer *buffer = g_atomic_pointer_exchange(&atl_surface->front_buffer, NULL);
+ 	if (!buffer) { // an earlier call already showed it (see bionic_eglSwapBuffers())
++		g_mutex_unlock(&egl_image_lock);
+ 		g_object_unref(atl_surface);
+ 		return G_SOURCE_REMOVE;
+ 	}
+@@ -1023,6 +1031,7 @@ static gboolean queue_texture(gpointer data)
+ 		gdk_gl_texture_builder_set_height(buffer->texture_builder, buffer->height);
+ 		gdk_gl_context_clear_current();
+ 	}
++	g_mutex_unlock(&egl_image_lock);
+ 	atl_surface->surface_view_widget->frame_callback_data = atl_surface->vsync;
+ 	atl_surface->surface_view_widget->frame_callback = frame_callback;
+ 	surface_view_widget_set_texture(atl_surface->surface_view_widget, gdk_gl_texture_builder_build(buffer->texture_builder, destroy_texture, buffer), TRUE);

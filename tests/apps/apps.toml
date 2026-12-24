@@ -520,3 +520,9 @@ kind = "tool"
 abi = "arm64-v8a"
 parts = true
 steps = ["tap Settings", "see Theme|Language"]
+
+[[app]]
+name = "MA Passwords"
+package = "com.vayunmathur.passwords"
+kind = "tool"
+steps = ["see Choose a PIN", "wait 1", "type 2468", "key Tab", "type 2468", "key Return", "see Select a password"]

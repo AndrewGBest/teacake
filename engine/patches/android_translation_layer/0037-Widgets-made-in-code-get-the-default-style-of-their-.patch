@@ -1,0 +1,67 @@
+From 57ee58fe8bc7c14380da921a63bdfacfdde2aeea Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 17:27:30 +0000
+Subject: [PATCH] Widgets made in code get the default style of their class
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/widget/EditText.java             | 3 +--
+ src/api-impl/android/widget/GridView.java             | 2 +-
+ src/api-impl/android/widget/HorizontalScrollView.java | 2 +-
+ src/api-impl/android/widget/ScrollView.java           | 2 +-
+ 4 files changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 7b44874..3ff1a50 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -27,8 +27,7 @@ import java.util.ArrayList;
+ 
+ public class EditText extends TextView {
+ 	public EditText(Context context) {
+-		super(context);
+-		gtk(() -> nativeSetOnLongClickListener(widget));
++		this(context, null);
+ 	}
+ 
+ 	public EditText(Context context, AttributeSet attrs) {
+diff --git a/src/api-impl/android/widget/GridView.java b/src/api-impl/android/widget/GridView.java
+index 8ec9199..3426081 100644
+--- a/src/api-impl/android/widget/GridView.java
++++ b/src/api-impl/android/widget/GridView.java
+@@ -56,7 +56,7 @@ public class GridView extends AbsListView {
+ 	private final Rect mTempRect = new Rect();
+ 
+ 	public GridView(Context context) {
+-		super(context);
++		this(context, null);
+ 	}
+ 
+ 	public GridView(Context context, AttributeSet attrs) {
+diff --git a/src/api-impl/android/widget/HorizontalScrollView.java b/src/api-impl/android/widget/HorizontalScrollView.java
+index cd77c5a..72591d1 100644
+--- a/src/api-impl/android/widget/HorizontalScrollView.java
++++ b/src/api-impl/android/widget/HorizontalScrollView.java
+@@ -16,7 +16,7 @@ public class HorizontalScrollView extends FrameLayout {
+ 	private final Rect mTempRect = new Rect();
+ 
+ 	public HorizontalScrollView(Context context) {
+-		super(context);
++		this(context, null);
+ 	}
+ 
+ 	public HorizontalScrollView(Context context, AttributeSet attributeSet) {
+diff --git a/src/api-impl/android/widget/ScrollView.java b/src/api-impl/android/widget/ScrollView.java
+index 23ec16c..a1350a7 100644
+--- a/src/api-impl/android/widget/ScrollView.java
++++ b/src/api-impl/android/widget/ScrollView.java
+@@ -34,7 +34,7 @@ public class ScrollView extends FrameLayout {
+ 	}
+ 
+ 	public ScrollView(Context context) {
+-		super(context);
++		this(context, null);
+ 	}
+ 
+ 	@Override

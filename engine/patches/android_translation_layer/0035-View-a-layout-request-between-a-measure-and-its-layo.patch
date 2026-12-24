@@ -1,0 +1,35 @@
+From ea8acfc3b050c02b52e493e58185dff805338f44 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 16:48:05 +0000
+Subject: [PATCH] View: a layout request between a measure and its layout
+ measures the window again
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/view/View.java | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 6772f4d..dbd0bab 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3390,9 +3390,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 			sLayoutRequesters.add(this);
+ 		boolean rootRequest = (mPrivateFlags & PFLAG_FORCE_LAYOUT) == 0 || !(parent instanceof View);
+ 		mPrivateFlags |= PFLAG_FORCE_LAYOUT;
++		/* GTK can measure a window long before it lays it out, or not lay it out at all while another activity covers
++		 * it (AOSP does both in one traversal). A request in between makes that measure out of date: without
++		 * PFLAG_LAYOUT_REQUIRED the views up to the root are measured again before their layout. */
++		boolean betweenPasses = sRootMeasureDepth == 0 && sLayoutDepth == 0;
++		if (betweenPasses)
++			mPrivateFlags &= ~PFLAG_LAYOUT_REQUIRED;
+ 		View view = this;
+ 		while (view.parent instanceof View) {
+ 			view = (View)view.parent;
++			if (betweenPasses && (view.mPrivateFlags & (PFLAG_FORCE_LAYOUT | PFLAG_LAYOUT_REQUIRED)) == (PFLAG_FORCE_LAYOUT | PFLAG_LAYOUT_REQUIRED)) {
++				view.mPrivateFlags &= ~(PFLAG_FORCE_LAYOUT | PFLAG_LAYOUT_REQUIRED);
++			}
+ 			if ((view.mPrivateFlags & PFLAG_FORCE_LAYOUT) != 0) {
+ 				rootRequest = false;
+ 				break;

@@ -103,6 +103,9 @@ Known not to work:
   start only when an app needs it: `systemctl --user disable droidloom.service`
 - GNOME takes a few seconds to notice a new app, so the first window of an app
   in Droidloom can show another app's icon until you open it again.
+- In APK Starter, apps that lock themselves ask for one PIN, which you choose the
+  first time. It keeps others at your computer out of the app; it does not
+  encrypt the app's files.
 - Only open apps you trust. Teacake does not check them; how well apps are
   shut in is up to the engine.
 
