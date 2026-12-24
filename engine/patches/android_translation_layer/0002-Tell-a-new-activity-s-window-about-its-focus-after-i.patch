@@ -1,0 +1,64 @@
+From 339c09297c2b09583c0eaacc5ee47044d056fc21 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 05:55:44 +0000
+Subject: [PATCH] Tell a new activity's window about its focus after its first
+ layout
+
+From: Teacake <teacake@oncrumpet.com>
+
+---
+ src/api-impl-jni/app/android_app_Activity.c | 27 +++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 2a35d55..db8d01b 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -364,15 +364,37 @@ static jobject focused_activity = NULL;
+ /* like the input dispatcher, the window that had the focus loses it before the next one gains it; an
+  * activity that is paused keeps the focus until the next one is resumed, and one that is destroyed
+  * meanwhile (finished or recreated) is not told, its window is gone */
++/* ViewRootImpl: a new window gains the focus only after its first traversal, so apps measure their views in
++ * onWindowFocusChanged(). Only compared, the page may be gone. */
++static GtkWidget *focus_waits_for = NULL;
++
++static gboolean focus_after_layout(GtkWidget *page, GdkFrameClock *clock, gpointer data)
++{
++	if (page != focus_waits_for)
++		return G_SOURCE_REMOVE;
++	if (gtk_widget_get_width(page) == 0)
++		return G_SOURCE_CONTINUE;
++	focus_waits_for = NULL;
++	window_focus_changed(get_jni_env(), focused_activity, true);
++	return G_SOURCE_REMOVE;
++}
++
+ static void activity_take_focus(JNIEnv *env, jobject activity)
+ {
++	GtkWidget *page = get_decor_view(env, activity);
+ 	if (focused_activity) {
+-		if (!(*env)->IsSameObject(env, focused_activity, activity))
++		if (!focus_waits_for && !(*env)->IsSameObject(env, focused_activity, activity))
+ 			window_focus_changed(env, focused_activity, false);
+ 		_UNREF(focused_activity);
+ 	}
+ 	focused_activity = _REF(activity);
+-	window_focus_changed(env, activity, true);
++	focus_waits_for = NULL;
++	if (gtk_widget_get_width(page) > 0) {
++		window_focus_changed(env, activity, true);
++	} else {
++		focus_waits_for = page;
++		gtk_widget_add_tick_callback(page, focus_after_layout, NULL, NULL);
++	}
+ }
+ 
+ /* fields of android.app.Activity itself, which an app's subclass may hide with fields of the same name */
+@@ -484,6 +506,7 @@ static void activity_close(JNIEnv *env, jobject activity)
+ 	if (focused_activity && (*env)->IsSameObject(env, focused_activity, activity)) {
+ 		_UNREF(focused_activity);
+ 		focused_activity = NULL;
++		focus_waits_for = NULL;
+ 	}
+ 
+ 	GtkWidget *decor_view = get_decor_view(env, activity);

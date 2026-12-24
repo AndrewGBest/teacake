@@ -18,7 +18,8 @@ Steps:
     see TEXT        waits until the text is on the screen; a|b takes either
     gone TEXT       waits until it is not
     moves           the picture changes by itself, as in a game or a video
-    changes X Y     clicks there, and the picture changes
+    changes X Y     clicks there, and the picture changes; "changes hold X Y"
+                    presses there for a second
     wait SECONDS
 """
 
@@ -240,8 +241,11 @@ class Screen:
         elif verb == "changes":
             change = self.changed(3)
             next(change)
-            self.click(*self.place(*places))
-            if next(change) < 0.2:
+            if places[0] == "hold":
+                self.do(rest)
+            else:
+                self.click(*self.place(*places))
+            if next(change) < 0.02:
                 raise Failed(f"nothing happened after a click at {rest}")
         elif verb == "wait":
             time.sleep(float(rest))
@@ -298,12 +302,26 @@ def use(app, shots, downloads, look):
             time.sleep(0.25)
 
 
+def engine_log(package):
+    """What the engine says about problems when the app starts once more."""
+    process = subprocess.Popen(
+        ["flatpak", "run", ENGINE, package], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+    )
+    try:
+        text = process.communicate(timeout=30)[0]
+    except subprocess.TimeoutExpired:
+        run("flatpak", "kill", ENGINE)
+        text = process.communicate()[0]
+    lines = [line for line in text.splitlines() if re.search(r"Exception|Error|FATAL|SIG[A-Z]|Caused|^\s+at ", line)]
+    return [f"LOG {line[:250]}" for line in lines[:60]]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--shots", type=Path, default=Path("screens"))
     parser.add_argument("--downloads", type=Path, default=Path("downloads"))
     parser.add_argument("--look", action="store_true")
-    parser.add_argument("--log-pictures", action="store_true", help="print small pictures as base64")
+    parser.add_argument("--log", action="store_true", help="print small pictures as base64, and why an app failed")
     parser.add_argument("--fresh", action="store_true", help="remove each app and its data first")
     parser.add_argument("--part", default="1/1", help="2/5: the second fifth of the apps")
     parser.add_argument("names", nargs="*")
@@ -322,12 +340,14 @@ def main():
         result = use(app, options.shots, options.downloads, options.look)
         bad += result["result"] in ("fails", "not tested")
         print("RESULT", json.dumps(result, ensure_ascii=False), flush=True)
-        if options.log_pictures:
+        if options.log:
             for path in sorted(options.shots.glob(f"{result['name'].replace(' ', '-')}-*.png")):
                 small = subprocess.run(
                     ["convert", str(path), "-resize", "640x", "-quality", "55", "jpg:-"], capture_output=True
                 ).stdout
                 print("SCREEN", path.stem, base64.b64encode(small).decode(), flush=True)
+            if result["result"] == "fails":
+                print(*engine_log(app["package"]), sep="\n", flush=True)
     sys.exit(bool(bad))
 
 

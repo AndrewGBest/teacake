@@ -1,5 +1,5 @@
-# Uses the apps of tests/apps/apps.toml with the real APK Starter, on x86-64
-# and 64-bit ARM. Downloads a few gigabytes, so only when the tests change.
+# Uses the apps of tests/apps/apps.toml with APK Starter as engine/ builds it, on
+# x86-64 and 64-bit ARM. Downloads a few gigabytes, so only when these change.
 name: Apps
 on:
   workflow_dispatch:
@@ -8,12 +8,15 @@ on:
         description: Only these packages
         default: ""
   push:
-    paths: [tests/apps/**, .github/workflows/apps.yml]
+    paths: [tests/apps/**, engine/**, .github/workflows/apps.yml, .github/workflows/engine.yml]
 permissions:
   contents: read
 
 jobs:
+  engine:
+    uses: ./.github/workflows/engine.yml
   use:
+    needs: engine
     strategy:
       fail-fast: false
       matrix:
@@ -24,17 +27,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo build --locked
+      - uses: actions/download-artifact@v8
+        with:
+          name: engine-${{ runner.arch }}
       - name: Install the engine and the tools
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q flatpak xvfb openbox imagemagick dbus-x11 x11-utils xdotool \
             tesseract-ocr ffmpeg xdg-user-dirs xdg-utils
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          target/debug/teacake setup apk-starter
+          flatpak install --user --noninteractive --bundle engine.flatpak
           tests/apps/media.sh
       - name: Use the apps
         env:
           NAMES: ${{ inputs.names }}
         run: |
           xvfb-run --server-args="-screen 0 1280x900x24" dbus-run-session -- sh -c 'openbox & exec "$@"' - \
-            tests/apps/use.py --part ${{ matrix.part }}/6 --log-pictures $NAMES
+            tests/apps/use.py --part ${{ matrix.part }}/6 --log $NAMES

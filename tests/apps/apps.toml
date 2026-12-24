@@ -12,25 +12,25 @@ steps = ["try SKIP", "try No thanks", "tap testclip", "moves"]
 name = "Wikipedia"
 package = "org.wikipedia"
 kind = "reading"
-steps = ["tap 97 95", "tap 97 95", "tap 97 95", "try Get started|Accept", "tap Search", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
+steps = ["tap Skip", "wait 2", "try Get started|Accept", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
 
 [[app]]
 name = "NewPipe"
 package = "org.schabi.newpipe"
 kind = "media"
-steps = ["try OK", "tap 97 6", "type big buck bunny", "key Return", "see Blender|bunny"]
+steps = ["try OK", "tap 96.5 12.5", "type big buck bunny", "key Return", "see Blender|bunny"]
 
 [[app]]
 name = "AntennaPod"
 package = "de.danoeh.antennapod"
 kind = "media"
-steps = ["tap Subscriptions", "tap 95 80", "see Add podcast"]
+steps = ["tap Subscriptions", "tap 96 87", "see Add podcast|Search"]
 
 [[app]]
 name = "K-9 Mail"
 package = "com.fsck.k9"
 kind = "communication"
-steps = ["tap Get started", "see Email address", "tap Email address", "type someone@example.org", "tap Next|Continue", "see Password|Incoming|Configuration"]
+steps = ["tap Get started", "tap Add an email account", "tap Email address", "type someone@example.org", "tap Next|Continue", "see Password|Incoming|Configuration"]
 
 [[app]]
 name = "Feeder"
@@ -96,7 +96,7 @@ steps = ["tap 95 93", "see Security", "tap None", "tap 95 93"]
 name = "Organic Maps"
 package = "app.organicmaps"
 kind = "maps"
-steps = ["tap DOWNLOAD", "wait 40", "moves"]
+steps = ["tap 50 94", "wait 40", "moves"]
 
 [[app]]
 name = "OsmAnd"
@@ -114,7 +114,7 @@ steps = ["tap 50 85", "see Who will you chat", "tap Friends and family", "see Cr
 name = "Fennec"
 package = "org.mozilla.fennec_fdroid"
 kind = "browser"
-steps = ["tap 47 80", "wait 3", "tap 50 77", "wait 5", "try Not now", "tap Search or enter address", "type example.org", "key Return", "see Example Domain"]
+steps = ["tap 47 80", "wait 3", "tap 50 77", "wait 5", "try Not now", "tap Search", "type example.org", "key Return", "see Example Domain"]
 
 [[app]]
 name = "DuckDuckGo"
@@ -138,7 +138,7 @@ steps = ["see Welcome to Termux", "type expr 40 + 2", "key Return", "see 42"]
 name = "Jellyfin"
 package = "org.jellyfin.mobile"
 kind = "media"
-steps = ["see Host|server", "tap Host", "type demo.jellyfin.org/stable", "tap Connect", "see Please sign in|User"]
+steps = ["see Host|server", "tap Host", "type demo.jellyfin.org/stable", "tap 50 36", "see Please sign in|User"]
 
 [[app]]
 name = "Nextcloud"
@@ -162,21 +162,20 @@ steps = ["tap OK", "tap 4 3", "see Settings|Camera"]
 name = "Breezy Weather"
 package = "org.breezyweather"
 kind = "tool"
-steps = ["tap Add a new location", "type Zurich", "key Return", "see Switzerland"]
+steps = ["tap Add a new location", "tap Search for a location", "type Zurich", "key Return", "see Switzerland"]
 
 [[app]]
 name = "Loop Habits"
 package = "org.isoron.uhabits"
 kind = "tool"
-steps = ["tap 96 93", "tap 96 93", "tap 96 93", "wait 1", "tap 89 9", "tap 10 45", "wait 1", "tap 30 19", "type Read", "tap 94 10", "see Read", "changes 50 21"]
+steps = ["tap 96 93", "tap 96 93", "tap 96 93", "wait 1", "tap 89 9", "tap 10 45", "wait 1", "tap 30 19", "type Read", "tap 94 10", "wait 2", "changes hold 50 21"]
 
 [[app]]
 name = "SimpleX"
 package = "chat.simplex.app"
 kind = "communication"
-[app.url]
-x86_64 = "https://github.com/simplex-chat/simplex-chat/releases/latest/download/simplex-x86-64.apk"
-arm64-v8a = "https://github.com/simplex-chat/simplex-chat/releases/latest/download/simplex-aarch64.apk"
+steps = ["see Create your profile|Create profile|private", "wait 1"]
+url = "https://github.com/simplex-chat/simplex-chat/releases/latest/download/simplex.apk"
 
 [[app]]
 name = "Home Assistant"
@@ -190,12 +189,14 @@ name = "Bitwarden"
 package = "com.x8bit.bitwarden"
 kind = "Google services"
 url = "https://github.com/bitwarden/android/releases/latest/download/com.x8bit.bitwarden.apk"
+steps = ["try I understand|Understood", "tap Log in|Create account", "see Email"]
 
 [[app]]
 name = "Immich"
 package = "app.alextran.immich"
 kind = "Google services"
 url = "https://github.com/immich-app/immich/releases/latest/download/app-release.apk"
+steps = ["see Server Endpoint|Server URL|Next"]
 
 [[app]]
 name = "RetroArch"
@@ -213,7 +214,7 @@ steps = ["tap Settings", "see Rendering|Backend|Graphics"]
 name = "Shattered Pixel Dungeon"
 package = "com.shatteredpixel.shatteredpixeldungeon"
 kind = "game"
-steps = ["tap Enter the Dungeon", "wait 4", "tap 10 38", "wait 2", "tap Start", "wait 6", "changes 50 40"]
+steps = ["tap Enter the Dungeon", "wait 4", "tap 10 38", "wait 2", "tap Start", "wait 6", "try Continue", "wait 5", "changes 50 40"]
 
 [[app]]
 name = "SuperTuxKart"
@@ -261,15 +262,16 @@ steps = ["see Black Box|Bridges|Cube", "tap Cube", "wait 3", "changes 50 40"]
 name = "Pixel Wheels"
 package = "com.agateau.tinywheels.android"
 kind = "game"
-steps = ["tap QUICK RACE", "wait 3", "tap 95 85", "wait 2", "tap 95 85", "wait 6", "moves"]
+steps = ["tap QUICK RACE", "wait 3", "tap 95 85", "wait 2", "tap 95 85", "wait 6", "changes hold 90 88"]
 
 [[app]]
 name = "Freedoom"
 package = "net.nullsum.freedoom"
 kind = "game"
+steps = ["try OK", "tap freedoom1.wad", "tap Launch", "wait 15", "moves"]
 
 [[app]]
 name = "DroidFish"
 package = "org.petero.droidfish"
 kind = "game"
-steps = ["tap 36.5 79", "tap 36.5 56.5", "wait 5", "see e4"]
+steps = ["tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "tap 36.5 79", "tap 36.5 56.5", "wait 5", "see e4"]

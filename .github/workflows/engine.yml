@@ -1,0 +1,47 @@
+# Builds APK Starter with the patches of engine/, for the app tests. What is
+# built is kept between runs, so mostly only the patched part is built again.
+name: Engine
+on:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v7
+      - name: Look for a finished build
+        id: finished
+        uses: actions/cache@v6
+        with:
+          path: engine.flatpak
+          key: engine-${{ runner.arch }}-${{ hashFiles('engine/**') }}
+      - name: Look for the parts of an earlier build
+        if: steps.finished.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            work/state/cache
+            work/state/downloads
+            work/state/git
+          key: parts-${{ runner.arch }}-${{ hashFiles('engine/**') }}
+          restore-keys: parts-${{ runner.arch }}-
+      - name: Build
+        if: steps.finished.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q flatpak flatpak-builder python3-yaml
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          engine/build.py work engine.flatpak > build.log 2>&1 || { tail -150 build.log; exit 1; }
+          ls -l engine.flatpak
+          du -sh work/state/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engine-${{ runner.arch }}
+          path: engine.flatpak
+          retention-days: 5

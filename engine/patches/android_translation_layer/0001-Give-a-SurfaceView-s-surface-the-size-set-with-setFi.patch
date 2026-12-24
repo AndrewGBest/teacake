@@ -1,0 +1,304 @@
+From 7407d871e4a67c6587cd187b1d68a170629927a7 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 05:53:54 +0000
+Subject: [PATCH] Give a SurfaceView's surface the size set with setFixedSize()
+
+From: Teacake <teacake@oncrumpet.com>
+
+---
+ .../android_view_SurfaceView.h                |  8 +++
+ .../widgets/android_view_SurfaceView.c        | 31 ++++++++--
+ .../widgets/android_view_SurfaceView.h        |  4 ++
+ .../widgets/android_view_SurfaceView_remote.c |  2 +-
+ src/api-impl/android/view/Surface.java        |  9 ++-
+ src/api-impl/android/view/SurfaceView.java    | 58 ++++++++++++++-----
+ src/libandroid/native_window.c                | 12 ++--
+ 7 files changed, 99 insertions(+), 25 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_view_SurfaceView.h b/src/api-impl-jni/generated_headers/android_view_SurfaceView.h
+index 3bbb72b..62723da 100644
+--- a/src/api-impl-jni/generated_headers/android_view_SurfaceView.h
++++ b/src/api-impl-jni/generated_headers/android_view_SurfaceView.h
+@@ -399,6 +399,14 @@ extern "C" {
+ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor
+   (JNIEnv *, jobject, jobject, jobject);
+ 
++/*
++ * Class:     android_view_SurfaceView
++ * Method:    native_setFixedSize
++ * Signature: (JII)V
++ */
++JNIEXPORT void JNICALL Java_android_view_SurfaceView_native_1setFixedSize
++  (JNIEnv *, jclass, jlong, jint, jint);
++
+ /*
+  * Class:     android_view_SurfaceView
+  * Method:    native_createSnapshot
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 1d66549..926847f 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -25,11 +25,21 @@ static guint signals[LAST_SIGNAL] = {
+ 	0,
+ };
+ 
++/* the size of the surface in a widget of this size (0 while it has none) */
++static void set_surface_size(SurfaceViewWidget *surface_view_widget, int width, int height)
++{
++	if (width > 0 && height > 0 && surface_view_widget->fixed_width > 0 && surface_view_widget->fixed_height > 0) {
++		width = surface_view_widget->fixed_width;
++		height = surface_view_widget->fixed_height;
++	}
++	g_atomic_int_set(&surface_view_widget->width, width);
++	g_atomic_int_set(&surface_view_widget->height, height);
++	g_signal_emit(surface_view_widget, signals[RESIZE], 0, width, height);
++}
++
+ static void surface_view_widget_size_allocate(GtkWidget *widget, int width, int height, int baseline)
+ {
+-	g_atomic_int_set(&SURFACE_VIEW_WIDGET(widget)->width, width);
+-	g_atomic_int_set(&SURFACE_VIEW_WIDGET(widget)->height, height);
+-	g_signal_emit(widget, signals[RESIZE], 0, width, height);
++	set_surface_size(SURFACE_VIEW_WIDGET(widget), width, height);
+ 	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
+ 		gtk_widget_size_allocate(child, &(GtkAllocation){.x = 0, .y = 0, .width = width, .height = height}, baseline);
+ 	}
+@@ -221,8 +231,8 @@ static jobject surface_view_get_view(JNIEnv *env, GtkWidget *dummy)
+ static gboolean update_surface(GtkWidget *dummy)
+ {
+ 	struct jni_callback_data *d = g_object_get_data(G_OBJECT(dummy), "atl-callback-data");
+-	int width = gtk_widget_get_width(dummy);
+-	int height = gtk_widget_get_height(dummy);
++	int width = SURFACE_VIEW_WIDGET(dummy)->width;
++	int height = SURFACE_VIEW_WIDGET(dummy)->height;
+ 	if (!gtk_widget_get_realized(dummy) || width == 0)
+ 		return G_SOURCE_REMOVE;
+ 
+@@ -287,6 +297,15 @@ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor(JNIEnv
+ 	return _INTPTR(graphics_offload);
+ }
+ 
++/* SurfaceHolder.setFixedSize(), setSizeFromLayout() with 0 */
++JNIEXPORT void JNICALL Java_android_view_SurfaceView_native_1setFixedSize(JNIEnv *env, jclass class, jlong surface_view, jint width, jint height)
++{
++	SurfaceViewWidget *surface_view_widget = surface_view_widget_of(_PTR(surface_view));
++	surface_view_widget->fixed_width = width;
++	surface_view_widget->fixed_height = height;
++	set_surface_size(surface_view_widget, gtk_widget_get_width(GTK_WIDGET(surface_view_widget)), gtk_widget_get_height(GTK_WIDGET(surface_view_widget)));
++}
++
+ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1createSnapshot(JNIEnv *env, jclass class)
+ {
+ 	return _INTPTR(gtk_snapshot_new());
+@@ -310,7 +329,7 @@ static void post_node(GtkWidget *view, GskRenderNode *node)
+ 	}
+ 	GskRenderer *renderer = g_object_new(renderer_type, NULL);
+ 	gsk_renderer_realize(renderer, NULL, NULL);
+-	graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(view), gtk_widget_get_height(view));
++	graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, surface_view_widget->width, surface_view_widget->height);
+ 	GdkTexture *texture = gsk_renderer_render_texture(renderer, node, &bounds);
+ 	gsk_render_node_unref(node);
+ 	gsk_renderer_unrealize(renderer);
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.h b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+index af9a26e..0c11638 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.h
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+@@ -28,6 +28,10 @@ struct _SurfaceViewWidget {
+ 	gint width;
+ 	gint height;
+ 	gint realized;
++	/* the surface's size set with SurfaceHolder.setFixedSize(), 0 for the widget's; its frames are scaled to the
++	 * widget (AOSP: SurfaceFlinger scales the layer). width and height above are the surface's. Main thread only. */
++	int fixed_width;
++	int fixed_height;
+ 	/* the layers of an ASurfaceControl tree (struct surface_view_layer) in the window size frame_width x frame_height,
+ 	 * instead of texture */
+ 	GArray *layers;
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView_remote.c b/src/api-impl-jni/widgets/android_view_SurfaceView_remote.c
+index 3778ed5..188c51e 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView_remote.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView_remote.c
+@@ -353,7 +353,7 @@ static gboolean start(struct remote_consumer *consumer)
+ {
+ 	if (consumer->widget) {
+ 		consumer->resize_handler = g_signal_connect(consumer->widget, "resize", G_CALLBACK(on_resize), consumer);
+-		consumer_send(consumer, ATL_SURFACE_MSG_SIZE, 0, gtk_widget_get_width(GTK_WIDGET(consumer->widget)), gtk_widget_get_height(GTK_WIDGET(consumer->widget)));
++		consumer_send(consumer, ATL_SURFACE_MSG_SIZE, 0, consumer->widget->width, consumer->widget->height);
+ 	}
+ 	g_unix_fd_add(consumer->fd, G_IO_IN | G_IO_HUP | G_IO_ERR, (GUnixFDSourceFunc)on_message, consumer);
+ 	return G_SOURCE_REMOVE;
+diff --git a/src/api-impl/android/view/Surface.java b/src/api-impl/android/view/Surface.java
+index a7d1fad..172b5aa 100644
+--- a/src/api-impl/android/view/Surface.java
++++ b/src/api-impl/android/view/Surface.java
+@@ -185,9 +185,16 @@ public class Surface implements android.os.Parcelable {
+ 			lockedBitmap = android.graphics.Bitmap.createBitmap(surfaceTexture.getDefaultBufferWidth(), surfaceTexture.getDefaultBufferHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+ 			return new android.graphics.Canvas(lockedBitmap);
+ 		}
+-		return new android.atl.GskCanvas(SurfaceView.native_createSnapshot());
++		android.atl.GskCanvas canvas = new android.atl.GskCanvas(SurfaceView.native_createSnapshot());
++		canvas.width = atl_width;
++		canvas.height = atl_height;
++		return canvas;
+ 	}
+ 
++	/* the size of the SurfaceView's surface, for the canvas of lockCanvas() */
++	volatile int atl_width;
++	volatile int atl_height;
++
+ 	/* the Surface of an ImageReader: a buffer of the reader's size, which unlockCanvasAndPost() queues as an image;
+ 	 * only the 4-byte RGBA formats can be drawn into here */
+ 	private void lockReaderBuffer() {
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index 213a824..dbbeebb 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -40,6 +40,8 @@ public class SurfaceView extends View {
+ 
+ 	@Export
+ 	private void surfaceChanged(int format, int width, int height) {
++		mSurface.atl_width = width;
++		mSurface.atl_height = height;
+ 		/* AOSP reports the surface's format, the one requested with SurfaceHolder.setFormat() */
+ 		for (SurfaceHolder.Callback c : getSurfaceCallbacks()) {
+ 			c.surfaceChanged(mSurfaceHolder, mRequestedFormat, width, height);
+@@ -90,13 +92,14 @@ public class SurfaceView extends View {
+ 			surfaceDestroyed();
+ 		} else if (!mSurfaceCreated && getWidth() > 0 && getHeight() > 0) {
+ 			surfaceCreated();
+-			surfaceChanged(mRequestedFormat, getWidth(), getHeight());
++			surfaceChanged(mRequestedFormat, surfaceWidth(), surfaceHeight());
+ 		}
+ 	}
+ 
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 
++	protected static native void native_setFixedSize(long surfaceView, int width, int height);
+ 	protected static native long native_createSnapshot();
+ 	protected static native void native_postSnapshot(long surfaceView, long snapshot);
+ 	/* for an EGL window on this view's surface in another process (Surface.Endpoint): the socket for its buffers */
+@@ -123,6 +126,30 @@ public class SurfaceView extends View {
+ 	/* AOSP SurfaceView: RGB_565 until SurfaceHolder.setFormat() */
+ 	int mRequestedFormat = PixelFormat.RGB_565;
+ 
++	/* AOSP SurfaceView: the size set with SurfaceHolder.setFixedSize(), -1 for the view's; the frames are scaled to
++	 * the view */
++	int mRequestedWidth = -1;
++	int mRequestedHeight = -1;
++
++	private int surfaceWidth() {
++		return mRequestedWidth > 0 && mRequestedHeight > 0 ? mRequestedWidth : getWidth();
++	}
++
++	private int surfaceHeight() {
++		return mRequestedWidth > 0 && mRequestedHeight > 0 ? mRequestedHeight : getHeight();
++	}
++
++	/* AOSP SurfaceView.onMeasure(): a view that may choose its size takes the surface's */
++	@Override
++	protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++		if (mRequestedWidth < 0) {
++			super.onMeasure(widthMeasureSpec, heightMeasureSpec);
++			return;
++		}
++		setMeasuredDimension(resolveSizeAndState(mRequestedWidth, widthMeasureSpec, 0),
++		                     resolveSizeAndState(mRequestedHeight, heightMeasureSpec, 0));
++	}
++
+ 	private final SurfaceHolder mSurfaceHolder = new SurfaceHolder() {
+ 		private static final String LOG_TAG = "SurfaceHolder";
+ 
+@@ -150,19 +177,21 @@ public class SurfaceView extends View {
+ 
+ 		@Override
+ 		public void setFixedSize(int width, int height) {
+-			/*		if (mRequestedWidth != width || mRequestedHeight != height) {
+-					mRequestedWidth = width;
+-					mRequestedHeight = height;
+-					requestLayout();
+-					}*/
++			if (mRequestedWidth != width || mRequestedHeight != height) {
++				mRequestedWidth = width;
++				mRequestedHeight = height;
++				gtk(() -> native_setFixedSize(widget, width, height));
++				requestLayout();
++			}
+ 		}
+ 
+ 		@Override
+ 		public void setSizeFromLayout() {
+-			/*		if (mRequestedWidth != -1 || mRequestedHeight != -1) {
+-					mRequestedWidth = mRequestedHeight = -1;
+-					requestLayout();
+-					}*/
++			if (mRequestedWidth != -1 || mRequestedHeight != -1) {
++				mRequestedWidth = mRequestedHeight = -1;
++				gtk(() -> native_setFixedSize(widget, 0, 0));
++				requestLayout();
++			}
+ 		}
+ 
+ 		@Override
+@@ -262,7 +291,10 @@ public class SurfaceView extends View {
+ 			if (getWidth() == 0 || getHeight() == 0)
+ 				return null;
+ 
+-			return new GskCanvas(native_createSnapshot());
++			GskCanvas canvas = new GskCanvas(native_createSnapshot());
++			canvas.width = surfaceWidth();
++			canvas.height = surfaceHeight();
++			return canvas;
+ 		}
+ 
+ 		/**
+@@ -285,8 +317,8 @@ public class SurfaceView extends View {
+ 
+ 		@Override
+ 		public Rect getSurfaceFrame() {
+-			/* AOSP's mSurfaceFrame: the surface has the view's size (ATL ignores setFixedSize()) */
+-			return new Rect(0, 0, getWidth(), getHeight());
++			/* AOSP's mSurfaceFrame */
++			return new Rect(0, 0, surfaceWidth(), surfaceHeight());
+ 		}
+ 	};
+ 
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 25373d2..414ab87 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -178,8 +178,10 @@ int32_t ANativeWindow_getWidth(struct ANativeWindow *native_window)
+ {
+ 	/* AOSP Surface::query(NATIVE_WINDOW_WIDTH): the size set with ANativeWindow_setBuffersGeometry(), else the
+ 	 * consumer's default buffer size (an ImageReader's size) */
++	if (native_window->cpu.width)
++		return native_window->cpu.width;
+ 	if (native_window->image_reader)
+-		return native_window->cpu.width ?: native_window->width;
++		return native_window->width;
+ 	if (native_window->remote_fd >= 0) {
+ 		ANativeWindow_remoteRead(native_window, 0);
+ 		return native_window->width;
+@@ -189,8 +191,10 @@ int32_t ANativeWindow_getWidth(struct ANativeWindow *native_window)
+ 
+ int32_t ANativeWindow_getHeight(struct ANativeWindow *native_window)
+ {
++	if (native_window->cpu.height)
++		return native_window->cpu.height;
+ 	if (native_window->image_reader)
+-		return native_window->cpu.height ?: native_window->height;
++		return native_window->height;
+ 	if (native_window->remote_fd >= 0) {
+ 		ANativeWindow_remoteRead(native_window, 0);
+ 		return native_window->height;
+@@ -485,8 +489,8 @@ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffe
+ {
+ 	if (window->cpu.locked)
+ 		return -EINVAL;
+-	int width = window->cpu.width ?: ANativeWindow_getWidth(window);
+-	int height = window->cpu.height ?: ANativeWindow_getHeight(window);
++	int width = ANativeWindow_getWidth(window);
++	int height = ANativeWindow_getHeight(window);
+ 	int format = ANativeWindow_getFormat(window);
+ 	if (width <= 0 || height <= 0)
+ 		return -EINVAL;
