@@ -70,8 +70,10 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| APK Starter: Editor, Wikipedia, VLC, mpv and a test app | Each installs and shows its window, on both processors. Nothing beyond the first screen was tried |
-| First open of an app | 1.3 to 34 seconds until the window, by app size. The very first one also prepares the engine |
+| APK Starter: Editor, Wikipedia, VLC, mpv, the game Shattered Pixel Dungeon and a test app | Each installs and shows its first screen, on both processors. Nothing beyond that screen was tried |
+| VLC with code for 64-bit ARM only, on x86-64 | Shows its first screen, through APK Starter's translator |
+| A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
+| First open of an app | 1.5 to 40 seconds until the window; large apps such as VLC take longest. The very first one also prepares the engine |
 | Opening it again | Under a second for the test app |
 | Installing APK Starter through Teacake | Works |
 
@@ -80,10 +82,8 @@ Not tested with the real thing yet:
 - **Droidloom.** The code follows its documentation and source, and has only
   run against a stand-in.
 - **NVIDIA and AMD graphics**, with either engine.
-- **A double-click in a file manager** on a full desktop. The commands behind
-  it are tested.
-- **Apps with ARM code only on x86-64**, which need the engine's translator.
-- **Games, Google Play services, and apps in several parts from a store.**
+- **Demanding 3D games, Google Play services, and apps in several parts from a
+  store.**
 
 Known not to work:
 
