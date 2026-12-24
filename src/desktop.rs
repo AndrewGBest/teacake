@@ -1,10 +1,15 @@
-//! Messages on the desktop for a start without a terminal: notifications for
-//! progress, a dialog for errors and questions. Uses the desktop's own tools
+//! The desktop: menu entries, and messages for a start without a terminal,
+//! notifications for progress and a dialog for errors and questions. Uses the desktop's own tools
 //! and does without them when they are missing.
 
-use std::process::{Command, Stdio};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
 
 use crate::brand;
+use crate::engine::MenuEntry;
 use crate::error::{Code, Error, Result};
 
 const MIME_TYPES: [&str; 2] = [
@@ -30,6 +35,66 @@ pub fn register() -> Result<()> {
             format!("xdg-mime failed ({status})"),
         ))
     }
+}
+
+fn entry_path(package: &str) -> Option<PathBuf> {
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(env::home_dir()?.join(".local/share")))?;
+    Some(data.join(format!("applications/{}-{package}.desktop", brand::COMMAND)))
+}
+
+/// Puts an app into the desktop's menu. The app also runs without an entry,
+/// so a failure is no error.
+pub fn add_entry(package: &str, label: &str, entry: &MenuEntry) {
+    let write = || {
+        let path = entry_path(package)?;
+        fs::create_dir_all(path.parent()?).ok()?;
+        fs::write(
+            path,
+            entry_text(package, label, entry, &env::current_exe().ok()?)?,
+        )
+        .ok()
+    };
+    write();
+}
+
+pub fn remove_entry(package: &str) {
+    if let Some(path) = entry_path(package) {
+        // Not every app has one.
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn entry_text(package: &str, label: &str, entry: &MenuEntry, program: &Path) -> Option<String> {
+    let name: String = label
+        .replace('\\', "\\\\")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let program = program.to_str()?;
+    // Quoted as the Desktop Entry Specification asks: once for the command
+    // line, once for a string.
+    let quoted: String = program
+        .chars()
+        .map(|c| match c {
+            '"' | '`' | '$' => format!("\\\\{c}"),
+            '\\' => "\\\\\\\\".to_owned(),
+            '%' => "%%".to_owned(),
+            _ => c.to_string(),
+        })
+        .collect();
+    let icon = match &entry.icon {
+        Some(path) => path.to_str()?,
+        None => brand::COMMAND,
+    };
+    Some(format!(
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName={name}\n\
+         TryExec={program}\nExec=\"{quoted}\" --gui launch {}\nIcon={icon}\n\
+         StartupWMClass={}\nCategories=Utility;\n",
+        package, entry.window_class
+    ))
 }
 
 /// A notification that later messages replace.
@@ -102,7 +167,7 @@ pub fn ask(question: &str) -> bool {
 /// Shows a dialog with KDE's tool on KDE and GNOME's elsewhere, or whichever
 /// is there. `None`: neither is.
 fn dialog(kdialog: &[&str], zenity: &[&str]) -> Option<bool> {
-    let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.contains("KDE"));
+    let kde = env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.contains("KDE"));
     let mut tools = [("zenity", zenity), ("kdialog", kdialog)];
     if kde {
         tools.reverse();
@@ -115,4 +180,29 @@ fn dialog(kdialog: &[&str], zenity: &[&str]) -> Option<bool> {
             .ok()?;
         Some(status.success())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_entry_quotes_the_name_and_the_program() {
+        let entry = MenuEntry {
+            icon: None,
+            window_class: "class".into(),
+        };
+        let text = entry_text(
+            "org.example.hello",
+            "Hello\n\\ there",
+            &entry,
+            Path::new("/a b/100%/tea$cake"),
+        )
+        .unwrap();
+        assert!(text.contains("\nName=Hello \\\\ there\n"), "{text}");
+        assert!(
+            text.contains(r#"Exec="/a b/100%%/tea\\$cake" --gui launch org.example.hello"#),
+            "{text}"
+        );
+    }
 }

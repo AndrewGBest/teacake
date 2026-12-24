@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::app::{App, AppFile};
+use crate::desktop;
 use crate::engine::{self, Engine, EngineId};
 use crate::error::{Code, Error, Result};
 use crate::store::{Config, Record, Records, Store};
@@ -104,6 +105,9 @@ pub fn open(
                 store.update(|records| {
                     records.insert(package.to_owned(), record);
                 })?;
+                if let Some(entry) = engine.menu_entry(package) {
+                    desktop::add_entry(package, &file.app.label, &entry);
+                }
                 if launch {
                     engine.launch(package, None)?;
                 }

@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Engine, Installed, abis, output, program, said};
+use super::{Engine, Installed, MenuEntry, abis, output, program, said};
 use crate::app::AppFile;
 use crate::error::{Code, Error, Result};
 
@@ -40,10 +40,13 @@ pub fn find() -> Option<ApkStarter> {
 }
 
 impl ApkStarter {
-    fn command(&self) -> Command {
+    fn command(&self, options: &[&str]) -> Command {
         if self.flatpak {
             let mut command = Command::new("flatpak");
-            command.args(["run", "--file-forwarding", FLATPAK]);
+            command
+                .args(["run", "--file-forwarding"])
+                .args(options)
+                .arg(FLATPAK);
             command
         } else {
             Command::new("apk-starter")
@@ -59,8 +62,13 @@ impl ApkStarter {
         }
     }
 
-    fn run(&self, code: Code, configure: impl FnOnce(&mut Command)) -> Result<String> {
-        let mut command = self.command();
+    fn run(
+        &self,
+        options: &[&str],
+        code: Code,
+        configure: impl FnOnce(&mut Command),
+    ) -> Result<String> {
+        let mut command = self.command(options);
         configure(&mut command);
         let output = output(&mut command, code)?;
         match output.status.code() {
@@ -82,18 +90,21 @@ impl Engine for ApkStarter {
                 ),
             ));
         }
-        let installed = self.run(Code::Install, |c| {
+        // Without the session bus: with it, the installation would wait until
+        // the user has confirmed a menu entry in a dialog. `menu_entry`
+        // stands in for that one.
+        let installed = self.run(&["--no-session-bus"], Code::Install, |c| {
             c.arg("--install");
             for path in file.files_for(abis()) {
                 self.file(c, path);
             }
         });
-        // It also fails when only the menu entry could not be made.
+        // It fails when only the menu entry could not be made.
         match installed {
             Err(error) if error.code == Code::Install => {
                 let version = file.app.version_name.as_deref().unwrap_or_default();
                 let there = self
-                    .run(Code::Install, |c| {
+                    .run(&[], Code::Install, |c| {
                         c.arg("--list");
                     })?
                     .lines()
@@ -113,7 +124,7 @@ impl Engine for ApkStarter {
 
     /// The command runs as long as the app does, so it is left running.
     fn launch(&self, package: &str, link: Option<&str>) -> Result<()> {
-        let mut command = self.command();
+        let mut command = self.command(&[]);
         if let Some(link) = link {
             command.args(["--uri", link]);
         }
@@ -143,14 +154,30 @@ impl Engine for ApkStarter {
     }
 
     fn uninstall(&self, package: &str) -> Result<()> {
-        self.run(Code::General, |c| {
+        self.run(&[], Code::General, |c| {
             c.args(["--remove", package]);
         })
         .map(drop)
     }
 
+    /// A native build writes its own entry, as does an installation in APK
+    /// Starter's window.
+    fn menu_entry(&self, package: &str) -> Option<MenuEntry> {
+        let id = format!("{FLATPAK}.{package}");
+        let home = std::env::home_dir()?;
+        let exported = home.join(".local/share/applications");
+        if !self.flatpak || exported.join(format!("{id}.desktop")).exists() {
+            return None;
+        }
+        let icon = home.join(format!(".var/app/{FLATPAK}/data/apps/{package}.png"));
+        Some(MenuEntry {
+            icon: icon.is_file().then_some(icon),
+            window_class: id,
+        })
+    }
+
     fn installed(&self) -> Result<Vec<Installed>> {
-        let list = self.run(Code::General, |c| {
+        let list = self.run(&[], Code::General, |c| {
             c.arg("--list");
         })?;
         Ok(parse_list(&list))

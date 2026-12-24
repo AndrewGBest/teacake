@@ -26,6 +26,7 @@ app.
 - Installs a file the first time you open it. After that a double-click only
   starts the app, and a newer file updates it.
 - Starts Droidloom when an app needs it.
+- Puts each app into the desktop's menu, without asking.
 - Says in plain words why an app cannot run, such as code for 32-bit
   processors only.
 

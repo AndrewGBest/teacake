@@ -33,6 +33,13 @@ pub struct Installed {
     pub label: String,
 }
 
+/// What the desktop's menu needs to know about an installed app.
+pub struct MenuEntry {
+    pub icon: Option<PathBuf>,
+    /// How the desktop recognises the app's windows.
+    pub window_class: String,
+}
+
 pub trait Engine {
     /// Installs or updates the app.
     fn install(&self, file: &AppFile) -> Result<()>;
@@ -40,6 +47,11 @@ pub trait Engine {
     fn launch(&self, package: &str, link: Option<&str>) -> Result<()>;
     fn uninstall(&self, package: &str) -> Result<()>;
     fn installed(&self) -> Result<Vec<Installed>>;
+    /// The menu entry to make for an installed app; none when the engine
+    /// makes it.
+    fn menu_entry(&self, _package: &str) -> Option<MenuEntry> {
+        None
+    }
 }
 
 impl EngineId {

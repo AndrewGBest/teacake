@@ -172,6 +172,7 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
             check_package(package)?;
             let _lock = store.lock()?;
             let id = with_app(&store, package, *engine, |engine| engine.uninstall(package))?;
+            desktop::remove_entry(package);
             store.update(|records| {
                 if records
                     .get(package)
