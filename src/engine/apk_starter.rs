@@ -117,10 +117,15 @@ impl Engine for ApkStarter {
                 ),
             ));
         }
-        // Without the session bus: with it, the installation would wait until
-        // the user has confirmed a menu entry in a dialog. `menu_entry`
-        // stands in for that one.
-        let installed = self.run(&["--no-session-bus"], Code::Install, |c| {
+        // `menu_entry` stands in for the portal's entry, which the user would
+        // have to confirm in a dialog first. The official build can only be
+        // kept from that by having no session bus, and draws no icons then.
+        let quiet = if self.own {
+            "--env=APK_STARTER_MENU_ENTRIES=0"
+        } else {
+            "--no-session-bus"
+        };
+        let installed = self.run(&[quiet], Code::Install, |c| {
             c.arg("--install");
             for path in file.files_for(abis()) {
                 self.file(c, path);

@@ -76,6 +76,7 @@ pub fn open(
     installing: impl Fn(&App),
 ) -> Result<Opened> {
     engine::check_abis(file)?;
+    let launch = launch && file.app.has_window;
     let package = file.app.package.as_str();
     let _lock = store.lock()?;
     let records = store.records()?;

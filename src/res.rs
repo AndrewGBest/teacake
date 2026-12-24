@@ -18,6 +18,7 @@ const TYPE_REFERENCE: u8 = 0x01;
 const TYPE_STRING: u8 = 0x03;
 
 const ATTR_LABEL: u32 = 0x0101_0001;
+const ATTR_NAME: u32 = 0x0101_0003;
 const ATTR_VERSION_CODE: u32 = 0x0101_021b;
 const ATTR_VERSION_NAME: u32 = 0x0101_021c;
 const ATTR_VERSION_CODE_MAJOR: u32 = 0x0101_0576;
@@ -145,6 +146,8 @@ pub struct Manifest {
     pub label: Option<Text>,
     /// The base does not work without its other parts.
     pub split_required: bool,
+    /// It has a screen to start with. Add-ons for other apps have none.
+    pub has_start: bool,
 }
 
 struct Attribute {
@@ -187,7 +190,7 @@ pub fn manifest(data: &[u8]) -> Option<Manifest> {
             CHUNK_START_ELEMENT => {
                 let (element, attributes) = start_element(&chunk, strings.as_ref()?, &ids)?;
                 read_element(&mut found, &element, &attributes);
-                if element == "application" {
+                if found.has_start {
                     break;
                 }
             }
@@ -244,6 +247,9 @@ fn read_element(found: &mut Manifest, element: &str, attributes: &[Attribute]) {
                 found.split_required |= a.value != 0;
             }
             ("application", Some(ATTR_LABEL), _) => found.label = a.text(),
+            ("action", Some(ATTR_NAME), _) => {
+                found.has_start |= a.text.as_deref() == Some("android.intent.action.MAIN");
+            }
             _ => {}
         }
     }

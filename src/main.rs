@@ -261,6 +261,7 @@ fn open(
     launch: bool,
 ) -> Result<(Value, String)> {
     let file = open::read(path, store)?;
+    let launch = launch && file.app.has_window;
     let progress = RefCell::new(None);
     let installing = |app: &App| {
         if cli.gui {
@@ -304,7 +305,11 @@ fn open(
     if let Some(progress) = progress.take() {
         match &opened {
             Ok(_) if launch => progress.close(),
-            Ok(opened) => progress.done(&format!("{} is installed", opened.app.label)),
+            Ok(opened) => progress.done(&format!(
+                "{} is installed{}",
+                opened.app.label,
+                add_on(&opened.app)
+            )),
             Err(_) => progress.done(&format!("{} did not open", file.app.label)),
         }
     }
@@ -315,9 +320,10 @@ fn open(
         (false, _) => "Started",
     };
     let text = format!(
-        "{action} {} with {}",
+        "{action} {} with {}{}",
         opened.app.label,
-        opened.engine.label()
+        opened.engine.label(),
+        add_on(&opened.app)
     );
     Ok((json!(opened), text))
 }
@@ -330,6 +336,9 @@ fn with_app(
     action: impl FnOnce(&dyn engine::Engine) -> Result<()>,
 ) -> Result<EngineId> {
     let records = store.records()?;
+    // Where the app is counts here; a choice decides only where a file opens.
+    let there = records.get(package).map(|record| record.engine);
+    let asked = asked.or(there.filter(|id| id.find().is_some()));
     let mut engines = open::candidates(package, asked, &store.config()?, &records, EngineId::find)?;
     // Several are left only when the app was not installed through here.
     let at = if engines.len() == 1 {
@@ -348,6 +357,14 @@ fn with_app(
     let (id, engine) = engines.swap_remove(at);
     action(engine.as_ref())?;
     Ok(id)
+}
+
+fn add_on(app: &App) -> &'static str {
+    if app.has_window {
+        ""
+    } else {
+        ". It adds to other apps and has no window of its own"
+    }
 }
 
 fn check_package(package: &str) -> Result<()> {

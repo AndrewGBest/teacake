@@ -318,6 +318,20 @@ fn an_app_that_closes_at_once_moves_to_the_other_engine() {
 }
 
 #[test]
+fn an_add_on_is_only_installed() {
+    let computer = droidloom();
+    let (status, answer) = computer.json(&["open", &fixture("add-on.apk")]);
+    assert_eq!(
+        (status, &answer["data"]["has_window"]),
+        (0, &false.into()),
+        "{answer}"
+    );
+    let calls = computer.calls();
+    assert!(calls.iter().any(|call| call.contains("install")));
+    assert!(!calls.iter().any(|call| call.contains("launch")));
+}
+
+#[test]
 fn a_missing_menu_entry_is_no_failure() {
     let computer = Computer::new(&[("apk-starter", APK_STARTER)]);
     fs::write(computer.path("no-menu"), "").unwrap();

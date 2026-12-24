@@ -33,9 +33,11 @@ not when it ends. The first start of an engine can take minutes.
 
     {"package": "org.videolan.vlc", "label": "VLC", "version_name": "3.7.2",
      "version_code": 13070200, "abis": ["x86_64"], "parts": 1,
-     "has_game_data": false, "engine": "droidloom", "installed": true}
+     "has_game_data": false, "has_window": true, "engine": "droidloom", "installed": true}
 
-`installed` is false when the app was there and only started.
+`installed` is false when the app was there and only started. An app without a
+window of its own (`has_window`), such as an add-on for another app, is only
+installed.
 
 **`info FILE`** has the same fields without `engine` and `installed`, and adds
 `compatible`: whether this computer can run the app's code.

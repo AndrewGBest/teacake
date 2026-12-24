@@ -39,6 +39,10 @@ base hello.apk 26 && sign "$work/hello.apk"
 # Android 16 and later read shorter tables
 base compact.apk 36 --enable-sparse-encoding --enable-compact-entries && sign "$work/compact.apk"
 base arm32.apk 26 && library arm32.apk armeabi-v7a && sign "$work/arm32.apk"
+# without a window to start
+sed '/<intent-filter>/,/<\/intent-filter>/d;s/@MIN_SDK@/26/' src/base/AndroidManifest.xml >"$work/AndroidManifest.xml"
+"$tools/aapt2" link -I "$platform" --manifest "$work/AndroidManifest.xml" -o "$work/add-on.apk" "$work/res.zip"
+(cd "$work" && zip -q add-on.apk classes.dex) && sign "$work/add-on.apk"
 split config.x86_64 x86_64
 split config.arm64_v8a arm64-v8a
 split config.fr
@@ -50,4 +54,4 @@ mkdir -p "$work/Android/obb/org.example.hello"
 echo "game data" >"$work/Android/obb/org.example.hello/main.7.org.example.hello.obb"
 echo '{"xapk_version": 2}' >"$work/manifest.json"
 (cd "$work" && zip -q -0 -r hello.xapk manifest.json base.apk Android)
-cp "$work"/hello.apk "$work"/compact.apk "$work"/arm32.apk "$work"/config.fr.apk "$work"/hello.apks "$work"/hello.xapk .
+cp "$work"/hello.apk "$work"/compact.apk "$work"/arm32.apk "$work"/add-on.apk "$work"/config.fr.apk "$work"/hello.apks "$work"/hello.xapk .

@@ -33,6 +33,8 @@ pub struct App {
     pub parts: usize,
     /// Extra game data (OBB) in the bundle.
     pub has_game_data: bool,
+    /// Whether it can be started. Add-ons for other apps cannot.
+    pub has_window: bool,
 }
 
 struct Part {
@@ -154,6 +156,7 @@ impl AppFile {
             abis: parts.iter().flat_map(|p| p.abis.iter().cloned()).collect(),
             parts: parts.len(),
             has_game_data: !game_data.is_empty(),
+            has_window: manifest.has_start,
             package: manifest.package,
         };
         Ok(Self {
