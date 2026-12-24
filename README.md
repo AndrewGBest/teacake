@@ -53,7 +53,7 @@ official one if a release has none. For Droidloom, run
 
 ## Commands
 
-    teacake open app.apk                      install if needed, then start
+    teacake app.apk                           install if needed, then start
     teacake launch org.videolan.vlc           start an installed app
     teacake list                              apps in every engine
     teacake info app.apk                      what is in a file

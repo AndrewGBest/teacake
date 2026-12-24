@@ -10,7 +10,12 @@ mod open;
 mod res;
 mod store;
 
-use std::{cell::RefCell, path::PathBuf, process::ExitCode};
+use std::{
+    cell::RefCell,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -98,7 +103,7 @@ fn parse_choice(text: &str) -> std::result::Result<Choice, String> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(with_open(std::env::args_os().collect()));
     match run(&cli) {
         Ok((data, text)) => {
             if cli.json {
@@ -120,6 +125,20 @@ fn main() -> ExitCode {
             ExitCode::from(error.code.exit())
         }
     }
+}
+
+/// `teacake app.apk` means `teacake open app.apk`.
+fn with_open(mut arguments: Vec<OsString>) -> Vec<OsString> {
+    let is_app = |argument: &OsString| {
+        let path = Path::new(argument);
+        let extension = path.extension().map(|e| e.to_ascii_lowercase());
+        extension.is_some_and(|e| ["apk", "apks", "xapk", "apkm"].iter().any(|app| e == *app))
+            && path.is_file()
+    };
+    if arguments.get(1).is_some_and(is_app) {
+        arguments.insert(1, "open".into());
+    }
+    arguments
 }
 
 /// Runs a command; its result as JSON and as text.

@@ -189,11 +189,22 @@ impl Engine for Droidloom {
     }
 
     fn uninstall(&self, package: &str) -> Result<()> {
-        self.adb()?
-            .run(Code::General, |c| {
-                c.args(["uninstall", package]);
-            })
-            .map(drop)
+        let removed = self.adb()?.run(Code::General, |c| {
+            c.args(["uninstall", package]);
+        });
+        match removed {
+            // Android calls an app that is not there an internal error.
+            Err(error) if error.message.contains("DELETE_FAILED_INTERNAL_ERROR") => {
+                Err(match self.installed() {
+                    Ok(apps) if apps.iter().all(|app| app.package != package) => Error::new(
+                        Code::NotInstalled,
+                        format!("{package} is not installed in Droidloom"),
+                    ),
+                    _ => error,
+                })
+            }
+            other => other.map(drop),
+        }
     }
 
     fn installed(&self) -> Result<Vec<Installed>> {

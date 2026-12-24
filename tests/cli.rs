@@ -32,6 +32,9 @@ echo '{"ok":true,"state":"running","message":"done"}'
 
 const ADB: &str = r#"#!/bin/sh
 echo "adb $*" >>"$HOME/calls"
+case "$*" in
+*absent*) echo "Failure [DELETE_FAILED_INTERNAL_ERROR]"; exit 1 ;;
+esac
 echo Success
 "#;
 
@@ -337,6 +340,22 @@ fn a_missing_menu_entry_is_no_failure() {
     fs::write(computer.path("no-menu"), "").unwrap();
     let (status, answer) = computer.json(&["open", &fixture("hello.apk")]);
     assert_eq!(status, 0, "{answer}");
+}
+
+#[test]
+fn open_can_be_left_out() {
+    let computer = droidloom();
+    assert!(computer.run(&[&fixture("hello.apk")]).status.success());
+    assert!(!computer.run(&["no-such.apk"]).status.success());
+}
+
+#[test]
+fn an_absent_app_cannot_be_removed() {
+    let computer = droidloom();
+    let (status, answer) =
+        computer.json(&["uninstall", "org.example.absent", "--engine", "droidloom"]);
+    assert_eq!(status, 9, "{answer}");
+    assert_eq!(answer["error"]["code"], "not_installed");
 }
 
 #[test]
