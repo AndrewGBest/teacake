@@ -1,0 +1,25 @@
+From ed0d9abb92cba69f2cbee8d67ee9f5c4e08cca16 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 11:05:25 +0000
+Subject: [PATCH] Android's ICU is for apps without their own
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ external/icu/art_standalone.cfg | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/external/icu/art_standalone.cfg b/external/icu/art_standalone.cfg
+index 832a3cee..b502f8d2 100644
+--- a/external/icu/art_standalone.cfg
++++ b/external/icu/art_standalone.cfg
+@@ -1,5 +1,6 @@
+ # The public native ICU libraries of Android (public.libraries.android.txt, from the i18n module): art's ICU4C,
+ # the version of android_icu4j (apps load libicuuc.so by name and look up the functions with ICU_VERSION's suffix)
+-libicuuc.so         libicuuc.so.76
+-libicui18n.so       libicui18n.so.76
+-libicu.so           libicu.so.76
++# "?": an app that ships its own ICU (Krita) gets that one, as on Android
++libicuuc.so         ?libicuuc.so.76
++libicui18n.so       ?libicui18n.so.76
++libicu.so           ?libicu.so.76

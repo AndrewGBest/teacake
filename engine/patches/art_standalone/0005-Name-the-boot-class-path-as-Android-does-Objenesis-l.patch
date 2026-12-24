@@ -1,0 +1,28 @@
+From 75e7f4cf0ecffb71f516b3155a35f51af2d1e6c7 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 10:59:31 +0000
+Subject: [PATCH] Name the boot class path as Android does, Objenesis looks for
+ core-oj.jar
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ art/runtime/native/dalvik_system_VMRuntime.cc | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/art/runtime/native/dalvik_system_VMRuntime.cc b/art/runtime/native/dalvik_system_VMRuntime.cc
+index 399813c6..20441882 100644
+--- a/art/runtime/native/dalvik_system_VMRuntime.cc
++++ b/art/runtime/native/dalvik_system_VMRuntime.cc
+@@ -226,6 +226,11 @@ static const char* DefaultToDot(const std::string& class_path) {
+ 
+ static jstring VMRuntime_bootClassPath(JNIEnv* env, jobject) {
+   std::string boot_class_path = android::base::Join(Runtime::Current()->GetBootClassPath(), ':');
++  // The names of a device: Objenesis (in Kryo, Mockito, ...) looks for "core-oj.jar" in the property
++  // java.boot.class.path to know this from Dalvik, where it creates objects in another way.
++  for (size_t i; (i = boot_class_path.find("-hostdex.jar")) != std::string::npos; ) {
++    boot_class_path.erase(i, strlen("-hostdex"));
++  }
+   return env->NewStringUTF(DefaultToDot(boot_class_path));
+ }
+ 

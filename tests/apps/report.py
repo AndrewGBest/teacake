@@ -19,6 +19,7 @@ KINDS = {
     "reading": "Reading",
     "learning": "Learning",
     "media": "Media",
+    "drawing": "Drawing and notes",
     "maps": "Maps",
     "browser": "Browsers",
     "Google services": "Apps that expect Google services",

@@ -1,0 +1,27 @@
+From ec0b1d0c9895db014b3d4cb81493c75bb351622d Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 10:49:10 +0000
+Subject: [PATCH] Tell a native container about its new size, React Native's
+ lists showed no rows
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/view/View.java | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 133fc3e..793b962 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3104,6 +3104,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		int oldH = bottom - top;
+ 		this.layouted = true;
+ 		setFrame(l, t, r, b);
++		/* a native container (ScrollView) has no layoutInternal() that would tell it; React Native's scroll views
++		 * show only the rows that are inside of the size they have heard of */
++		if (sizeChanged && this instanceof ViewGroup && gtkReady() && !native_hasAndroidLayout(widget))
++			onSizeChanged(r - l, b - t, oldW, oldH);
+ 		if (!gtkReady())                      // a view off the main thread is not shown: only the Java frame
+ 			;
+ 		else if (this.in_layout)              // check re-entrancy

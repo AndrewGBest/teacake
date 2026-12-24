@@ -12,7 +12,7 @@ steps = ["try SKIP", "try No thanks", "tap testclip", "moves"]
 name = "Wikipedia"
 package = "org.wikipedia"
 kind = "reading"
-steps = ["tap Skip", "wait 3", "try Get started|Accept", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
+steps = ["tap 97.5 96.5", "wait 2", "tap 97.5 96.5", "wait 2", "tap 97.5 96.5", "wait 2", "tap Skip", "wait 3", "tap Search", "wait 2", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
 
 [[app]]
 name = "NewPipe"
@@ -328,10 +328,148 @@ steps = ["try Start Messaging", "see Your Phone|phone number|Telegram"]
 name = "Forkgram"
 package = "org.forkgram.messenger"
 kind = "communication"
-steps = ["tap Start Messaging", "see phone number"]
+steps = ["see Telegram", "tap 50 86.8", "see phone number"]
 
 [[app]]
 name = "Wesnoth"
 package = "org.wesnoth.Wesnoth"
 kind = "game"
 steps = ["wait 10", "see Wesnoth|Download"]
+
+[[app]]
+name = "LocalSend"
+package = "org.localsend.localsend_app"
+kind = "tool"
+steps = ["tap Settings", "see Theme|Language"]
+
+[[app]]
+name = "Obtainium"
+package = "dev.imranr.obtainium.fdroid"
+kind = "tool"
+steps = ["tap Okay", "wait 2", "tap Okay", "wait 2", "tap Add", "see App Source URL|Source"]
+
+[[app]]
+name = "Saber"
+package = "com.adilhanney.saber"
+kind = "drawing"
+steps = ["see Welcome to Saber", "tap 96 91", "wait 2", "tap New note", "wait 5", "changes drag 35 40 60 60"]
+
+[[app]]
+name = "FluffyChat"
+package = "chat.fluffy.fluffychat"
+kind = "communication"
+steps = ["tap Sign in", "see server|matrix.org"]
+
+[[app]]
+name = "Lichess"
+package = "org.lichess.mobileV2"
+kind = "game"
+steps = ["see Sign in", "tap Learn", "see Coordinates|Coordinate training"]
+
+[[app]]
+name = "Joplin"
+package = "net.cozic.joplin"
+kind = "tool"
+steps = ["tap Welcome to Joplin", "see note-taking|Joplin is a free"]
+
+[[app]]
+name = "Moonlight"
+package = "com.limelight"
+kind = "game"
+steps = ["see Searching for", "tap 4.8 21.5", "see IP address|Add PC"]
+
+[[app]]
+name = "KDE Connect"
+package = "org.kde.kdeconnect_tp"
+kind = "tool"
+steps = ["tap Settings", "see Device name|Theme"]
+
+[[app]]
+name = "Tasks"
+package = "org.tasks"
+kind = "tool"
+steps = ["tap Continue without sync", "wait 4", "tap 95 92", "wait 2", "type Buy milk", "see Buy milk"]
+
+[[app]]
+name = "ConnectBot"
+package = "org.connectbot"
+kind = "tool"
+steps = ["tap Add host", "see Protocol|Username|Hostname"]
+
+[[app]]
+name = "LibreTube"
+package = "com.github.libretube"
+kind = "media"
+steps = ["tap 91.5 10", "wait 2", "type music", "see music"]
+
+[[app]]
+name = "GitNex"
+package = "org.mian.gitnex"
+kind = "tool"
+steps = ["tap Instance URL", "type codeberg.org", "see codeberg.org"]
+
+[[app]]
+name = "Baby Dots"
+package = "com.serwylo.babydots"
+kind = "game"
+steps = ["moves"]
+
+[[app]]
+name = "Dolphin"
+package = "org.dolphinemu.dolphinemu"
+kind = "game"
+steps = ["tap No", "wait 2", "tap Add Games|Add", "wait 2"]
+
+[[app]]
+name = "Lexica"
+package = "com.serwylo.lexica"
+kind = "game"
+steps = ["tap New Game", "wait 3", "changes drag 20 50 40 50"]
+
+[[app]]
+name = "Conversations"
+package = "eu.siacs.conversations"
+kind = "communication"
+steps = ["tap I already have an account", "see XMPP address|Password"]
+
+[[app]]
+name = "Mastodon"
+package = "org.joinmastodon.android"
+kind = "communication"
+steps = ["tap Learn more", "see Mastodon|server"]
+
+[[app]]
+name = "Phonograph Plus"
+package = "player.phonograph.plus"
+kind = "media"
+steps = ["tap 95.5 94", "wait 2", "see permission|Storage|Notification"]
+
+[[app]]
+name = "Auxio"
+package = "org.oxycblt.auxio"
+kind = "media"
+steps = ["tap Albums", "see Albums"]
+
+[[app]]
+name = "Vespucci"
+package = "de.blau.android"
+kind = "maps"
+steps = ["tap Skip", "wait 2", "see Zoom|imagery|Vespucci"]
+
+[[app]]
+name = "Fossify Calendar"
+package = "org.fossify.calendar"
+kind = "tool"
+steps = ["see December|January|Sun", "tap 95.5 92", "see Event|Task|Title"]
+
+[[app]]
+name = "Aurora Store"
+package = "com.aurora.store"
+kind = "tool"
+steps = ["tap Next", "see Permissions|Installer|External"]
+
+[[app]]
+name = "App Manager"
+package = "io.github.muntashirakon.AppManager"
+kind = "tool"
+steps = ["tap Close", "wait 4", "see App Manager|Settings"]

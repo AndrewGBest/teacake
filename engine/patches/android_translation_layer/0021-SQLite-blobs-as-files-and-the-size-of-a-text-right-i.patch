@@ -1,0 +1,135 @@
+From 5aa290d938771f4e22ddfb72e6ed76d572312abb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 11:01:13 +0000
+Subject: [PATCH] SQLite blobs as files, and the size of a text right inside of
+ a scroll view, Vespucci needs both
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android_database_SQLiteConnection.c       | 33 +++++++++++++++++++
+ ...android_database_sqlite_SQLiteConnection.h |  8 +++++
+ src/api-impl/android/view/View.java           | 20 ++++++++---
+ 3 files changed, 57 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/database/android_database_SQLiteConnection.c b/src/api-impl-jni/database/android_database_SQLiteConnection.c
+index 0aabb03..beeb8a6 100644
+--- a/src/api-impl-jni/database/android_database_SQLiteConnection.c
++++ b/src/api-impl-jni/database/android_database_SQLiteConnection.c
+@@ -21,11 +21,15 @@
+ ** Rewritten from C++ to C for Android Translation Layer:
+ */
+ 
++#define _GNU_SOURCE
+ #include <assert.h>
++#include <fcntl.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
+ 
+ #include <sqlite3.h>
+ #include <unicode/ucol.h>
+@@ -686,6 +690,35 @@ JNIEXPORT jstring JNICALL Java_android_database_sqlite_SQLiteConnection_nativeEx
+ 	return NULL;
+ }
+ 
++/* SQLiteStatement.simpleQueryForBlobFileDescriptor(): the blob in anonymous memory (AOSP: an ashmem region), which
++ * the receiver reads from the start and cannot change; -1 (null in Java) without a blob */
++JNIEXPORT jint JNICALL Java_android_database_sqlite_SQLiteConnection_nativeExecuteForBlobFileDescriptor(JNIEnv *env, jclass clazz, jlong connectionPtr, jlong statementPtr)
++{
++	struct SQLiteConnection *connection = _PTR(connectionPtr);
++	sqlite3_stmt *statement = _PTR(statementPtr);
++
++	int err = executeOneRowQuery(env, connection, statement);
++	if (err != SQLITE_ROW || sqlite3_column_count(statement) < 1)
++		return -1;
++	const char *blob = sqlite3_column_blob(statement, 0);
++	if (!blob)
++		return -1;
++	int length = sqlite3_column_bytes(statement, 0);
++	int fd = memfd_create("sqlite-blob", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++	if (fd < 0)
++		return -1;
++	for (int done = 0; done < length;) {
++		ssize_t written = pwrite(fd, blob + done, length - done, done);
++		if (written <= 0) {
++			close(fd);
++			return -1;
++		}
++		done += written;
++	}
++	fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW);
++	return fd;
++}
++
+ JNIEXPORT jint JNICALL Java_android_database_sqlite_SQLiteConnection_nativeExecuteForChangedRowCount(JNIEnv *env, jclass clazz, jlong connectionPtr, jlong statementPtr)
+ {
+ 	struct SQLiteConnection *connection = _PTR(connectionPtr);
+diff --git a/src/api-impl-jni/generated_headers/android_database_sqlite_SQLiteConnection.h b/src/api-impl-jni/generated_headers/android_database_sqlite_SQLiteConnection.h
+index d19d915..8404088 100644
+--- a/src/api-impl-jni/generated_headers/android_database_sqlite_SQLiteConnection.h
++++ b/src/api-impl-jni/generated_headers/android_database_sqlite_SQLiteConnection.h
+@@ -209,6 +209,14 @@ JNIEXPORT jstring JNICALL Java_android_database_sqlite_SQLiteConnection_nativeEx
+ JNIEXPORT jint JNICALL Java_android_database_sqlite_SQLiteConnection_nativeExecuteForBlobFileDescriptor
+   (JNIEnv *, jclass, jlong, jlong);
+ 
++/*
++ * Class:     android_database_sqlite_SQLiteConnection
++ * Method:    nativeExecuteForBlobFileDescriptor
++ * Signature: (JJ)I
++ */
++JNIEXPORT jint JNICALL Java_android_database_sqlite_SQLiteConnection_nativeExecuteForBlobFileDescriptor
++  (JNIEnv *, jclass, jlong, jlong);
++
+ /*
+  * Class:     android_database_sqlite_SQLiteConnection
+  * Method:    nativeExecuteForChangedRowCount
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 793b962..52e338d 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -62,6 +62,8 @@ import android.util.StateSet;
+ import android.util.TypedValue;
+ import android.view.WindowInsets;
+ import android.widget.Checkable;
++import android.widget.HorizontalScrollView;
++import android.widget.ScrollView;
+ import java.util.List;
+ import java.util.Collections;
+ import java.util.Arrays;
+@@ -3139,18 +3141,28 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	/* GTK sized a native view (TextView, Button, ...) that no ViewGroup lays out: the root of a PopupWindow,
+ 	 * a row of a Spinner's list, a button of ATL's AlertDialog. AOSP's ViewRootImpl measures and lays out such
+-	 * a root at the size of its window; here the size is GTK's, which View.layout() never hears of */
++	 * a root at the size of its window; here the size is GTK's, which View.layout() never hears of. The same goes
++	 * for a native view right inside of a ScrollView, whose child GTK places: at its margins, as FrameLayout does */
+ 	@Export
+ 	private void layoutNativeRoot(int width, int height) {
+-		if (parent instanceof ViewGroup || (getWidth() == width && getHeight() == height && (mPrivateFlags3 & PFLAG3_IS_LAID_OUT) != 0))
++		boolean inContainer = parent instanceof ViewGroup;
++		if (inContainer && !(parent instanceof ScrollView || parent instanceof HorizontalScrollView))
+ 			return;
++		if (getWidth() == width && getHeight() == height && (mPrivateFlags3 & PFLAG3_IS_LAID_OUT) != 0)
++			return;
++		int l = 0;
++		int t = 0;
++		if (inContainer && getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
++			l = ((ViewGroup.MarginLayoutParams)getLayoutParams()).leftMargin;
++			t = ((ViewGroup.MarginLayoutParams)getLayoutParams()).topMargin;
++		}
+ 		measure(width | MeasureSpec.EXACTLY, height | MeasureSpec.EXACTLY);
+ 		int oldW = getWidth();
+ 		int oldH = getHeight();
+-		boolean changed = setFrame(0, 0, width, height);
++		boolean changed = setFrame(l, t, l + width, t + height);
+ 		if (changed)
+ 			onSizeChanged(width, height, oldW, oldH);
+-		onLayout(changed, 0, 0, width, height);
++		onLayout(changed, l, t, l + width, t + height);
+ 		mPrivateFlags &= ~PFLAG_FORCE_LAYOUT;
+ 		mPrivateFlags3 |= PFLAG3_IS_LAID_OUT;
+ 	}

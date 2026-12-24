@@ -1,0 +1,38 @@
+From c4b770ca3d635749504132aa1ab0a87d55f19dff Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 11:05:25 +0000
+Subject: [PATCH] An app's own library before the system's of the same name
+ where the config says so, Krita ships ICU
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ linker/linker.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/linker/linker.c b/linker/linker.c
+index acefb1d..b9d353a 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -1889,7 +1889,20 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 
+ 	for(int i = 0; i < lib_override_map.len; i++) {
+ 		if(!strcmp(lib_override_map.overrides[i].from, name)) {
+-			name = lib_override_map.overrides[i].to;
++			const char *to = lib_override_map.overrides[i].to;
++			/* "?library": only for an app without its own library of that name, which comes first on Android.
++			 * Krita ships ICU, whose functions carry the number of its version */
++			if (*to == '?') {
++				char fullpath[512];
++				off_t file_offset, file_size;
++				int fd = apkenv_open_library(name, fullpath, &file_offset, &file_size);
++				if (fd >= 0) {
++					close(fd);
++					break;
++				}
++				to++;
++			}
++			name = to;
+ 			break;
+ 		}
+ 	}

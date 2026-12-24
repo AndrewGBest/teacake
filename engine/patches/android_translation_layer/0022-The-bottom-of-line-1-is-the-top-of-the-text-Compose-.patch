@@ -1,0 +1,28 @@
+From a4844cb6ac07e24e2897b3e5af9352bab7b94422 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 11:26:18 +0000
+Subject: [PATCH] The bottom of line -1 is the top of the text, Compose asks
+ for it in empty text fields
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/text/Layout.java | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index cc274ea..1cb88e2 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -867,7 +867,11 @@ public class Layout {
+ 		return paras != null && line >= 0 && line < lineCount ? lineExtras[line] : 0;
+ 	}
+ 
++	/* AOSP: getLineTop(line + 1), so for line -1 the top of the first line. Compose asks for it for an empty text
++	 * field, below whose last line it adds the line's own height */
+ 	public int getLineBottom(int line) {
++		if (line == -1)
++			return getLineTop(0);
+ 		if (line < 0 || line >= getLineCount())
+ 			throw new ArrayIndexOutOfBoundsException();
+ 		if (paras != null)

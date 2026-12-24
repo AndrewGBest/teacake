@@ -1,0 +1,56 @@
+From d1df04bf4334049e1d1e7c2d511b2d74e3583a42 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 11:37:01 +0000
+Subject: [PATCH] A thread dump does not wait for threads that block signals
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ system/core/libbacktrace/BacktraceCurrent.cpp | 26 +++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/system/core/libbacktrace/BacktraceCurrent.cpp b/system/core/libbacktrace/BacktraceCurrent.cpp
+index cc0380be..32580e6b 100644
+--- a/system/core/libbacktrace/BacktraceCurrent.cpp
++++ b/system/core/libbacktrace/BacktraceCurrent.cpp
+@@ -17,6 +17,7 @@
+ #define _GNU_SOURCE 1
+ #include <errno.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <sys/param.h>
+ #include <sys/ptrace.h>
+@@ -148,7 +149,32 @@ static void SignalHandler(int, siginfo_t*, void* sigcontext) {
+   }
+ }
+ 
++// Threads of host libraries (Mesa's, GLib's) block all signals: waiting for
++// one to answer takes the whole timeout, and there are many of them.
++static bool BlocksThreadSignal(pid_t tid) {
++  char path[64];
++  snprintf(path, sizeof(path), "/proc/self/task/%d/status", tid);
++  FILE* status = fopen(path, "re");
++  if (status == nullptr) {
++    return false;
++  }
++  char line[256];
++  unsigned long long blocked = 0;
++  while (fgets(line, sizeof(line), status) != nullptr) {
++    if (sscanf(line, "SigBlk: %llx", &blocked) == 1) {
++      break;
++    }
++  }
++  fclose(status);
++  return (blocked >> (THREAD_SIGNAL - 1)) & 1;
++}
++
+ bool BacktraceCurrent::UnwindThread(size_t num_ignore_frames) {
++  if (BlocksThreadSignal(Tid())) {
++    error_ = BACKTRACE_UNWIND_ERROR_THREAD_TIMEOUT;
++    return false;
++  }
++
+   // Prevent multiple threads trying to set the trigger action on different
+   // threads at the same time.
+   pthread_mutex_lock(&g_sigaction_mutex);

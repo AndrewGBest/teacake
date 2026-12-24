@@ -1,0 +1,98 @@
+From 7f206293214b48635546268ccc6c72efb7e2baaa Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 11:34:36 +0000
+Subject: [PATCH] Scroll views and text fields take touches through views that
+ lie over them and let them through, Telegram's start screen ignored clicks
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/widget/EditText.java   | 12 +++++++
+ src/api-impl/android/widget/ScrollView.java | 36 +++++++++++++++++++--
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 5918438..881a176 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -51,8 +51,20 @@ public class EditText extends TextView {
+ 	protected native void native_setHint(long widget, CharSequence s);
+ 	protected native CharSequence native_getHint(long widget); // gtk_entry_set_placeholder_text
+ 
++	/* whether the GtkText gets the touches of the current gesture; if a view that lets them through lies over it, it
++	 * does not (see Button.onTouchEvent()): then View.onTouchEvent() focuses and clicks */
++	private boolean touchOnGtkPath = true;
++
+ 	@Override
+ 	public boolean onTouchEvent(MotionEvent event) {
++		if (event.getActionMasked() == MotionEvent.ACTION_DOWN)
++			touchOnGtkPath = native_gtkEventReaches();
++		if (!touchOnGtkPath) {
++			if (event.getActionMasked() == MotionEvent.ACTION_UP)
++				requestFocus();
++			super.onTouchEvent(event);
++			return true;
++		}
+ 		return native_gtkEventPropagation();
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/ScrollView.java b/src/api-impl/android/widget/ScrollView.java
+index 4043a36..23ec16c 100644
+--- a/src/api-impl/android/widget/ScrollView.java
++++ b/src/api-impl/android/widget/ScrollView.java
+@@ -10,6 +10,7 @@ import android.view.FocusFinder;
+ import android.view.KeyEvent;
+ import android.view.MotionEvent;
+ import android.view.View;
++import android.view.ViewConfiguration;
+ import android.view.ViewGroup;
+ import com.android.internal.R;
+ 
+@@ -77,14 +78,45 @@ public class ScrollView extends FrameLayout {
+ 		super.scrollTo(x, y);
+ 	}
+ 
++	/* whether the GtkScrolledWindow gets the touches of the current gesture (decided at its ACTION_DOWN) */
++	private boolean touchOnGtkPath = true;
++	private boolean dragging;
++	private float lastY;
++
++	/* GTK scrolls and hands the touches on to the children when it delivers them; when another view lies over the
++	 * ScrollView in GTK's pick (a full-size overlay that does not consume the touch, as in Telegram), GTK never does,
++	 * so the touch is AOSP's: a drag beyond the touch slop is the ScrollView's, everything else the children's */
+ 	@Override
+ 	public boolean onInterceptTouchEvent(MotionEvent event) {
+-		return native_gtkEventPropagation();
++		if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
++			touchOnGtkPath = native_gtkEventReaches();
++			lastY = event.getY();
++			dragging = false;
++		}
++		if (touchOnGtkPath)
++			return native_gtkEventPropagation();
++		if (event.getActionMasked() == MotionEvent.ACTION_MOVE && getScrollRange() > 0 &&
++		    Math.abs(event.getY() - lastY) > ViewConfiguration.get(getContext()).getScaledTouchSlop()) {
++			lastY = event.getY();
++			dragging = true;
++		}
++		return dragging;
+ 	}
+ 
+ 	@Override
+ 	public boolean onTouchEvent(MotionEvent event) {
+-		return native_gtkEventPropagation();
++		if (touchOnGtkPath)
++			return native_gtkEventPropagation();
++		if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
++			if (!dragging && Math.abs(event.getY() - lastY) > ViewConfiguration.get(getContext()).getScaledTouchSlop())
++				dragging = true;
++			if (dragging) {
++				int dy = Math.round(lastY - event.getY());
++				smoothScrollBy(0, dy);
++				lastY -= dy;
++			}
++		}
++		return getChildCount() > 0;
+ 	}
+ 
+ 	/* the children's positions in Java do not follow the GTK scrolling: as with the touches

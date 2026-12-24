@@ -341,17 +341,24 @@ def use(app, shots, downloads, look):
 
 
 def engine_log(package):
-    """What the engine says about problems when the app starts once more."""
+    """What the engine says about problems when the app starts once more, its last
+    words, and what the main thread does if it is still running."""
     process = subprocess.Popen(
         ["flatpak", "run", ENGINE, package], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
     )
     try:
         text = process.communicate(timeout=30)[0]
     except subprocess.TimeoutExpired:
+        run("pkill", "-QUIT", "-f", "^android-translation-layer")
+        time.sleep(5)
         run("flatpak", "kill", ENGINE)
         text = process.communicate()[0]
-    lines = [line for line in text.splitlines() if re.search(r"bionic_linker|Exception|Error|FATAL|SIG[A-Z]|Caused|^\s+at ", line)]
-    return [f"LOG {line[:250]}" for line in lines[:60]]
+    text, _, threads = text.partition("reacting to signal 3")
+    lines = [line for line in text.splitlines() if "packed reloc" not in line]
+    problem = r"bionic_linker|Exception|Error|FATAL|SIG[A-Z]|Caused|^\s+at |#\d\d pc "
+    _, main, stack = threads.partition('"main"')
+    chosen = [line for line in lines if re.search(problem, line)][:60] + ["…"] + lines[-15:] + (main + stack).splitlines()[:40]
+    return [f"LOG {line[:250]}" for line in chosen]
 
 
 def main():
