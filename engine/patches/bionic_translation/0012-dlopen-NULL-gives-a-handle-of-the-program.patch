@@ -1,0 +1,29 @@
+From c6a1e7ec75b4d12b16f49fe5ab1a682198083e8e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 12:58:13 +0000
+Subject: [PATCH] dlopen(NULL) gives a handle of the program
+
+.NET's runtime does not start without one: osu! on ARM.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ linker/dlfcn.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/linker/dlfcn.c b/linker/dlfcn.c
+index 1a7a7af..90ac656 100644
+--- a/linker/dlfcn.c
++++ b/linker/dlfcn.c
+@@ -74,6 +74,11 @@ static void *do_dlopen(const char *filename, int flag)
+ {
+ //	verbose("%s (%d)", filename, flag);
+ 	soinfo *ret;
++	/* The program itself, whose handle finds what every library sees; .NET does not start without one. Here that is
++	 * the host's program, and dlsym() treats its handle like that of any host library. */
++	if (!filename)
++		return dlopen(NULL, flag & RTLD_NOW ? RTLD_NOW : RTLD_LAZY);
++
+ 	pthread_mutex_lock(&apkenv_dl_lock);
+ 	void *glibc_handle = NULL;
+ 	ret = apkenv_find_library(filename, true, flag, &glibc_handle); // flag only used for glibc dlopen

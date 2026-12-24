@@ -1,0 +1,2272 @@
+From 9a476c23b38e979c51bcfb3bbe84f4920a921b3f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 13:21:56 +0000
+Subject: [PATCH] Missing Android parts and wrong drawing found with random
+ apps
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../graphics/android_graphics_Path.c          |  63 +++---
+ src/api-impl-jni/text/android_text_Layout.c   |   5 +-
+ .../widgets/android_widget_Spinner.c          |  71 +++---
+ src/api-impl/android/app/Activity.java        |   6 +-
+ src/api-impl/android/app/Dialog.java          |   2 +-
+ .../android/app/SystemServiceRegistry.java    |  16 ++
+ .../app/admin/DeviceAdminReceiver.java        |  20 +-
+ .../android/app/usage/NetworkStats.java       |  81 ++++++-
+ .../app/usage/NetworkStatsManager.java        |  71 +++++-
+ src/api-impl/android/content/Context.java     |   9 +-
+ .../android/content/pm/LauncherApps.java      | 112 ++++++++++
+ src/api-impl/android/graphics/Path.java       |   7 +-
+ src/api-impl/android/sax/BadXmlException.java |  34 +++
+ src/api-impl/android/sax/Children.java        |  97 ++++++++
+ src/api-impl/android/sax/Element.java         | 202 +++++++++++++++++
+ src/api-impl/android/sax/ElementListener.java |  23 ++
+ .../android/sax/EndElementListener.java       |  28 +++
+ .../android/sax/EndTextElementListener.java   |  30 +++
+ src/api-impl/android/sax/RootElement.java     | 207 ++++++++++++++++++
+ .../android/sax/StartElementListener.java     |  32 +++
+ .../android/sax/TextElementListener.java      |  23 ++
+ .../security/keystore/KeyGenerator.java       |  71 ++++--
+ .../android/telecom/CallScreeningService.java | 114 ++++++++++
+ .../android/telecom/InCallService.java        | 147 +++++++++++++
+ .../android/telecom/VideoProfile.java         |  71 ++++++
+ .../android/util/MalformedJsonException.java  |   8 +-
+ src/api-impl/android/view/Window.java         |  12 +-
+ .../accessibility/AccessibilityManager.java   |  13 ++
+ src/api-impl/android/webkit/WebView.java      |   3 +-
+ src/api-impl/android/widget/Spinner.java      |  97 +++++++-
+ src/api-impl/meson.build                      |  13 ++
+ src/libandroid/egl.c                          |  12 +-
+ 32 files changed, 1568 insertions(+), 132 deletions(-)
+ create mode 100644 src/api-impl/android/sax/BadXmlException.java
+ create mode 100644 src/api-impl/android/sax/Children.java
+ create mode 100644 src/api-impl/android/sax/Element.java
+ create mode 100644 src/api-impl/android/sax/ElementListener.java
+ create mode 100644 src/api-impl/android/sax/EndElementListener.java
+ create mode 100644 src/api-impl/android/sax/EndTextElementListener.java
+ create mode 100644 src/api-impl/android/sax/RootElement.java
+ create mode 100644 src/api-impl/android/sax/StartElementListener.java
+ create mode 100644 src/api-impl/android/sax/TextElementListener.java
+ create mode 100644 src/api-impl/android/telecom/CallScreeningService.java
+ create mode 100644 src/api-impl/android/telecom/InCallService.java
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Path.c b/src/api-impl-jni/graphics/android_graphics_Path.c
+index 6974302..044c682 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Path.c
++++ b/src/api-impl-jni/graphics/android_graphics_Path.c
+@@ -56,42 +56,38 @@ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1line_1to(JNIEnv *env,
+ 	gsk_path_builder_line_to(_PTR(builder_ptr), x, y);
+ }
+ 
+-/* translated to gsk_path_builder_svg_arc_to, maybe there are more performant ways to implement this? */
+-void Java_android_graphics_Path_native_1arc_1to(JNIEnv *env, jclass this, jlong builder_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom,
+-                                                jfloat start_angle_deg, jfloat sweep_angle_deg, jboolean force_move_to)
++/* like SkPath::arcTo() conics of at most 90 degrees; gsk_path_builder_svg_arc_to() has to find the center again
++ * from the end points, which never ends for some small arcs, and gives nothing when both are the same point */
++JNIEXPORT void JNICALL Java_android_graphics_Path_native_1arc_1to(JNIEnv *env, jclass this, jlong builder_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom,
++                                                                  jfloat start_angle_deg, jfloat sweep_angle_deg, jboolean force_move_to)
+ {
+ 	GskPathBuilder *builder = _PTR(builder_ptr);
+ 
+-	/* compute ellipse center and radii */
+-	const graphene_point_t center = GRAPHENE_POINT_INIT((left + right) / 2.0,
+-	                                                    (top + bottom) / 2.0);
+-	const double rx = fabs(right - left) / 2.0;
+-	const double ry = fabs(bottom - top) / 2.0;
+-
+-	/* compute points on the ellipse from angles */
+-	const double start_angle = DEG2RAD(start_angle_deg);
+-	const double end_angle = DEG2RAD(start_angle_deg + sweep_angle_deg);
+-
+-	graphene_point_t p1;
+-	graphene_point_t p2;
+-	graphene_point_init(&p1,
+-	                    center.x + rx * cos(start_angle),
+-	                    center.y + ry * sin(start_angle));
+-	graphene_point_init(&p2,
+-	                    center.x + rx * cos(end_angle),
+-	                    center.y + ry * sin(end_angle));
+-
+-	/* handle force_move_to */
+-	if (force_move_to)
+-		gsk_path_builder_move_to(builder, p1.x, p1.y);
+-	else if (!graphene_point_equal(gsk_path_builder_get_current_point(builder), &p1))
+-		gsk_path_builder_line_to(builder, p1.x, p1.y);
++	if (!(right >= left && bottom >= top) || !isfinite(left + top + right + bottom) || !isfinite(start_angle_deg) || !isfinite(sweep_angle_deg))
++		return;
+ 
+-	/* compute flags */
+-	const gboolean large_arc_flag = (fabs(sweep_angle_deg) >= 180.0);
+-	const gboolean sweep_flag = (sweep_angle_deg > 0.0);
++	const double x = (left + right) / 2.0;
++	const double y = (top + bottom) / 2.0;
++	const double rx = (right - left) / 2.0;
++	const double ry = (bottom - top) / 2.0;
++	double angle = DEG2RAD(start_angle_deg);
++	const double sweep = DEG2RAD(fmod(sweep_angle_deg, 360.0));
++
++	const graphene_point_t start = GRAPHENE_POINT_INIT(x + rx * cos(angle), y + ry * sin(angle));
++	if (force_move_to)
++		gsk_path_builder_move_to(builder, start.x, start.y);
++	else if (!graphene_point_near(gsk_path_builder_get_current_point(builder), &start, 1.0 / (1 << 12)))
++		gsk_path_builder_line_to(builder, start.x, start.y);
+ 
+-	gsk_path_builder_svg_arc_to(builder, rx, ry, 0.0, large_arc_flag, sweep_flag, p2.x, p2.y);
++	const int parts = ceil(fabs(sweep) / G_PI_2 - 1e-6);
++	const double half = parts ? sweep / parts / 2 : 0;
++	const double weight = cos(half);
++	for (int i = 0; i < parts; i++) {
++		const double end = angle + 2 * half;
++		gsk_path_builder_conic_to(builder, x + rx * cos(angle + half) / weight, y + ry * sin(angle + half) / weight,
++		                          x + rx * cos(end), y + ry * sin(end), weight);
++		angle = end;
++	}
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1cubic_1to(JNIEnv *env, jclass this, jlong builder_ptr, jfloat x1, jfloat y1, jfloat x2, jfloat y2, jfloat x3, jfloat y3)
+@@ -185,6 +181,11 @@ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1add_1path(JNIEnv *env,
+ 	}
+ }
+ 
++JNIEXPORT jboolean JNICALL Java_android_graphics_Path_native_1is_1empty(JNIEnv *env, jclass this, jlong path_ptr)
++{
++	return gsk_path_is_empty(_PTR(path_ptr));
++}
++
+ JNIEXPORT jlong JNICALL Java_android_graphics_Path_native_1transform(JNIEnv *env, jclass this, jlong path_ptr, jlong matrix_ptr)
+ {
+ 	GskPath *path = _PTR(path_ptr);
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 1e4cc4a..ebd975d 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -65,13 +65,14 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1add_1attribute(JNIEnv *e
+ 		case 1: // RelativeSizeSpan
+ 			attr = pango_attr_scale_new(value);
+ 			break;
++		/* Pango takes the alpha 0 for "not set" and draws the color opaque */
+ 		case 2: // ForegroundColorSpan
+ 			attr = pango_attr_foreground_new(color_channel(color, 16), color_channel(color, 8), color_channel(color, 0));
+-			alpha = pango_attr_foreground_alpha_new(color_channel(color, 24));
++			alpha = pango_attr_foreground_alpha_new(MAX(1, color_channel(color, 24)));
+ 			break;
+ 		case 3: // BackgroundColorSpan
+ 			attr = pango_attr_background_new(color_channel(color, 16), color_channel(color, 8), color_channel(color, 0));
+-			alpha = pango_attr_background_alpha_new(color_channel(color, 24));
++			alpha = pango_attr_background_alpha_new(MAX(1, color_channel(color, 24)));
+ 			break;
+ 		case 4: // StyleSpan BOLD
+ 			attr = pango_attr_weight_new(PANGO_WEIGHT_BOLD);
+diff --git a/src/api-impl-jni/widgets/android_widget_Spinner.c b/src/api-impl-jni/widgets/android_widget_Spinner.c
+index 4340afc..04b03ab 100644
+--- a/src/api-impl-jni/widgets/android_widget_Spinner.c
++++ b/src/api-impl-jni/widgets/android_widget_Spinner.c
+@@ -64,6 +64,40 @@ static void bind_listitem_cb(GtkListItemFactory *factory, GtkListItem *list_item
+ 	(*env)->DeleteLocalRef(env, this);
+ }
+ 
++/* the item in the button is the spinner's selected view, in the list of the popup are the adapter's drop-down views */
++static void bind_button_item_cb(GtkListItemFactory *factory, GtkListItem *list_item, WrapperWidget *spinner)
++{
++	JNIEnv *env = get_jni_env();
++	jobject this = (*env)->NewLocalRef(env, spinner->jobj);
++	if (!this)
++		return;
++
++	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_list_item_get_child(list_item));
++	RangeListModel *model = RANGE_LIST_ITEM(gtk_list_item_get_item(list_item))->model;
++	jobject view = (*env)->CallObjectMethod(env, this, _METHOD(_CLASS(this), "bindSelectedView", "(Landroid/widget/SpinnerAdapter;ILandroid/view/View;)Landroid/view/View;"),
++	                                        model->adapter, gtk_list_item_get_position(list_item), wrapper ? wrapper->jobj : NULL);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionDescribe(env);
++	if (view)
++		gtk_list_item_set_child(list_item, gtk_widget_get_parent(GTK_WIDGET(_PTR(_GET_LONG_FIELD(_REF(view), "widget")))));
++	(*env)->DeleteLocalRef(env, this);
++}
++
++static void on_selected_changed(GtkDropDown *dropdown, GParamSpec *pspec, WrapperWidget *spinner)
++{
++	JNIEnv *env = get_jni_env();
++	guint index = gtk_drop_down_get_selected(dropdown);
++	if (index == GTK_INVALID_LIST_POSITION)
++		return;
++	jobject this = (*env)->NewLocalRef(env, spinner->jobj);
++	if (!this)
++		return;
++	(*env)->CallVoidMethod(env, this, _METHOD(_CLASS(this), "onItemChosen", "(I)V"), index);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionDescribe(env);
++	(*env)->DeleteLocalRef(env, this);
++}
++
+ /* the list in the drop-down's popup */
+ static GtkWidget *find_list_view(GtkWidget *widget)
+ {
+@@ -80,11 +114,17 @@ static GtkWidget *find_list_view(GtkWidget *widget)
+ JNIEXPORT jlong JNICALL Java_android_widget_Spinner_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	WrapperWidget *wrapper = g_object_ref_sink(WRAPPER_WIDGET(wrapper_widget_new()));
+-	GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
+-	g_signal_connect(factory, "bind", G_CALLBACK(bind_listitem_cb), wrapper);
++	GtkListItemFactory *button_factory = gtk_signal_list_item_factory_new();
++	g_signal_connect(button_factory, "bind", G_CALLBACK(bind_button_item_cb), wrapper);
++	GtkListItemFactory *list_factory = gtk_signal_list_item_factory_new();
++	g_signal_connect(list_factory, "bind", G_CALLBACK(bind_listitem_cb), wrapper);
+ 	RangeListModel *model = g_object_new(range_list_model_get_type(), NULL);
+ 	GtkWidget *dropdown = gtk_drop_down_new(G_LIST_MODEL(model), NULL);
+-	gtk_drop_down_set_factory(GTK_DROP_DOWN(dropdown), factory);
++	gtk_drop_down_set_factory(GTK_DROP_DOWN(dropdown), button_factory);
++	gtk_drop_down_set_list_factory(GTK_DROP_DOWN(dropdown), list_factory);
++	g_object_unref(button_factory);
++	g_object_unref(list_factory);
++	g_signal_connect(dropdown, "notify::selected", G_CALLBACK(on_selected_changed), wrapper);
+ 	model->list_view = dropdown;
+ 	model->jobject = _WEAK_REF(this);
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), dropdown);
+@@ -111,30 +151,9 @@ JNIEXPORT void JNICALL Java_android_widget_Spinner_native_1setAdapter(JNIEnv *en
+ 	g_list_model_items_changed(G_LIST_MODEL(model), 0, old_n_items, model->n_items);
+ }
+ 
+-static void on_selected_changed(GtkDropDown *dropdown, GParamSpec *pspec, jobject listener)
+-{
+-	JNIEnv *env = get_jni_env();
+-	int index = gtk_drop_down_get_selected(dropdown);
+-	gpointer selected = gtk_drop_down_get_selected_item(dropdown);
+-	if (!selected)
+-		return;
+-	RangeListModel *model = RANGE_LIST_ITEM(selected)->model;
+-	/* the listener asks the spinner for its selection (getSelectedItem()), which only knows what Java set */
+-	jobject spinner = (*env)->NewLocalRef(env, model->jobject);
+-	if (spinner) {
+-		(*env)->CallVoidMethod(env, spinner, _METHOD(_CLASS(spinner), "setNextSelectedPositionInt", "(I)V"), index);
+-		(*env)->CallVoidMethod(env, spinner, _METHOD(_CLASS(spinner), "setSelectedPositionInt", "(I)V"), index);
+-		if ((*env)->ExceptionCheck(env))
+-			(*env)->ExceptionDescribe(env);
+-		(*env)->DeleteLocalRef(env, spinner);
+-	}
+-	J__AdapterView__OnItemSelectedListener__onItemSelected(env, listener, model->jobject, NULL, index, (long)0);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_Spinner_native_1setOnItemSelectedListener(JNIEnv *env, jobject this, jobject listener)
++JNIEXPORT void JNICALL Java_android_widget_Spinner_native_1setSelection(JNIEnv *env, jobject this, jlong widget_ptr, jint position)
+ {
+-	GtkDropDown *dropdown = GTK_DROP_DOWN(_PTR(_GET_LONG_FIELD(this, "widget")));
+-	g_signal_connect(dropdown, "notify::selected", G_CALLBACK(on_selected_changed), _REF(listener));
++	gtk_drop_down_set_selected(GTK_DROP_DOWN(_PTR(widget_ptr)), position < 0 ? GTK_INVALID_LIST_POSITION : position);
+ }
+ 
+ /* the view's background is drawn by its WrapperWidget (the View natives work on the GtkDropDown, whose parent is
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 7d04784..7d38c0f 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -279,8 +279,6 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		super();
+ 	}
+ 
+-	public View root_view;
+-
+ 	public final Application getApplication() {
+ 		return (Application)getApplicationContext();
+ 	}
+@@ -493,9 +491,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	public void setContentView(int layoutResID) throws Exception {
+ 		Slog.i(TAG, "- setContentView - yay!");
+ 
+-		root_view = getLayoutInflater().inflate(layoutResID, null, false);
+-
+-		window.setContentView(root_view);
++		window.setContentView(layoutResID);
+ 		initWindowDecorActionBar();
+ 		onContentChanged();
+ 	}
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index a33d779..afb8679 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -145,7 +145,7 @@ public class Dialog implements Window.Callback, DialogInterface, KeyEvent.Callba
+ 	}
+ 
+ 	public void setContentView(int layoutResId) {
+-		setContentView(LayoutInflater.from(context).inflate(layoutResId, null));
++		getWindow().setContentView(layoutResId);
+ 	}
+ 
+ 	public void setContentView(View view, ViewGroup.LayoutParams lp) {
+diff --git a/src/api-impl/android/app/SystemServiceRegistry.java b/src/api-impl/android/app/SystemServiceRegistry.java
+index 29d2a29..56d6be0 100644
+--- a/src/api-impl/android/app/SystemServiceRegistry.java
++++ b/src/api-impl/android/app/SystemServiceRegistry.java
+@@ -26,6 +26,7 @@ import android.adservices.signals.ProtectedSignalsManager;
+ import android.adservices.topics.TopicsManager;
+ import android.app.admin.DevicePolicyManager;
+ import android.app.job.JobScheduler;
++import android.app.usage.NetworkStatsManager;
+ import android.app.usage.StorageStatsManager;
+ import android.app.usage.UsageStatsManager;
+ import android.appwidget.AppWidgetManager;
+@@ -61,6 +62,7 @@ import android.net.wifi.p2p.WifiP2pManager;
+ import android.nfc.NfcManager;
+ import android.os.BatteryManager;
+ import android.os.DropBoxManager;
++import android.os.HardwarePropertiesManager;
+ import android.os.PowerManager;
+ import android.os.UserManager;
+ import android.os.Vibrator;
+@@ -697,6 +699,20 @@ public final class SystemServiceRegistry {
+             public MediaMetricsManager createService(ContextImpl ctx) {
+                 return new MediaMetricsManager();
+             }});
++
++        registerService(Context.NETWORK_STATS_SERVICE, NetworkStatsManager.class,
++                new CachedServiceFetcher<NetworkStatsManager>() {
++            @Override
++            public NetworkStatsManager createService(ContextImpl ctx) {
++                return new NetworkStatsManager();
++            }});
++
++        registerService(Context.HARDWARE_PROPERTIES_SERVICE, HardwarePropertiesManager.class,
++                new CachedServiceFetcher<HardwarePropertiesManager>() {
++            @Override
++            public HardwarePropertiesManager createService(ContextImpl ctx) {
++                return new HardwarePropertiesManager(ctx);
++            }});
+     }
+ 
+     /** Returns an array of service objects, one per cached service fetcher. */
+diff --git a/src/api-impl/android/app/admin/DeviceAdminReceiver.java b/src/api-impl/android/app/admin/DeviceAdminReceiver.java
+index f21e11a..e81c42e 100644
+--- a/src/api-impl/android/app/admin/DeviceAdminReceiver.java
++++ b/src/api-impl/android/app/admin/DeviceAdminReceiver.java
+@@ -595,7 +595,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+      */
+     public void onEnabled(@NonNull Context context, @NonNull Intent intent) {
+         if (LOCAL_LOGV) {
+-            Log.v(TAG, getClass().getName() + ".onEnabled() on user " + context.getUserId());
++            Log.v(TAG, getClass().getName() + ".onEnabled() on user " + android.os.UserHandle.myUserId());
+         }
+     }
+ 
+@@ -614,7 +614,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+             @NonNull Intent intent) {
+         if (LOCAL_LOGV) {
+             Log.v(TAG, getClass().getName() + ".onDisableRequested() on user "
+-                    + context.getUserId());
++                    + android.os.UserHandle.myUserId());
+         }
+         return null;
+     }
+@@ -629,7 +629,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+      */
+     public void onDisabled(@NonNull Context context, @NonNull Intent intent) {
+         if (LOCAL_LOGV) {
+-            Log.v(TAG, getClass().getName() + ".onDisabled() on user " + context.getUserId());
++            Log.v(TAG, getClass().getName() + ".onDisabled() on user " + android.os.UserHandle.myUserId());
+         }
+     }
+ 
+@@ -807,7 +807,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+     public void onProfileProvisioningComplete(@NonNull Context context, @NonNull Intent intent) {
+         if (LOCAL_LOGV) {
+             Log.v(TAG, getClass().getName() + ".onProfileProvisioningComplete() on user "
+-                    + context.getUserId());
++                    + android.os.UserHandle.myUserId());
+         }
+     }
+ 
+@@ -994,7 +994,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+     public void onUserAdded(@NonNull Context context, @NonNull Intent intent,
+             @NonNull UserHandle addedUser) {
+         if (LOCAL_LOGV) {
+-            Log.v(TAG, getClass().getName() + ".onUserAdded() on user " + context.getUserId());
++            Log.v(TAG, getClass().getName() + ".onUserAdded() on user " + android.os.UserHandle.myUserId());
+         }
+     }
+ 
+@@ -1010,7 +1010,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+     public void onUserRemoved(@NonNull Context context, @NonNull Intent intent,
+             @NonNull UserHandle removedUser) {
+         if (LOCAL_LOGV) {
+-            Log.v(TAG, getClass().getName() + ".onUserRemoved() on user " + context.getUserId());
++            Log.v(TAG, getClass().getName() + ".onUserRemoved() on user " + android.os.UserHandle.myUserId());
+         }
+     }
+ 
+@@ -1026,7 +1026,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+     public void onUserStarted(@NonNull Context context, @NonNull Intent intent,
+             @NonNull UserHandle startedUser) {
+         if (LOCAL_LOGV) {
+-            Log.v(TAG, getClass().getName() + ".onUserStarted() on user " + context.getUserId());
++            Log.v(TAG, getClass().getName() + ".onUserStarted() on user " + android.os.UserHandle.myUserId());
+         }
+     }
+ 
+@@ -1042,7 +1042,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+     public void onUserStopped(@NonNull Context context, @NonNull Intent intent,
+             @NonNull UserHandle stoppedUser) {
+         if (LOCAL_LOGV) {
+-            Log.v(TAG, getClass().getName() + ".onUserStopped() on user " + context.getUserId());
++            Log.v(TAG, getClass().getName() + ".onUserStopped() on user " + android.os.UserHandle.myUserId());
+         }
+     }
+ 
+@@ -1058,7 +1058,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+     public void onUserSwitched(@NonNull Context context, @NonNull Intent intent,
+             @NonNull UserHandle switchedUser) {
+         if (LOCAL_LOGV) {
+-            Log.v(TAG, getClass().getName() + ".onUserSwitched() on user " + context.getUserId());
++            Log.v(TAG, getClass().getName() + ".onUserSwitched() on user " + android.os.UserHandle.myUserId());
+         }
+     }
+ 
+@@ -1175,7 +1175,7 @@ public class DeviceAdminReceiver extends BroadcastReceiver {
+         String action = intent.getAction();
+         if (LOCAL_LOGV) {
+             Log.v(TAG, getClass().getName() + ".onReceive(): received " + action + " on user "
+-                    + context.getUserId());
++                    + android.os.UserHandle.myUserId());
+         }
+ 
+         if (ACTION_PASSWORD_CHANGED.equals(action)) {
+diff --git a/src/api-impl/android/app/usage/NetworkStats.java b/src/api-impl/android/app/usage/NetworkStats.java
+index c0f3f8b..8d28f6c 100644
+--- a/src/api-impl/android/app/usage/NetworkStats.java
++++ b/src/api-impl/android/app/usage/NetworkStats.java
+@@ -8,23 +8,92 @@ public final class NetworkStats implements AutoCloseable {
+ 		public static final int STATE_DEFAULT = 0x1;
+ 		public static final int STATE_FOREGROUND = 0x2;
+ 
+-		private int mState;
+-		private long mRxBytes;
+-		private long mTxBytes;
++		public static final int UID_ALL = -1;
++		public static final int UID_REMOVED = -4;
++		public static final int UID_TETHERING = -5;
++
++		public static final int METERED_ALL = -1;
++		public static final int METERED_NO = 0x1;
++		public static final int METERED_YES = 0x2;
++
++		public static final int ROAMING_ALL = -1;
++		public static final int ROAMING_NO = 0x1;
++		public static final int ROAMING_YES = 0x2;
++
++		public static final int DEFAULT_NETWORK_ALL = -1;
++		public static final int DEFAULT_NETWORK_NO = 0x1;
++		public static final int DEFAULT_NETWORK_YES = 0x2;
++
++		public static final int TAG_NONE = 0;
++
++		private int uid;
++		private int state;
++		private int metered;
++		private int roaming;
++		private int defaultNetworkStatus;
++		private long startTimeStamp;
++		private long endTimeStamp;
+ 
+ 		public Bucket() {
+ 		}
+ 
++		/* the summary of a whole device without any traffic */
++		Bucket(long startTimeStamp, long endTimeStamp) {
++			uid = UID_ALL;
++			state = STATE_ALL;
++			metered = METERED_ALL;
++			roaming = ROAMING_ALL;
++			defaultNetworkStatus = DEFAULT_NETWORK_ALL;
++			this.startTimeStamp = startTimeStamp;
++			this.endTimeStamp = endTimeStamp;
++		}
++
++		public int getUid() {
++			return uid;
++		}
++
++		public int getTag() {
++			return TAG_NONE;
++		}
++
+ 		public int getState() {
+-			return mState;
++			return state;
++		}
++
++		public int getMetered() {
++			return metered;
++		}
++
++		public int getRoaming() {
++			return roaming;
++		}
++
++		public int getDefaultNetworkStatus() {
++			return defaultNetworkStatus;
++		}
++
++		public long getStartTimeStamp() {
++			return startTimeStamp;
++		}
++
++		public long getEndTimeStamp() {
++			return endTimeStamp;
+ 		}
+ 
+ 		public long getRxBytes() {
+-			return mRxBytes;
++			return 0;
+ 		}
+ 
+ 		public long getTxBytes() {
+-			return mTxBytes;
++			return 0;
++		}
++
++		public long getRxPackets() {
++			return 0;
++		}
++
++		public long getTxPackets() {
++			return 0;
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/app/usage/NetworkStatsManager.java b/src/api-impl/android/app/usage/NetworkStatsManager.java
+index 3e44b70..c35c32e 100644
+--- a/src/api-impl/android/app/usage/NetworkStatsManager.java
++++ b/src/api-impl/android/app/usage/NetworkStatsManager.java
+@@ -1,18 +1,69 @@
+ package android.app.usage;
+ 
+ import android.net.ConnectivityManager;
++import android.os.Handler;
++import android.os.RemoteException;
+ 
+-/* AOSP NetworkStatsManager (modules/Connectivity framework-t). ATL has no INetworkStatsService and
+- * Context.NETWORK_STATS_SERVICE is not registered, so getSystemService() gives null and no instance arises. */
++/* AOSP asks the network statistics service, which counts the traffic of each app. Nothing counts it here, so every
++ * valid query has an empty answer and no threshold is ever reached. */
+ public class NetworkStatsManager {
+-	/* AOSP querySummary(): createTemplate() accepts TYPE_MOBILE and TYPE_WIFI and throws
+-	 * IllegalArgumentException otherwise, which querySummary() turns into null; a valid type
+-	 * yields a NetworkStats from the service, here one without entries */
+-	public NetworkStats querySummary(int networkType, String subscriberId, long startTime, long endTime)
+-	    throws SecurityException, android.os.RemoteException {
+-		if (networkType != ConnectivityManager.TYPE_MOBILE && networkType != ConnectivityManager.TYPE_WIFI) {
+-			return null;
+-		}
++	public static final int CALLBACK_LIMIT_REACHED = 0;
++	public static final int CALLBACK_RELEASED = 1;
++
++	/* AOSP createTemplate(): other types throw IllegalArgumentException, which the summary queries turn into null */
++	private static boolean isValidType(int networkType) {
++		return networkType == ConnectivityManager.TYPE_MOBILE || networkType == ConnectivityManager.TYPE_WIFI;
++	}
++
++	private static NetworkStats emptyDetails(int networkType) {
++		if (!isValidType(networkType))
++			throw new IllegalArgumentException("Cannot create template for network type " + networkType);
+ 		return new NetworkStats();
+ 	}
++
++	public NetworkStats.Bucket querySummaryForDevice(int networkType, String subscriberId, long startTime, long endTime)
++	    throws SecurityException, RemoteException {
++		return isValidType(networkType) ? new NetworkStats.Bucket(startTime, endTime) : null;
++	}
++
++	public NetworkStats.Bucket querySummaryForUser(int networkType, String subscriberId, long startTime, long endTime)
++	    throws SecurityException, RemoteException {
++		return isValidType(networkType) ? new NetworkStats.Bucket(startTime, endTime) : null;
++	}
++
++	public NetworkStats querySummary(int networkType, String subscriberId, long startTime, long endTime)
++	    throws SecurityException, RemoteException {
++		return isValidType(networkType) ? new NetworkStats() : null;
++	}
++
++	public NetworkStats queryDetails(int networkType, String subscriberId, long startTime, long endTime)
++	    throws SecurityException, RemoteException {
++		return isValidType(networkType) ? new NetworkStats() : null;
++	}
++
++	public NetworkStats queryDetailsForUid(int networkType, String subscriberId, long startTime, long endTime, int uid)
++	    throws SecurityException {
++		return emptyDetails(networkType);
++	}
++
++	public NetworkStats queryDetailsForUidTag(int networkType, String subscriberId, long startTime, long endTime, int uid,
++	                                          int tag) throws SecurityException {
++		return emptyDetails(networkType);
++	}
++
++	public NetworkStats queryDetailsForUidTagState(int networkType, String subscriberId, long startTime, long endTime,
++	                                               int uid, int tag, int state) throws SecurityException {
++		return emptyDetails(networkType);
++	}
++
++	public void registerUsageCallback(int networkType, String subscriberId, long thresholdBytes, UsageCallback callback) {}
++
++	public void registerUsageCallback(int networkType, String subscriberId, long thresholdBytes, UsageCallback callback,
++	                                  Handler handler) {}
++
++	public void unregisterUsageCallback(UsageCallback callback) {}
++
++	public abstract static class UsageCallback {
++		public abstract void onThresholdReached(int networkType, String subscriberId);
++	}
+ }
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index e8fd193..b3a8958 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -200,7 +200,8 @@ public abstract class Context {
+ 		provider.put("KeyStore.AndroidKeyStore", "android.security.keystore.AndroidKeyStore");
+ 		provider.put("KeyStore.AndroidCAStore", "android.security.keystore.AndroidCAStore");
+ 		provider.put("KeyGenerator.AES", "android.security.keystore.KeyGenerator$AES");
+-		provider.put("KeyGenerator.HmacSHA512", "android.security.keystore.KeyGenerator$HmacSHA512");
++		for (String hmac : new String[] {"HmacSHA1", "HmacSHA224", "HmacSHA256", "HmacSHA384", "HmacSHA512"})
++			provider.put("KeyGenerator." + hmac, "android.security.keystore.KeyGenerator$" + hmac);
+ 		provider.put("KeyPairGenerator.RSA", "android.security.keystore.AndroidKeyStoreKeyPairGeneratorSpi$RSA");
+ 		provider.put("KeyPairGenerator.EC", "android.security.keystore.AndroidKeyStoreKeyPairGeneratorSpi$EC");
+ 		Security.addProvider(provider);
+@@ -1616,6 +1617,12 @@ public abstract class Context {
+      */
+     public static final String EUICC_SERVICE = "euicc";
+ 
++    /** Use with getSystemService() to retrieve a {@link android.app.usage.NetworkStatsManager}. */
++    public static final String NETWORK_STATS_SERVICE = "netstats";
++
++    /** Use with getSystemService() to retrieve a {@link android.os.HardwarePropertiesManager}. */
++    public static final String HARDWARE_PROPERTIES_SERVICE = "hardware_properties";
++
+     /**
+      * Use with {@link #getSystemService(String)} to retrieve an
+      * {@link android.telephony.ims.ImsManager}.
+diff --git a/src/api-impl/android/content/pm/LauncherApps.java b/src/api-impl/android/content/pm/LauncherApps.java
+index def89a7..b1aa026 100644
+--- a/src/api-impl/android/content/pm/LauncherApps.java
++++ b/src/api-impl/android/content/pm/LauncherApps.java
+@@ -49,6 +49,12 @@ public class LauncherApps {
+         return profiles;
+     }
+ 
++    /* the only user is the full system user (UserManager.USER_TYPE_FULL_SYSTEM) */
++    @Nullable
++    public LauncherUserInfo getLauncherUserInfo(@NonNull UserHandle user) {
++        return isOwnUser(user) ? new LauncherUserInfo.Builder("android.os.usertype.full.SYSTEM", user.getIdentifier()).build() : null;
++    }
++
+     /* AOSP getActivityList(): the launcher activities (ACTION_MAIN, CATEGORY_LAUNCHER) of the package, or of all
+      * packages for null */
+     public List<LauncherActivityInfo> getActivityList(String packageName, UserHandle user) {
+@@ -144,6 +150,112 @@ public class LauncherApps {
+         return false;
+     }
+ 
++    /* AOSP: only the launcher that the user chose may see and start shortcuts, others get a SecurityException. An app
++     * here is never that launcher (hasShortcutHostPermission()), and there are none to show */
++    @Nullable
++    public List<ShortcutInfo> getShortcuts(@NonNull ShortcutQuery query, @NonNull UserHandle user) {
++        return Collections.emptyList();
++    }
++
++    public void pinShortcuts(@NonNull String packageName, @NonNull List<String> shortcutIds, @NonNull UserHandle user) {}
++
++    public void startShortcut(@NonNull String packageName, @NonNull String shortcutId, @Nullable Rect sourceBounds, @Nullable Bundle startActivityOptions, @NonNull UserHandle user) {
++        throw new android.content.ActivityNotFoundException("Shortcut could not be started");
++    }
++
++    public void startShortcut(@NonNull ShortcutInfo shortcut, @Nullable Rect sourceBounds, @Nullable Bundle startActivityOptions) {
++        startShortcut(shortcut.getPackage(), shortcut.getId(), sourceBounds, startActivityOptions, shortcut.getUserHandle());
++    }
++
++    @Nullable
++    public android.graphics.drawable.Drawable getShortcutIconDrawable(@NonNull ShortcutInfo shortcut, int density) {
++        return null;
++    }
++
++    @Nullable
++    public android.graphics.drawable.Drawable getShortcutBadgedIconDrawable(@NonNull ShortcutInfo shortcut, int density) {
++        return null;
++    }
++
++    /* AOSP: the request that a launcher is asked to confirm, null in any other intent */
++    @Nullable
++    public PinItemRequest getPinItemRequest(Intent intent) {
++        return null;
++    }
++
++    public static class ShortcutQuery {
++        public static final int FLAG_MATCH_DYNAMIC = 1 << 0;
++        public static final int FLAG_MATCH_PINNED = 1 << 1;
++        public static final int FLAG_KEY_FIELDS_ONLY = 1 << 2;
++        public static final int FLAG_MATCH_MANIFEST = 1 << 3;
++        public static final int FLAG_MATCH_CACHED = 1 << 4;
++        public static final int FLAG_MATCH_PINNED_BY_ANY_LAUNCHER = 1 << 10;
++        public static final int FLAG_GET_PERSONS_DATA = 1 << 11;
++
++        public ShortcutQuery setChangedSince(long changedSince) {
++            return this;
++        }
++
++        public ShortcutQuery setPackage(@Nullable String packageName) {
++            return this;
++        }
++
++        public ShortcutQuery setShortcutIds(@Nullable List<String> shortcutIds) {
++            return this;
++        }
++
++        public ShortcutQuery setLocusIds(@Nullable List<android.content.LocusId> locusIds) {
++            return this;
++        }
++
++        public ShortcutQuery setActivity(@Nullable ComponentName activity) {
++            return this;
++        }
++
++        public ShortcutQuery setQueryFlags(int queryFlags) {
++            return this;
++        }
++    }
++
++    /* ATL makes none, see getPinItemRequest() */
++    public static final class PinItemRequest {
++        public static final int REQUEST_TYPE_SHORTCUT = 1;
++        public static final int REQUEST_TYPE_APPWIDGET = 2;
++
++        private PinItemRequest() {}
++
++        public int getRequestType() {
++            return REQUEST_TYPE_SHORTCUT;
++        }
++
++        @Nullable
++        public ShortcutInfo getShortcutInfo() {
++            return null;
++        }
++
++        @Nullable
++        public android.appwidget.AppWidgetProviderInfo getAppWidgetProviderInfo(Context context) {
++            return null;
++        }
++
++        @Nullable
++        public Bundle getExtras() {
++            return null;
++        }
++
++        public boolean isValid() {
++            return false;
++        }
++
++        public boolean accept(@Nullable Bundle options) {
++            return false;
++        }
++
++        public boolean accept() {
++            return false;
++        }
++    }
++
+     @NonNull
+     public List<PackageInstaller.SessionInfo> getAllPackageInstallerSessions() {
+         return Collections.emptyList();
+diff --git a/src/api-impl/android/graphics/Path.java b/src/api-impl/android/graphics/Path.java
+index 81f4acf..ab98563 100644
+--- a/src/api-impl/android/graphics/Path.java
++++ b/src/api-impl/android/graphics/Path.java
+@@ -109,7 +109,9 @@ public class Path {
+ 	}
+ 
+ 	public void arcTo(float left, float top, float right, float bottom, float startAngle, float sweepAngle, boolean forceMoveTo) {
+-		native_arc_to(getBuilder(), left, top, right, bottom, startAngle, sweepAngle, forceMoveTo);
++		/* SkPath::arcTo(): the first arc of a path starts it, there is no line to it */
++		boolean first = path != 0 ? native_is_empty(path) : builder == 0;
++		native_arc_to(getBuilder(), left, top, right, bottom, startAngle, sweepAngle, forceMoveTo || first);
+ 	}
+ 
+ 	public void cubicTo(float x1, float y1, float x2, float y2, float x3, float y3) {
+@@ -299,7 +301,7 @@ public class Path {
+ 	}
+ 
+ 	public boolean isEmpty() {
+-		return path == 0 && builder == 0;
++		return (path == 0 && builder == 0) || native_is_empty(getGskPath());
+ 	}
+ 
+ 	public void incReserve(int additionalPoints) {}
+@@ -443,6 +445,7 @@ public class Path {
+ 	private static native void native_close(long builder);
+ 	private static native void native_move_to(long builder, float x, float y);
+ 	private static native void native_line_to(long builder, float x, float y);
++	private static native boolean native_is_empty(long path);
+ 	private static native void native_cubic_to(long builder, float x1, float y1, float x2, float y2, float x3, float y3);
+ 	private static native void native_quad_to(long builder, float x1, float y1, float x2, float y2);
+ 	private static native void native_arc_to(long builder, float left, float top, float right, float bottom, float startAngle, float sweepAngle, boolean forceMoveTo);
+diff --git a/src/api-impl/android/sax/BadXmlException.java b/src/api-impl/android/sax/BadXmlException.java
+new file mode 100644
+index 0000000..1f320cb
+--- /dev/null
++++ b/src/api-impl/android/sax/BadXmlException.java
+@@ -0,0 +1,34 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.sax;
++
++import org.xml.sax.SAXParseException;
++import org.xml.sax.Locator;
++
++/**
++ * An XML parse exception which includes the line number in the message.
++ */
++class BadXmlException extends SAXParseException {
++
++	public BadXmlException(String message, Locator locator) {
++		super(message, locator);
++	}
++
++	public String getMessage() {
++		return "Line " + getLineNumber() + ": " + super.getMessage();
++	}
++}
+diff --git a/src/api-impl/android/sax/Children.java b/src/api-impl/android/sax/Children.java
+new file mode 100644
+index 0000000..3bb52b8
+--- /dev/null
++++ b/src/api-impl/android/sax/Children.java
+@@ -0,0 +1,97 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.sax;
++
++/**
++ * Contains element children. Using this class instead of HashMap results in
++ * measurably better performance.
++ */
++class Children {
++
++	Child[] children = new Child[16];
++
++	/**
++	 * Looks up a child by name and creates a new one if necessary.
++	 */
++	Element getOrCreate(Element parent, String uri, String localName) {
++		int hash = uri.hashCode() * 31 + localName.hashCode();
++		int index = hash & 15;
++
++		Child current = children[index];
++		if (current == null) {
++			// We have no children in this bucket yet.
++			current = new Child(parent, uri, localName, parent.depth + 1, hash);
++			children[index] = current;
++			return current;
++		} else {
++			// Search this bucket.
++			Child previous;
++			do {
++				if (current.hash == hash
++						&& current.uri.compareTo(uri) == 0
++						&& current.localName.compareTo(localName) == 0) {
++					// We already have a child with that name.
++					return current;
++				}
++
++				previous = current;
++				current = current.next;
++			} while (current != null);
++
++			// Add a new child to the bucket.
++			current = new Child(parent, uri, localName, parent.depth + 1, hash);
++			previous.next = current;
++			return current;         
++		}
++	}
++
++	/**
++	 * Looks up a child by name.
++	 */
++	Element get(String uri, String localName) {
++		int hash = uri.hashCode() * 31 + localName.hashCode();
++		int index = hash & 15;
++
++		Child current = children[index];
++		if (current == null) {
++			return null;
++		} else {
++			do {
++				if (current.hash == hash
++						&& current.uri.compareTo(uri) == 0
++						&& current.localName.compareTo(localName) == 0) {
++					return current;
++				}
++				current = current.next;
++			} while (current != null);
++
++			return null;
++		}
++	}
++
++	static class Child extends Element {
++
++		final int hash;
++		Child next;
++
++		Child(Element parent, String uri, String localName, int depth,
++				int hash) {
++			super(parent, uri, localName, depth);
++			this.hash = hash;
++		}
++	}
++}
+diff --git a/src/api-impl/android/sax/Element.java b/src/api-impl/android/sax/Element.java
+new file mode 100644
+index 0000000..10be1d7
+--- /dev/null
++++ b/src/api-impl/android/sax/Element.java
+@@ -0,0 +1,202 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.sax;
++
++import org.xml.sax.Locator;
++import org.xml.sax.SAXParseException;
++
++import java.util.ArrayList;
++
++/**
++ * An XML element. Provides access to child elements and hooks to listen
++ * for events related to this element.
++ *
++ * @see RootElement
++ */
++public class Element {
++
++	final String uri;
++	final String localName;
++	final int depth;
++	final Element parent;
++	
++	Children children;
++	ArrayList<Element> requiredChilden;
++
++	boolean visited;
++
++	StartElementListener startElementListener;
++	EndElementListener endElementListener;
++	EndTextElementListener endTextElementListener;
++
++	Element(Element parent, String uri, String localName, int depth) {
++		this.parent = parent;
++		this.uri = uri;
++		this.localName = localName;
++		this.depth = depth;
++	}
++
++	/**
++	 * Gets the child element with the given name. Uses an empty string as the
++	 * namespace.
++	 */
++	public Element getChild(String localName) {
++		return getChild("", localName);
++	}
++
++	/**
++	 * Gets the child element with the given name.
++	 */
++	public Element getChild(String uri, String localName) {
++		if (endTextElementListener != null) {
++			throw new IllegalStateException("This element already has an end"
++					+ " text element listener. It cannot have children.");
++		}
++
++		if (children == null) {
++			children = new Children();
++		}
++
++		return children.getOrCreate(this, uri, localName);
++	}
++
++	/**
++	 * Gets the child element with the given name. Uses an empty string as the
++	 * namespace. We will throw a {@link org.xml.sax.SAXException} at parsing
++	 * time if the specified child is missing. This helps you ensure that your
++	 * listeners are called.
++	 */
++	public Element requireChild(String localName) {
++		return requireChild("", localName);
++	}
++
++	/**
++	 * Gets the child element with the given name. We will throw a
++	 * {@link org.xml.sax.SAXException} at parsing time if the specified child
++	 * is missing. This helps you ensure that your listeners are called.
++	 */
++	public Element requireChild(String uri, String localName) {
++		Element child = getChild(uri, localName);
++
++		if (requiredChilden == null) {
++			requiredChilden = new ArrayList<Element>();
++			requiredChilden.add(child);
++		} else {
++			if (!requiredChilden.contains(child)) {
++				requiredChilden.add(child);
++			}
++		}
++
++		return child;
++	}
++		
++	/**
++	 * Sets start and end element listeners at the same time.
++	 */
++	public void setElementListener(ElementListener elementListener) {
++		setStartElementListener(elementListener);
++		setEndElementListener(elementListener);
++	}
++
++	/**
++	 * Sets start and end text element listeners at the same time.
++	 */
++	public void setTextElementListener(TextElementListener elementListener) {
++		setStartElementListener(elementListener);
++		setEndTextElementListener(elementListener);
++	}
++
++	/**
++	 * Sets a listener for the start of this element.
++	 */
++	public void setStartElementListener(
++			StartElementListener startElementListener) {
++		if (this.startElementListener != null) {
++			throw new IllegalStateException(
++					"Start element listener has already been set.");
++		}
++		this.startElementListener = startElementListener;
++	}
++
++	/**
++	 * Sets a listener for the end of this element.
++	 */
++	public void setEndElementListener(EndElementListener endElementListener) {
++		if (this.endElementListener != null) {
++			throw new IllegalStateException(
++					"End element listener has already been set.");
++		}
++		this.endElementListener = endElementListener;
++	}
++
++	/**
++	 * Sets a listener for the end of this text element.
++	 */
++	public void setEndTextElementListener(
++			EndTextElementListener endTextElementListener) {
++		if (this.endTextElementListener != null) {
++			throw new IllegalStateException(
++					"End text element listener has already been set.");
++		}
++
++		if (children != null) {
++			throw new IllegalStateException("This element already has children."
++					+ " It cannot have an end text element listener.");
++		}
++
++		this.endTextElementListener = endTextElementListener;
++	}
++
++	@Override
++	public String toString() {
++		return toString(uri, localName);
++	}
++
++	static String toString(String uri, String localName) {
++		return "'" + (uri.equals("") ? localName : uri + ":" + localName) + "'";
++	}
++
++	/**
++	 * Clears flags on required children.
++	 */
++	void resetRequiredChildren() {
++		ArrayList<Element> requiredChildren = this.requiredChilden;
++		if (requiredChildren != null) {
++			for (int i = requiredChildren.size() - 1; i >= 0; i--) {
++				requiredChildren.get(i).visited = false;
++			}
++		}
++	}
++
++	/**
++	 * Throws an exception if a required child was not present.
++	 */
++	void checkRequiredChildren(Locator locator) throws SAXParseException {
++		ArrayList<Element> requiredChildren = this.requiredChilden;
++		if (requiredChildren != null) {
++			for (int i = requiredChildren.size() - 1; i >= 0; i--) {
++				Element child = requiredChildren.get(i);
++				if (!child.visited) {
++					throw new BadXmlException(
++							"Element named " + this + " is missing required"
++									+ " child element named "
++									+ child + ".", locator);
++				}
++			}
++		}
++	}
++}
+diff --git a/src/api-impl/android/sax/ElementListener.java b/src/api-impl/android/sax/ElementListener.java
+new file mode 100644
+index 0000000..dc5d612
+--- /dev/null
++++ b/src/api-impl/android/sax/ElementListener.java
+@@ -0,0 +1,23 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.sax;
++
++/**
++ * Listens for the beginning and ending of elements.
++ */
++public interface ElementListener extends StartElementListener,
++		EndElementListener {}
+diff --git a/src/api-impl/android/sax/EndElementListener.java b/src/api-impl/android/sax/EndElementListener.java
+new file mode 100644
+index 0000000..082cc5a
+--- /dev/null
++++ b/src/api-impl/android/sax/EndElementListener.java
+@@ -0,0 +1,28 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.sax;
++
++/**
++ * Listens for the end of elements.
++ */
++public interface EndElementListener {
++
++	/**
++	 * Invoked at the end of an element.
++	 */
++	void end();
++}
+diff --git a/src/api-impl/android/sax/EndTextElementListener.java b/src/api-impl/android/sax/EndTextElementListener.java
+new file mode 100644
+index 0000000..9979129
+--- /dev/null
++++ b/src/api-impl/android/sax/EndTextElementListener.java
+@@ -0,0 +1,30 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.sax;
++
++/**
++ * Listens for the end of text elements.
++ */
++public interface EndTextElementListener {
++
++	/**
++	 * Invoked at the end of a text element with the body of the element.
++	 *
++	 * @param body of the element
++	 */
++	void end(String body);
++}
+diff --git a/src/api-impl/android/sax/RootElement.java b/src/api-impl/android/sax/RootElement.java
+new file mode 100644
+index 0000000..fb31b4d
+--- /dev/null
++++ b/src/api-impl/android/sax/RootElement.java
+@@ -0,0 +1,207 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.sax;
++
++import org.xml.sax.helpers.DefaultHandler;
++import org.xml.sax.Attributes;
++import org.xml.sax.SAXException;
++import org.xml.sax.ContentHandler;
++import org.xml.sax.Locator;
++
++/**
++ * The root XML element. The entry point for this API. Not safe for concurrent
++ * use.
++ *
++ * <p>For example, passing this XML:
++ *
++ * <pre>
++ * &lt;feed xmlns='http://www.w3.org/2005/Atom'>
++ *   &lt;entry>
++ *     &lt;id>bob&lt;/id>
++ *   &lt;/entry>
++ * &lt;/feed>
++ * </pre>
++ *
++ * to this code:
++ *
++ * <pre>
++ * static final String ATOM_NAMESPACE = "http://www.w3.org/2005/Atom";
++ *
++ * ...
++ * 
++ * RootElement root = new RootElement(ATOM_NAMESPACE, "feed");
++ * Element entry = root.getChild(ATOM_NAMESPACE, "entry");
++ * entry.getChild(ATOM_NAMESPACE, "id").setEndTextElementListener(
++ *   new EndTextElementListener() {
++ *     public void end(String body) {
++ *       System.out.println("Entry ID: " + body);
++ *     }
++ *   });
++ *
++ * XMLReader reader = ...;
++ * reader.setContentHandler(root.getContentHandler());
++ * reader.parse(...);
++ * </pre>
++ *
++ * would output:
++ *
++ * <pre>
++ * Entry ID: bob
++ * </pre>
++ */
++public class RootElement extends Element {
++
++	final Handler handler = new Handler();
++
++	/**
++	 * Constructs a new root element with the given name.
++	 *
++	 * @param uri the namespace
++	 * @param localName the local name
++	 */
++	public RootElement(String uri, String localName) {
++		super(null, uri, localName, 0);
++	}
++
++	/**
++	 * Constructs a new root element with the given name. Uses an empty string
++	 * as the namespace.
++	 *
++	 * @param localName the local name
++	 */
++	public RootElement(String localName) {
++		this("", localName);
++	}
++
++	/**
++	 * Gets the SAX {@code ContentHandler}. Pass this to your SAX parser.
++	 */
++	public ContentHandler getContentHandler() {
++		return this.handler;
++	}
++
++	class Handler extends DefaultHandler {
++
++		Locator locator;
++		int depth = -1;
++		Element current = null;
++		StringBuilder bodyBuilder = null;
++
++		@Override
++		public void setDocumentLocator(Locator locator) {
++			this.locator = locator;
++		}
++
++		@Override
++		public void startElement(String uri, String localName, String qName,
++				Attributes attributes) throws SAXException {
++			int depth = ++this.depth;
++
++			if (depth == 0) {
++				// This is the root element.
++				startRoot(uri, localName, attributes);
++				return;
++			}
++
++			// Prohibit mixed text and elements.
++			if (bodyBuilder != null) {
++				throw new BadXmlException("Encountered mixed content"
++						+ " within text element named " + current + ".",
++						locator);
++			}
++
++			// If we're one level below the current element.
++			if (depth == current.depth + 1) {
++				// Look for a child to push onto the stack.
++				Children children = current.children;
++				if (children != null) {
++					Element child = children.get(uri, localName);
++					if (child != null) {
++						start(child, attributes);
++					}
++				}
++			}
++		}
++
++		void startRoot(String uri, String localName, Attributes attributes)
++				throws SAXException {
++			Element root = RootElement.this;
++			if (root.uri.compareTo(uri) != 0
++					|| root.localName.compareTo(localName) != 0) {
++				throw new BadXmlException("Root element name does"
++						+ " not match. Expected: " + root + ", Got: "
++						+ Element.toString(uri, localName), locator);
++			}
++
++			start(root, attributes);
++		}
++
++		void start(Element e, Attributes attributes) {
++			// Push element onto the stack.
++			this.current = e;
++
++			if (e.startElementListener != null) {
++				e.startElementListener.start(attributes);
++			}
++
++			if (e.endTextElementListener != null) {
++				this.bodyBuilder = new StringBuilder();
++			}
++			
++			e.resetRequiredChildren();
++			e.visited = true;
++		}
++
++		@Override
++		public void characters(char[] buffer, int start, int length)
++				throws SAXException {
++			if (bodyBuilder != null) {
++				bodyBuilder.append(buffer, start, length);
++			}
++		}
++
++		@Override
++		public void endElement(String uri, String localName, String qName)
++				throws SAXException {
++			Element current = this.current;
++
++			// If we've ended the current element...
++			if (depth == current.depth) {
++				current.checkRequiredChildren(locator);
++
++				// Invoke end element listener.
++				if (current.endElementListener != null) {
++					current.endElementListener.end();
++				}
++
++				// Invoke end text element listener.
++				if (bodyBuilder != null) {
++					String body = bodyBuilder.toString();
++					bodyBuilder = null;
++
++					// We can assume that this listener is present.
++					current.endTextElementListener.end(body);
++				}
++
++				// Pop element off the stack.
++				this.current = current.parent;
++			}
++
++			depth--;
++		}
++	}
++}
+diff --git a/src/api-impl/android/sax/StartElementListener.java b/src/api-impl/android/sax/StartElementListener.java
+new file mode 100644
+index 0000000..aded2aa
+--- /dev/null
++++ b/src/api-impl/android/sax/StartElementListener.java
+@@ -0,0 +1,32 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.sax;
++
++import org.xml.sax.Attributes;
++
++/**
++ * Listens for the beginning of elements.
++ */
++public interface StartElementListener {
++
++	/**
++	 * Invoked at the beginning of an element.
++	 *
++	 * @param attributes from the element
++	 */
++	void start(Attributes attributes);
++}
+diff --git a/src/api-impl/android/sax/TextElementListener.java b/src/api-impl/android/sax/TextElementListener.java
+new file mode 100644
+index 0000000..b36ec7e
+--- /dev/null
++++ b/src/api-impl/android/sax/TextElementListener.java
+@@ -0,0 +1,23 @@
++/*
++ * Copyright (C) 2007 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.sax;
++
++/**
++ * Listens for the beginning and ending of text elements.
++ */
++public interface TextElementListener extends StartElementListener,
++		EndTextElementListener {}
+diff --git a/src/api-impl/android/security/keystore/KeyGenerator.java b/src/api-impl/android/security/keystore/KeyGenerator.java
+index 82ba81b..a7573a4 100644
+--- a/src/api-impl/android/security/keystore/KeyGenerator.java
++++ b/src/api-impl/android/security/keystore/KeyGenerator.java
+@@ -15,33 +15,60 @@ public abstract class KeyGenerator extends KeyGeneratorSpi {
+ 	protected javax.crypto.KeyGenerator keyGenerator;
+ 	protected AlgorithmParameterSpec params;
+ 
++	private final String algorithm;
++	private final int defaultKeySizeBits;
++
++	private KeyGenerator(String algorithm, int defaultKeySizeBits) {
++		this.algorithm = algorithm;
++		this.defaultKeySizeBits = defaultKeySizeBits;
++	}
++
+ 	public static class AES extends KeyGenerator {
+-		@Override
+-		protected void engineInit(AlgorithmParameterSpec params, SecureRandom random)
+-		    throws InvalidAlgorithmParameterException {
+-			try {
+-				keyGenerator = javax.crypto.KeyGenerator.getInstance("AES", "BC");
+-				this.params = params;
+-				keyGenerator.init(keySize(params, 128), random);
+-			} catch (NoSuchAlgorithmException | NoSuchProviderException e) {
+-				e.printStackTrace();
+-				throw new UnsupportedOperationException("Unimplemented method 'engineInit'");
+-			}
++		public AES() {
++			super("AES", 128);
++		}
++	}
++
++	public static class HmacSHA1 extends KeyGenerator {
++		public HmacSHA1() {
++			super("HmacSHA1", 160);
++		}
++	}
++
++	public static class HmacSHA224 extends KeyGenerator {
++		public HmacSHA224() {
++			super("HmacSHA224", 224);
++		}
++	}
++
++	public static class HmacSHA256 extends KeyGenerator {
++		public HmacSHA256() {
++			super("HmacSHA256", 256);
++		}
++	}
++
++	public static class HmacSHA384 extends KeyGenerator {
++		public HmacSHA384() {
++			super("HmacSHA384", 384);
+ 		}
+ 	}
+ 
+ 	public static class HmacSHA512 extends KeyGenerator {
+-		@Override
+-		protected void engineInit(AlgorithmParameterSpec params, SecureRandom random)
+-		    throws InvalidAlgorithmParameterException {
+-			try {
+-				keyGenerator = javax.crypto.KeyGenerator.getInstance("HmacSHA512", "BC");
+-				this.params = params;
+-				keyGenerator.init(keySize(params, 512), random);
+-			} catch (NoSuchAlgorithmException | NoSuchProviderException e) {
+-				e.printStackTrace();
+-				throw new UnsupportedOperationException("Unimplemented method 'engineInit'");
+-			}
++		public HmacSHA512() {
++			super("HmacSHA512", 512);
++		}
++	}
++
++	@Override
++	protected void engineInit(AlgorithmParameterSpec params, SecureRandom random)
++	    throws InvalidAlgorithmParameterException {
++		try {
++			keyGenerator = javax.crypto.KeyGenerator.getInstance(algorithm, "BC");
++			this.params = params;
++			keyGenerator.init(keySize(params, defaultKeySizeBits), random);
++		} catch (NoSuchAlgorithmException | NoSuchProviderException e) {
++			e.printStackTrace();
++			throw new UnsupportedOperationException("Unimplemented method 'engineInit'");
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/telecom/CallScreeningService.java b/src/api-impl/android/telecom/CallScreeningService.java
+new file mode 100644
+index 0000000..a9acfa5
+--- /dev/null
++++ b/src/api-impl/android/telecom/CallScreeningService.java
+@@ -0,0 +1,114 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ 
++ */
++
++package android.telecom;
++
++import android.annotation.NonNull;
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++
++/**
++ * Lets an app decide on incoming calls. ATL has no Telecom service (see {@link ConnectionService}), so nothing binds this
++ * service and no call is screened.
++ */
++public abstract class CallScreeningService extends Service {
++	public static final String SERVICE_INTERFACE = "android.telecom.CallScreeningService";
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		return null;
++	}
++
++	@Override
++	public boolean onUnbind(Intent intent) {
++		return false;
++	}
++
++	public abstract void onScreenCall(@NonNull Call.Details callDetails);
++
++	public final void respondToCall(@NonNull Call.Details callDetails, @NonNull CallResponse response) {}
++
++	public static class CallResponse {
++		private final Builder values;
++
++		private CallResponse(Builder values) {
++			if (!values.disallowCall && (values.rejectCall || values.skipCallLog || values.skipNotification))
++				throw new IllegalStateException("Invalid response state for allowed call.");
++			this.values = values;
++		}
++
++		public boolean getDisallowCall() {
++			return values.disallowCall;
++		}
++
++		public boolean getRejectCall() {
++			return values.rejectCall;
++		}
++
++		public boolean getSilenceCall() {
++			return values.silenceCall;
++		}
++
++		public boolean getSkipCallLog() {
++			return values.skipCallLog;
++		}
++
++		public boolean getSkipNotification() {
++			return values.skipNotification;
++		}
++
++		public static class Builder {
++			private boolean disallowCall, rejectCall, silenceCall, skipCallLog, skipNotification;
++
++			public Builder setDisallowCall(boolean shouldDisallowCall) {
++				disallowCall = shouldDisallowCall;
++				return this;
++			}
++
++			public Builder setRejectCall(boolean shouldRejectCall) {
++				rejectCall = shouldRejectCall;
++				return this;
++			}
++
++			public Builder setSilenceCall(boolean shouldSilenceCall) {
++				silenceCall = shouldSilenceCall;
++				return this;
++			}
++
++			public Builder setSkipCallLog(boolean shouldSkipCallLog) {
++				skipCallLog = shouldSkipCallLog;
++				return this;
++			}
++
++			public Builder setSkipNotification(boolean shouldSkipNotification) {
++				skipNotification = shouldSkipNotification;
++				return this;
++			}
++
++			public CallResponse build() {
++				Builder copy = new Builder();
++				copy.disallowCall = disallowCall;
++				copy.rejectCall = rejectCall;
++				copy.silenceCall = silenceCall;
++				copy.skipCallLog = skipCallLog;
++				copy.skipNotification = skipNotification;
++				return new CallResponse(copy);
++			}
++		}
++	}
++}
+diff --git a/src/api-impl/android/telecom/InCallService.java b/src/api-impl/android/telecom/InCallService.java
+new file mode 100644
+index 0000000..dae05f9
+--- /dev/null
++++ b/src/api-impl/android/telecom/InCallService.java
+@@ -0,0 +1,147 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ 
++ */
++
++package android.telecom;
++
++import android.annotation.NonNull;
++import android.app.Service;
++import android.bluetooth.BluetoothDevice;
++import android.content.Intent;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.OutcomeReceiver;
++import android.view.Surface;
++
++import java.util.Collections;
++import java.util.List;
++import java.util.concurrent.Executor;
++
++/**
++ * The screen of a phone app during a call. ATL has no Telecom service (see {@link ConnectionService}), so nothing
++ * binds this service and there never is a call: AOSP's class as it is before Telecom gives it a phone.
++ */
++public abstract class InCallService extends Service {
++	public static final String SERVICE_INTERFACE = "android.telecom.InCallService";
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		return null;
++	}
++
++	@Override
++	public boolean onUnbind(Intent intent) {
++		return false;
++	}
++
++	public final List<Call> getCalls() {
++		return Collections.emptyList();
++	}
++
++	public final boolean canAddCall() {
++		return false;
++	}
++
++	@Deprecated
++	public final CallAudioState getCallAudioState() {
++		return null;
++	}
++
++	public final void setMuted(boolean state) {}
++
++	@Deprecated
++	public final void setAudioRoute(int route) {}
++
++	@Deprecated
++	public final void requestBluetoothAudio(@NonNull BluetoothDevice bluetoothDevice) {}
++
++	public final void requestCallEndpointChange(@NonNull CallEndpoint endpoint, @NonNull Executor executor, @NonNull OutcomeReceiver<Void, CallEndpointException> callback) {}
++
++	public final CallEndpoint getCurrentCallEndpoint() {
++		return null;
++	}
++
++	@Deprecated
++	public void onCallAudioStateChanged(CallAudioState audioState) {}
++
++	public void onCallEndpointChanged(@NonNull CallEndpoint callEndpoint) {}
++
++	public void onAvailableCallEndpointsChanged(@NonNull List<CallEndpoint> availableEndpoints) {}
++
++	public void onMuteStateChanged(boolean isMuted) {}
++
++	public void onBringToForeground(boolean showDialpad) {}
++
++	public void onCallAdded(Call call) {}
++
++	public void onCallRemoved(Call call) {}
++
++	public void onCanAddCallChanged(boolean canAddCall) {}
++
++	public void onSilenceRinger() {}
++
++	public void onConnectionEvent(Call call, String event, Bundle extras) {}
++
++	public static abstract class VideoCall {
++		public abstract void destroy();
++
++				public abstract void registerCallback(VideoCall.Callback callback);
++
++				public abstract void registerCallback(VideoCall.Callback callback, Handler handler);
++
++				public abstract void unregisterCallback(VideoCall.Callback callback);
++
++				public abstract void setCamera(String cameraId);
++
++				public abstract void setPreviewSurface(Surface surface);
++
++				public abstract void setDisplaySurface(Surface surface);
++
++				public abstract void setDeviceOrientation(int rotation);
++
++				public abstract void setZoom(float value);
++
++				public abstract void sendSessionModifyRequest(VideoProfile requestProfile);
++
++				public abstract void sendSessionModifyResponse(VideoProfile responseProfile);
++
++				public abstract void requestCameraCapabilities();
++
++				public abstract void requestCallDataUsage();
++
++				public abstract void setPauseImage(Uri uri);
++
++				public static abstract class Callback {
++						public abstract void onSessionModifyRequestReceived(VideoProfile videoProfile);
++
++						public abstract void onSessionModifyResponseReceived(int status,
++					VideoProfile requestedProfile, VideoProfile responseProfile);
++
++						public abstract void onCallSessionEvent(int event);
++
++						public abstract void onPeerDimensionsChanged(int width, int height);
++
++						public abstract void onVideoQualityChanged(int videoQuality);
++
++						public abstract void onCallDataUsageChanged(long dataUsage);
++
++						public abstract void onCameraCapabilitiesChanged(
++					VideoProfile.CameraCapabilities cameraCapabilities);
++		}
++	}
++}
+diff --git a/src/api-impl/android/telecom/VideoProfile.java b/src/api-impl/android/telecom/VideoProfile.java
+index e22d177..f029f36 100644
+--- a/src/api-impl/android/telecom/VideoProfile.java
++++ b/src/api-impl/android/telecom/VideoProfile.java
+@@ -122,4 +122,75 @@ public class VideoProfile implements Parcelable {
+ 	private static boolean hasState(int videoState, int state) {
+ 		return (videoState & state) == state;
+ 	}
++
++	public static final class CameraCapabilities implements Parcelable {
++
++				private final int mWidth;
++
++				private final int mHeight;
++
++				private final boolean mZoomSupported;
++
++				private final float mMaxZoom;
++
++				public CameraCapabilities(int width, int height) {
++			this(width, height, false, 1.0f);
++		}
++
++				public CameraCapabilities(int width,  int height,
++								   boolean zoomSupported,  float maxZoom) {
++			mWidth = width;
++			mHeight = height;
++			mZoomSupported = zoomSupported;
++			mMaxZoom = maxZoom;
++		}
++
++				public static final @android.annotation.NonNull Parcelable.Creator<CameraCapabilities> CREATOR =
++				new Parcelable.Creator<CameraCapabilities> () {
++										@Override
++					public CameraCapabilities createFromParcel(Parcel source) {
++						int width = source.readInt();
++						int height = source.readInt();
++						boolean supportsZoom = source.readByte() != 0;
++						float maxZoom = source.readFloat();
++
++						return new CameraCapabilities(width, height, supportsZoom, maxZoom);
++					}
++
++					@Override
++					public CameraCapabilities[] newArray(int size) {
++						return new CameraCapabilities[size];
++					}
++				};
++
++				@Override
++		public int describeContents() {
++			return 0;
++		}
++
++				@Override
++		public void writeToParcel(Parcel dest, int flags) {
++			dest.writeInt(getWidth());
++			dest.writeInt(getHeight());
++			dest.writeByte((byte) (isZoomSupported() ? 1 : 0));
++			dest.writeFloat(getMaxZoom());
++		}
++
++				public int getWidth() {
++			return mWidth;
++		}
++
++				public int getHeight() {
++			return mHeight;
++		}
++
++				public boolean isZoomSupported() {
++			return mZoomSupported;
++		}
++
++				public float getMaxZoom() {
++			return mMaxZoom;
++		}
++	}
++
+ }
+diff --git a/src/api-impl/android/util/MalformedJsonException.java b/src/api-impl/android/util/MalformedJsonException.java
+index 63c19ff..3e60f9f 100644
+--- a/src/api-impl/android/util/MalformedJsonException.java
++++ b/src/api-impl/android/util/MalformedJsonException.java
+@@ -23,9 +23,9 @@ import java.io.IOException;
+  * ignored by calling {@link JsonReader#setLenient(boolean)}.
+  */
+ public final class MalformedJsonException extends IOException {
+-    private static final long serialVersionUID = 1L;
++	private static final long serialVersionUID = 1L;
+ 
+-    public MalformedJsonException(String message) {
+-        super(message);
+-    }
++	public MalformedJsonException(String message) {
++		super(message);
++	}
+ }
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 188862d..2a73559 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -998,9 +998,11 @@ public class Window {
+ 			setFlags(flag, flag & ~forcedWindowFlags);
+ 	}
+ 
+-	/* AOSP PhoneWindow.setContentView(int): inflates the layout into the content, as Activity.setContentView(int) does here */
++	/* AOSP PhoneWindow.setContentView(int): inflates the layout into the content, whose layout parameters its
++	 * first view gets; a <merge> layout puts all its views there */
+ 	public void setContentView(int layoutResID) {
+-		setContentView(LayoutInflater.from(context).inflate(layoutResID, null, false));
++		prepareContentParent();
++		LayoutInflater.from(context).inflate(layoutResID, mContentParent);
+ 	}
+ 
+ 	/* AOSP PhoneWindow.setContentView(View, LayoutParams): the content is the view with the given layout parameters */
+@@ -1010,6 +1012,11 @@ public class Window {
+ 	}
+ 
+ 	public void setContentView(View view) {
++		prepareContentParent();
++		mContentParent.addView(view);
++	}
++
++	private void prepareContentParent() {
+ 		installDecor();
+ 		mContentParentExplicitlySet = true;
+ 		if (decorView.getBackground() == null) {
+@@ -1019,7 +1026,6 @@ public class Window {
+ 			ta.recycle();
+ 		}
+ 		mContentParent.removeAllViews();
+-		mContentParent.addView(view);
+ 	}
+ 
+ 	/* AOSP PhoneWindow.addContentView(): the view is added to the content next to what is there, with the given
+diff --git a/src/api-impl/android/view/accessibility/AccessibilityManager.java b/src/api-impl/android/view/accessibility/AccessibilityManager.java
+index 06c2618..d94531b 100644
+--- a/src/api-impl/android/view/accessibility/AccessibilityManager.java
++++ b/src/api-impl/android/view/accessibility/AccessibilityManager.java
+@@ -121,6 +121,19 @@ public class AccessibilityManager {
+ 		}
+ 	}
+ 
++	/* the high contrast text setting does not exist here, so it is off and never changes */
++	public interface HighContrastTextStateChangeListener {
++		void onHighContrastTextStateChanged(boolean enabled);
++	}
++
++	public boolean isHighContrastTextEnabled() {
++		return false;
++	}
++
++	public void addHighContrastTextStateChangeListener(Executor executor, HighContrastTextStateChangeListener listener) {}
++
++	public void removeHighContrastTextStateChangeListener(HighContrastTextStateChangeListener listener) {}
++
+ 	public void interrupt() {
+ 		if (!isEnabled()) {
+ 			throw new IllegalStateException("Accessibility off. Did you forget to check that?");
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index c4bbf48..a41a6d8 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -878,8 +878,9 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	 * length of the response that is a download */
+ 	@Export
+ 	void internalDownloadStart(String url, String contentDisposition, String mimeType, long contentLength) {
++		// Chromium gives empty texts for what the server did not say
+ 		if (downloadListener != null)
+-			downloadListener.onDownloadStart(internalToAppUrl(url), getSettings().getUserAgentString(), contentDisposition, mimeType, contentLength);
++			downloadListener.onDownloadStart(internalToAppUrl(url), getSettings().getUserAgentString(), contentDisposition != null ? contentDisposition : "", mimeType != null ? mimeType : "", contentLength);
+ 	}
+ 
+ 	@Export
+diff --git a/src/api-impl/android/widget/Spinner.java b/src/api-impl/android/widget/Spinner.java
+index db636c6..a53498b 100644
+--- a/src/api-impl/android/widget/Spinner.java
++++ b/src/api-impl/android/widget/Spinner.java
+@@ -7,6 +7,7 @@ import android.database.DataSetObserver;
+ import android.graphics.drawable.Drawable;
+ import android.util.AttributeSet;
+ import android.view.MotionEvent;
++import android.view.View;
+ import android.view.ViewGroup;
+ 
+ public class Spinner extends AbsSpinner implements android.content.DialogInterface.OnClickListener {
+@@ -20,6 +21,10 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 	private Observer observer;
+ 	private Drawable popupBackground;
+ 	private Context mPopupContext;
++	/* no initial values here: the super constructor can already set an adapter (android:entries) */
++	private boolean updating;
++	private Runnable selectionReporter;
++	private View selectedView;
+ 
+ 	/** AOSP getPopupContext(): the context of the popup theme (constructor argument), else the spinner's context */
+ 	public Context getPopupContext() {
+@@ -87,6 +92,9 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 		return native_gtkEventPropagation();
+ 	}
+ 
++	private native void native_setSelection(long widget, int position);
++
++	@Override
+ 	public void setAdapter(SpinnerAdapter adapter) {
+ 		if (observer == null)
+ 			observer = new Observer();
+@@ -96,7 +104,7 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 		super.setAdapter(adapter);
+ 		if (adapter != null)
+ 			adapter.registerDataSetObserver(observer);
+-		gtk(() -> native_setAdapter(widget, adapter));
++		updateItems();
+ 	}
+ 
+ 	public SpinnerAdapter getAdapter() {
+@@ -104,20 +112,97 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 	}
+ 
+ 	@Override
+-	public void setOnItemSelectedListener(AdapterView.OnItemSelectedListener listener) {
+-		gtk(() -> native_setOnItemSelectedListener(listener));
++	public void setSelection(int position) {
++		super.setSelection(position);
++		setSelectedPositionInt(position);
++		updateSelection();
++	}
++
++	@Override
++	void setSelectionInt(int position, boolean animate) {
++		super.setSelectionInt(position, animate);
++		setSelectedPositionInt(position);
++		updateSelection();
++	}
++
++	/* gives the drop-down the items of the adapter, and the selection again, which GTK loses with the old items */
++	private void updateItems() {
++		gtk(() -> {
++			updating = true;
++			native_setAdapter(widget, getAdapter());
++			updating = false;
++		});
++		updateSelection();
++	}
++
++	private void updateSelection() {
++		gtk(() -> {
++			updating = true;
++			native_setSelection(widget, getSelectedItemPosition());
++			updating = false;
++		});
++		reportSelection();
++	}
++
++	/* AOSP tells the listener of a new selection in the next layout, never inside setAdapter() or setSelection(),
++	 * and only when the spinner is in a window; a listener that is set before that layout is told, too */
++	private void reportSelection() {
++		if (selectionReporter == null)
++			selectionReporter = () -> {
++				if (isAttachedToWindow())
++					checkSelectionChanged();
++			};
++		removeCallbacks(selectionReporter);
++		post(selectionReporter);
++	}
++
++	@Override
++	protected void onAttachedToWindow() {
++		super.onAttachedToWindow();
++		reportSelection();
++	}
++
++	/* called by the drop-down when its selection changes, which is the user's choice unless updating is set */
++	private void onItemChosen(int position) {
++		if (updating)
++			return;
++		setNextSelectedPositionInt(position);
++		setSelectedPositionInt(position);
++		checkSelectionChanged();
++	}
++
++	/* called when the drop-down shows the selected item: the view for it */
++	private View bindSelectedView(SpinnerAdapter adapter, int position, View convertView) {
++		selectedView = adapter.getView(position, convertView, this);
++		return selectedView;
++	}
++
++	/* AOSP: the child that shows the selected item, which the listener gets */
++	@Override
++	public View getSelectedView() {
++		int position = getSelectedItemPosition();
++		if (position < 0 || position >= getCount())
++			return null;
++		if (selectedView == null)
++			selectedView = getAdapter().getView(position, null, this);
++		return selectedView;
+ 	}
+-	private native void native_setOnItemSelectedListener(AdapterView.OnItemSelectedListener listener);
+ 
+ 	private class Observer extends DataSetObserver {
+ 
+ 		@Override
+ 		public void onChanged() {
+-			gtk(() -> native_setAdapter(widget, getAdapter()));
++			/* AOSP handleDataChanged(): the position stays, as far as there still is an item */
++			int position = getSelectedItemPosition();
++			if (position >= getCount() || position < 0)
++				position = position < 0 && getCount() > 0 ? 0 : getCount() - 1;
++			setNextSelectedPositionInt(position);
++			setSelectedPositionInt(position);
++			updateItems();
+ 		}
+ 		@Override
+ 		public void onInvalidated() {
+-			gtk(() -> native_setAdapter(widget, getAdapter()));
++			updateItems();
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index ac00d24..2c99284 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -1651,6 +1651,19 @@ srcs = [
+ 	'android/telecom/CallException.java',
+ 	'android/telecom/Conference.java',
+ 	'android/telecom/Conferenceable.java',
++	'android/app/admin/DeviceAdminReceiver.java',
++	'android/sax/BadXmlException.java',
++	'android/sax/Children.java',
++	'android/sax/Element.java',
++	'android/sax/ElementListener.java',
++	'android/sax/EndElementListener.java',
++	'android/sax/EndTextElementListener.java',
++	'android/sax/RootElement.java',
++	'android/sax/StartElementListener.java',
++	'android/sax/TextElementListener.java',
++	'android/telecom/CallScreeningService.java',
++	'android/telecom/InCallService.java',
++	'android/util/MalformedJsonException.java',
+ 	'android/telecom/Connection.java',
+ 	'android/telecom/ConnectionRequest.java',
+ 	'android/telecom/ConnectionService.java',
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 8ef7934..13504e0 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -998,7 +998,11 @@ static gboolean queue_texture(gpointer data)
+ 		g_object_unref(atl_surface);
+ 		return G_SOURCE_REMOVE;
+ 	}
+-	struct atl_surface_buffer *buffer = atl_surface->front_buffer;
++	struct atl_surface_buffer *buffer = g_atomic_pointer_exchange(&atl_surface->front_buffer, NULL);
++	if (!buffer) { // an earlier call already showed it (see bionic_eglSwapBuffers())
++		g_object_unref(atl_surface);
++		return G_SOURCE_REMOVE;
++	}
+ 	if (!buffer->texture_builder) {
+ 		GLuint texture_id;
+ 		GdkGLContext *gtk_gl_context = gdk_surface_create_gl_context(gtk_native_get_surface(gtk_widget_get_native(GTK_WIDGET(atl_surface->surface_view_widget))), NULL);
+@@ -1048,7 +1052,11 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 	glFlush();
+ 	if (atl_surface->back_buffer) {
+ 		g_async_queue_timeout_pop(atl_surface->vsync, 50000); // 50ms
+-		atl_surface->front_buffer = atl_surface->back_buffer;
++		/* A frame that the main thread did not get to show yet is replaced, and its buffer is free again. Each buffer
++		 * is shown once: one that came back twice would be drawn into, or made again, while GTK reads it */
++		struct atl_surface_buffer *skipped = g_atomic_pointer_exchange(&atl_surface->front_buffer, atl_surface->back_buffer);
++		if (skipped)
++			g_async_queue_push(atl_surface->unused_buffers, skipped);
+ 		atl_surface->back_buffer = NULL;
+ 		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, queue_texture, g_object_ref(atl_surface), NULL);
+ 	}

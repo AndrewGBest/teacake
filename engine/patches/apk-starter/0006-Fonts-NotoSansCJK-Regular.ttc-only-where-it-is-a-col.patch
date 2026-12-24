@@ -1,0 +1,36 @@
+From 4e05dafa86962b06ce0447b4763c335d4f7365ba Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 12:58:13 +0000
+Subject: [PATCH] Fonts: NotoSansCJK-Regular.ttc only where it is a collection
+
+On a system without Chinese fonts the name led to a font of one face, and Shattered Pixel Dungeon stopped when it
+asked for the face of another language.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/androidroot.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+index de8420e..9b70214 100644
+--- a/src/apk_starter/androidroot.py
++++ b/src/apk_starter/androidroot.py
+@@ -54,6 +54,7 @@ FONTS = {
+     "NotoSansTelugu-Regular.ttf": ("sans:regular:lang=te", "und-Telu"),
+     "NotoSansKhmer-Regular.ttf": ("sans:regular:lang=km", "und-Khmr"),
+     "NotoSansCJK-Regular.ttc": ("sans:regular:lang=zh-cn", "zh-Hans"),
++    "NotoSansSC-Regular.otf": ("sans:regular:lang=zh-cn", "zh-Hans"),
+     "NotoSansTC-Regular.otf": ("sans:regular:lang=zh-tw", "zh-Hant"),
+     "NotoSansJP-Regular.otf": ("sans:regular:lang=ja", "ja"),
+     "NotoSansKR-Regular.otf": ("sans:regular:lang=ko", "ko"),
+@@ -110,7 +111,8 @@ def _fonts(paths: Paths, system: Path) -> None:
+     found = {}
+     for name, process in asked.items():
+         file, _, index = process.communicate()[0].partition("\n")
+-        if file:
++        # A collection of fonts only if it is one: games ask for the font of a language by its number in there
++        if file and (not name.endswith(".ttc") or file.endswith((".ttc", ".otc"))):
+             (folder / name).symlink_to(file)
+             found[name] = file, int(index or 0) & 0xffff      # above it: a variable font's named instance
+     roboto = paths.prefix / "share/atl/fonts/Roboto-Regular.ttf"
