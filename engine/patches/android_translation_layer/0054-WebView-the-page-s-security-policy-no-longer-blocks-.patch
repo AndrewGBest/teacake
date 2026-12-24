@@ -1,0 +1,166 @@
+From 9c16e3e28dc977f4aa6f46843b6ab938668ba592 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 19:54:06 +0000
+Subject: [PATCH] WebView: the page's security policy no longer blocks the Java
+ bridge, fonts and assets
+
+The bridge's requests come from a script world of its own, the URLs in
+intercepted style sheets are absolute, and /android_asset/ paths are found.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_webkit_WebView.c          | 87 +++++++++++++++----
+ 1 file changed, 70 insertions(+), 17 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 202aac8..5729700 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -43,7 +43,11 @@ static void asset_uri_scheme_request_cb(WebKitURISchemeRequest *request, gpointe
+ 		return;
+ 	/* android-asset:/// stands in for file:/// (see WebView.loadUrl()). Only file:///android_asset/
+ 	 * is backed by the APK. Anything else, e.g. an absolute path resolved against an asset base URL,
+-	 * is a local file, as on Android. */
++	 * is a local file, as on Android. A page names its assets with that absolute path too
++	 * (<link href="/android_asset/style.css">). */
++	g_autofree gchar *asset_path = g_str_has_prefix(path, "/android_asset/") ? g_strconcat("/assets/", path + strlen("/android_asset/"), NULL) : NULL;
++	if (asset_path)
++		path = asset_path;
+ 	if (!g_str_has_prefix(path, "/assets/")) {
+ 		g_autofree gchar *file_uri = g_strconcat("file://", path, NULL);
+ 		g_autoptr(GFile) file = g_file_new_for_uri(file_uri);
+@@ -310,11 +314,13 @@ static char **intercept_parse(GBytes *bytes, GBytes **body)
+ 	return g_strsplit(head, "\n", -1);
+ }
+ 
++/* The relative URLs in an intercepted response: WebKit would resolve them against the atl-intercept: URL the response
++ * came from. They are replaced with the URLs they have on Android. */
+ static void absolute_specifier(const GMatchInfo *match, GString *result, const char *base)
+ {
+ 	g_autofree char *before = g_match_info_fetch_named(match, "before");
+ 	g_autofree char *specifier = g_match_info_fetch_named(match, "specifier");
+-	g_autofree char *url = specifier && *specifier ? g_uri_resolve_relative(base, specifier, G_URI_FLAGS_NONE, NULL) : NULL;
++	g_autofree char *url = specifier && *specifier ? g_uri_resolve_relative(base, specifier, G_URI_FLAGS_ENCODED, NULL) : NULL;
+ 	if (url) {
+ 		g_autofree char *quote = g_match_info_fetch_named(match, "quote");
+ 		g_string_append_printf(result, "%s%s%s", before, url, quote);
+@@ -326,21 +332,11 @@ static void absolute_specifier(const GMatchInfo *match, GString *result, const c
+ 	}
+ }
+ 
+-/* WebKit resolves the imports of a module against the URL its response came from. The page asked for the first module
+- * at its http(s) URL, so a chunk that imports it back ("./index.js", as Vite's do) would name it at its atl-intercept:
+- * URL, and WebKit would load and run it a second time: two Reacts, where the hooks of one are not set up. So the
+- * relative specifiers in the module, and import.meta.url, name the URLs the module has on Android. */
+-static GBytes *intercept_absolute_imports(GBytes *body, const char *url)
++static GBytes *intercept_absolute_urls(GBytes *body, const char *url, GRegex *regex, const char *hint)
+ {
+-	static GRegex *regex = NULL;
+-	if (g_once_init_enter_pointer(&regex)) {
+-		g_once_init_leave_pointer(&regex, g_regex_new("(?<before>\\b(?:from|import)\\s*\\(?\\s*(?<quote>[\"'`]))(?<specifier>\\.{0,2}/[^\"'`\\s$]*)\\g{quote}"
+-		                                                "|(?<![.\\w$])(?<before>import\\.meta\\.url)\\b",
+-		                                                G_REGEX_RAW | G_REGEX_OPTIMIZE | G_REGEX_DUPNAMES, 0, NULL));
+-	}
+ 	gsize size;
+ 	const char *data = g_bytes_get_data(body, &size);
+-	if (!size || size > G_MAXINT || !g_strstr_len(data, size, "import"))
++	if (!size || size > G_MAXINT || !g_strstr_len(data, size, hint))
+ 		return g_bytes_ref(body);
+ 	GString *result = NULL;
+ 	g_autoptr(GMatchInfo) match = NULL;
+@@ -363,6 +359,36 @@ static GBytes *intercept_absolute_imports(GBytes *body, const char *url)
+ 	return g_string_free_to_bytes(result);
+ }
+ 
++/* WebKit resolves the imports of a module against the URL its response came from. The page asked for the first module
++ * at its http(s) URL, so a chunk that imports it back ("./index.js", as Vite's do) would name it at its atl-intercept:
++ * URL, and WebKit would load and run it a second time: two Reacts, where the hooks of one are not set up. So the
++ * relative specifiers in the module, and import.meta.url, name the URLs the module has on Android. */
++static GBytes *intercept_absolute_imports(GBytes *body, const char *url)
++{
++	static GRegex *regex = NULL;
++	if (g_once_init_enter_pointer(&regex)) {
++		g_once_init_leave_pointer(&regex, g_regex_new("(?<before>\\b(?:from|import)\\s*\\(?\\s*(?<quote>[\"'`]))(?<specifier>\\.{0,2}/[^\"'`\\s$]*)\\g{quote}"
++		                                                "|(?<![.\\w$])(?<before>import\\.meta\\.url)\\b",
++		                                                G_REGEX_RAW | G_REGEX_OPTIMIZE | G_REGEX_DUPNAMES, 0, NULL));
++	}
++	return intercept_absolute_urls(body, url, regex, "import");
++}
++
++/* The fonts, pictures and style sheets a style sheet names: at an atl-intercept: URL the page's
++ * Content-Security-Policy (such as "font-src * data:", where * stands for http and https only) would block them. */
++static GBytes *intercept_absolute_style(GBytes *body, const char *url)
++{
++	static GRegex *regex = NULL;
++	if (g_once_init_enter_pointer(&regex)) {
++		g_once_init_leave_pointer(&regex, g_regex_new("(?<before>\\burl\\(\\s*(?<quote>[\"']?))(?<specifier>(?!#|[a-z][a-z0-9+.-]*:)[^\"'()\\s]+)\\g{quote}(?=\\s*\\))"
++		                                                "|(?<before>@import\\s+(?<quote>[\"']))(?<specifier>(?![a-z][a-z0-9+.-]*:)[^\"'\\s]+)\\g{quote}",
++		                                                G_REGEX_RAW | G_REGEX_CASELESS | G_REGEX_OPTIMIZE | G_REGEX_DUPNAMES, 0, NULL));
++	}
++	// a sheet that names both is changed by the first call already
++	g_autoptr(GBytes) changed = intercept_absolute_urls(body, url, regex, "url(");
++	return changed == body ? intercept_absolute_urls(body, url, regex, "@import") : g_steal_pointer(&changed);
++}
++
+ static bool is_javascript(const char *type, const char *url)
+ {
+ 	g_autofree char *path = NULL;
+@@ -370,6 +396,13 @@ static bool is_javascript(const char *type, const char *url)
+ 	    || (g_uri_split(url, G_URI_FLAGS_NONE, NULL, NULL, NULL, NULL, &path, NULL, NULL, NULL) && (g_str_has_suffix(path, ".js") || g_str_has_suffix(path, ".mjs")));
+ }
+ 
++static bool is_style_sheet(const char *type, const char *url)
++{
++	g_autofree char *path = NULL;
++	return strstr(type, "text/css")
++	    || (g_uri_split(url, G_URI_FLAGS_NONE, NULL, NULL, NULL, NULL, &path, NULL, NULL, NULL) && g_str_has_suffix(path, ".css"));
++}
++
+ static void intercept_respond(WebKitURISchemeRequest *request, GBytes *bytes)
+ {
+ 	if (!bytes) {
+@@ -385,6 +418,10 @@ static void intercept_respond(WebKitURISchemeRequest *request, GBytes *bytes)
+ 		GBytes *script = intercept_absolute_imports(body, url);
+ 		g_bytes_unref(body);
+ 		body = script;
++	} else if (url && g_strv_length(line) >= 3 && is_style_sheet(line[2], url)) {
++		GBytes *style = intercept_absolute_style(body, url);
++		g_bytes_unref(body);
++		body = style;
+ 	}
+ 	g_autoptr(GInputStream) stream = g_memory_input_stream_new_from_bytes(body);
+ 	g_autoptr(WebKitURISchemeResponse) response = webkit_uri_scheme_response_new(stream, g_bytes_get_size(body));
+@@ -2328,13 +2365,29 @@ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1addJavascriptInterfac
+ 	WebKitWebView *webview = _PTR(widget_ptr);
+ 	/* window.<name>.<method>(args...) asks the Java bridge (see java_bridge_request_cb()) with a synchronous request:
+ 	 * "<name>\1<method>\1<typeof>:<value>..." (null as "null:"), answered by "u" (undefined), "n" (null), "b<bool>",
+-	 * "d<number>", "s<string>" or "e<error>", which throws like Chromium's bridge does. */
++	 * "d<number>", "s<string>" or "e<error>", which throws like Chromium's bridge does. The request is made by a
++	 * script in a world of its own: the page's Content-Security-Policy does not hold there, so its connect-src cannot
++	 * block the bridge. The two talk with events, which reach the listeners of every world before dispatchEvent()
++	 * returns. */
++	if (!g_object_get_data(G_OBJECT(webview), "atl-java-bridge")) {
++		WebKitUserScript *bridge_script = webkit_user_script_new_for_world(
++		    "window.addEventListener('" JAVA_BRIDGE_SCHEME "-call',function(e){e.stopImmediatePropagation();"
++		    "var r=new XMLHttpRequest();r.open('POST','" JAVA_BRIDGE_SCHEME "://call',false);r.send(e.key);"
++		    "window.dispatchEvent(new StorageEvent('" JAVA_BRIDGE_SCHEME "-answer',{key:r.responseText}));},true);",
++		    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, JAVA_BRIDGE_SCHEME, NULL, NULL);
++		webkit_user_content_manager_add_script(webkit_web_view_get_user_content_manager(webview), bridge_script);
++		webkit_user_script_unref(bridge_script);
++		g_object_set_data(G_OBJECT(webview), "atl-java-bridge", GINT_TO_POINTER(1));
++	}
+ 	char *source = g_strdup_printf(
+ 	    "(function(){var o={};'%s'.split(',').forEach(function(m){o[m]=function(){"
+ 	    "var a=['%s',m];for(var i=0;i<arguments.length;i++){var x=arguments[i],t=typeof x;"
+ 	    "a.push(x===null?'null:':t+':'+(t==='number'||t==='boolean'||t==='string'?String(x):''));}"
+-	    "var r=new XMLHttpRequest();r.open('POST','" JAVA_BRIDGE_SCHEME "://call',false);r.send(a.join('\\u0001'));"
+-	    "var t=r.responseText,v=t.substring(1);"
++	    "var t='',h=function(e){t=e.key;e.stopImmediatePropagation();};"
++	    "window.addEventListener('" JAVA_BRIDGE_SCHEME "-answer',h,true);"
++	    "try{window.dispatchEvent(new StorageEvent('" JAVA_BRIDGE_SCHEME "-call',{key:a.join('\\u0001')}));}"
++	    "finally{window.removeEventListener('" JAVA_BRIDGE_SCHEME "-answer',h,true);}"
++	    "var v=t.substring(1);"
+ 	    "switch(t.charAt(0)){case 'e':throw new Error('Error invoking '+m+': '+v);case 'b':return v==='true';"
+ 	    "case 'd':return Number(v);case 's':return v;case 'n':return null;}};});"
+ 	    "window['%s']=o;})();",

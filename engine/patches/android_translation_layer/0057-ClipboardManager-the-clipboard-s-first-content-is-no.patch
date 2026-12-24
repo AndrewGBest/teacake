@@ -1,0 +1,54 @@
+From a89109d84f6fa3812da299c63fb3d19dc0c48f8b Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 19:54:06 +0000
+Subject: [PATCH] ClipboardManager: the clipboard's first content is no change
+ of it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/content/ClipboardManager.java | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/content/ClipboardManager.java b/src/api-impl/android/content/ClipboardManager.java
+index 3ede122..5be4b5a 100644
+--- a/src/api-impl/android/content/ClipboardManager.java
++++ b/src/api-impl/android/content/ClipboardManager.java
+@@ -79,6 +79,7 @@ public class ClipboardManager extends android.text.ClipboardManager {
+ 	private static ClipData primaryClip;
+ 	private static final ArrayList<OnPrimaryClipChangedListener> primaryClipChangedListeners = new ArrayList<OnPrimaryClipChangedListener>();
+ 	private static boolean nativeInitDone;
++	private static boolean initialClipRead;
+ 	private static Context sContext;
+ 	private static Handler sHandler;
+ 	private static File pastedImage;	/* the file of the desktop's last image */
+@@ -238,10 +239,19 @@ public class ClipboardManager extends android.text.ClipboardManager {
+ 		});
+ 	}
+ 
++	/* what the clipboard held when the app started is no change of it: SDL ends the app when its listener is called
++	 * before its video is there */
++	private static void systemClipRead(boolean changed) {
++		if (initialClipRead && changed)
++			postPrimaryClipChanged();
++		initialClipRead = true;
++	}
++
+ 	/* called on the main thread when another application put text (or nothing that is text) on the clipboard */
+ 	private static void onSystemClipboardText(String text) {
++		boolean changed = text != null || primaryClip != null;
+ 		primaryClip = text != null ? ClipData.newPlainText(null, text) : null;
+-		postPrimaryClipChanged();
++		systemClipRead(changed);
+ 	}
+ 
+ 	/* called on the main thread when another application put an image on the clipboard, as PNG */
+@@ -264,7 +274,7 @@ public class ClipboardManager extends android.text.ClipboardManager {
+ 			pastedImage.delete();
+ 		pastedImage = file;
+ 		primaryClip = new ClipData(null, new String[] {"image/png"}, new ClipData.Item(ContentResolver.atlUriForFile(file.getPath())));
+-		postPrimaryClipChanged();
++		systemClipRead(true);
+ 	}
+ 
+ 	private static native void native_init();

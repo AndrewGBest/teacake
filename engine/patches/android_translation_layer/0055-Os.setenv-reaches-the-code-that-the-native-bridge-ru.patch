@@ -1,0 +1,251 @@
+From bc3ac42561444f0f936b76cee73305668ce1933a Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 19:54:06 +0000
+Subject: [PATCH] Os.setenv() reaches the code that the native bridge runs;
+ short data path for Tor and older python-for-android apps
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                          |   1 +
+ src/main-executable/bridge_environ.c | 143 +++++++++++++++++++++++++++
+ src/main-executable/bridge_environ.h |   7 ++
+ src/main-executable/main.c           |  17 +++-
+ 4 files changed, 164 insertions(+), 4 deletions(-)
+ create mode 100644 src/main-executable/bridge_environ.c
+ create mode 100644 src/main-executable/bridge_environ.h
+
+diff --git a/meson.build b/meson.build
+index c6ec665..782a296 100644
+--- a/meson.build
++++ b/meson.build
+@@ -413,6 +413,7 @@ executable('android-translation-layer', [
+                                         	'src/main-executable/actions.c',
+                                         	'src/main-executable/back_button.c',
+                                         	'src/main-executable/bionic_compat.c',
++                                        	'src/main-executable/bridge_environ.c',
+                                         	'src/main-executable/libc_bio_path_overrides.c',
+                                         	'src/main-executable/navigation_bar.c',
+                                         	'src/main-executable/system_theme.c',
+diff --git a/src/main-executable/bridge_environ.c b/src/main-executable/bridge_environ.c
+new file mode 100644
+index 0000000..89b292a
+--- /dev/null
++++ b/src/main-executable/bridge_environ.c
+@@ -0,0 +1,143 @@
++/* Os.setenv() for the code the native bridge runs: its C library (the bridge's arm64/libc.so) has an environment of
++ * its own, taken when it starts. On Android the app has one C library, and what its Java code sets is what its
++ * native code finds with getenv(). So setenv() and unsetenv() of this process change the bridged environment too. */
++
++#ifndef _GNU_SOURCE
++	#define _GNU_SOURCE
++#endif
++#include <dlfcn.h>
++#include <elf.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "bridge_environ.h"
++
++#define BRIDGED_LIBC "/arm64/libc.so"
++
++static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++static char ***bridged_environ; // the variable `environ` of the bridged C library
++
++/* the value of the symbol `environ` in the library's file, 0 if it has none */
++static uintptr_t environ_symbol(const char *path)
++{
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++	struct stat st;
++	uintptr_t value = 0;
++	if (fd < 0)
++		return 0;
++	if (fstat(fd, &st) || st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
++		close(fd);
++		return 0;
++	}
++	size_t size = st.st_size;
++	const char *file = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
++	close(fd);
++	if (file == MAP_FAILED)
++		return 0;
++	const Elf64_Ehdr *header = (const Elf64_Ehdr *)file;
++	if (!memcmp(header->e_ident, ELFMAG, SELFMAG) && header->e_shoff + header->e_shnum * sizeof(Elf64_Shdr) <= size) {
++		const Elf64_Shdr *section = (const Elf64_Shdr *)(file + header->e_shoff);
++		for (int i = 0; i < header->e_shnum && !value; i++) {
++			if (section[i].sh_type != SHT_DYNSYM || section[i].sh_link >= header->e_shnum)
++				continue;
++			const Elf64_Shdr *names = &section[section[i].sh_link];
++			if (section[i].sh_offset + section[i].sh_size > size || names->sh_offset + names->sh_size > size)
++				break;
++			const Elf64_Sym *symbol = (const Elf64_Sym *)(file + section[i].sh_offset);
++			for (size_t n = section[i].sh_size / sizeof(*symbol); n--; symbol++) {
++				if (symbol->st_shndx != SHN_UNDEF && symbol->st_name + sizeof("environ") <= names->sh_size
++				    && !strcmp(file + names->sh_offset + symbol->st_name, "environ")) {
++					value = symbol->st_value;
++					break;
++				}
++			}
++		}
++	}
++	munmap((void *)file, size);
++	return value;
++}
++
++void bridge_environ_init(void)
++{
++	FILE *maps = fopen("/proc/self/maps", "re");
++	char line[4096 + 128];
++	if (!maps)
++		return;
++	while (fgets(line, sizeof(line), maps)) {
++		unsigned long start, offset;
++		int path = 0;
++		line[strcspn(line, "\n")] = '\0';
++		if (sscanf(line, "%lx-%*x %*s %lx %*s %*s %n", &start, &offset, &path) != 2 || !path || offset)
++			continue;
++		size_t length = strlen(line);
++		if (length < strlen(BRIDGED_LIBC) || strcmp(line + length - strlen(BRIDGED_LIBC), BRIDGED_LIBC))
++			continue;
++		uintptr_t symbol = environ_symbol(line + path); // the library's first segment starts at address 0
++		if (symbol) {
++			pthread_mutex_lock(&lock);
++			bridged_environ = (char ***)(start + symbol);
++			pthread_mutex_unlock(&lock);
++		}
++		break;
++	}
++	fclose(maps);
++}
++
++/* value NULL: remove the variable. What is replaced is not freed: the bridged code may still read it. */
++static void bridge_setenv(const char *name, const char *value)
++{
++	pthread_mutex_lock(&lock);
++	char **old = bridged_environ ? *bridged_environ : NULL;
++	if (old) {
++		size_t count = 0, length = strlen(name), kept = 0;
++		while (old[count])
++			count++;
++		char **new = calloc(count + 2, sizeof(*new));
++		char *entry = NULL;
++		if (value && asprintf(&entry, "%s=%s", name, value) < 0)
++			entry = NULL;
++		if (new && (entry || !value)) {
++			for (size_t i = 0; i < count; i++) {
++				if (strncmp(old[i], name, length) || old[i][length] != '=')
++					new[kept++] = old[i];
++			}
++			new[kept] = entry;
++			__atomic_store_n(bridged_environ, new, __ATOMIC_RELEASE);
++		} else {
++			free(new);
++			free(entry);
++		}
++	}
++	pthread_mutex_unlock(&lock);
++}
++
++/* instead of the C library's, for everything in this process */
++__attribute__((visibility("default"))) int setenv(const char *name, const char *value, int overwrite)
++{
++	static int (*libc_setenv)(const char *, const char *, int);
++	if (!libc_setenv)
++		libc_setenv = dlsym(RTLD_NEXT, "setenv");
++	int ret = libc_setenv(name, value, overwrite);
++	if (!ret && bridged_environ)
++		bridge_setenv(name, getenv(name));
++	return ret;
++}
++
++__attribute__((visibility("default"))) int unsetenv(const char *name)
++{
++	static int (*libc_unsetenv)(const char *);
++	if (!libc_unsetenv)
++		libc_unsetenv = dlsym(RTLD_NEXT, "unsetenv");
++	int ret = libc_unsetenv(name);
++	if (!ret && bridged_environ)
++		bridge_setenv(name, NULL);
++	return ret;
++}
+diff --git a/src/main-executable/bridge_environ.h b/src/main-executable/bridge_environ.h
+new file mode 100644
+index 0000000..e386649
+--- /dev/null
++++ b/src/main-executable/bridge_environ.h
+@@ -0,0 +1,7 @@
++#ifndef BRIDGE_ENVIRON_H
++#define BRIDGE_ENVIRON_H
++
++/* Once the native bridge runs: finds the environment of the bridged code (see bridge_environ.c) */
++void bridge_environ_init(void);
++
++#endif
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 3ec8334..3dbcadc 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -8,6 +8,7 @@
+ #include <gtk/gtk.h>
+ #include <libportal/portal.h>
+ 
++#include "bridge_environ.h"
+ #include "../api-impl-jni/defines.h"
+ #include "../api-impl-jni/util.h"
+ #include "../api-impl-jni/app/android_app_Activity.h"
+@@ -222,11 +223,14 @@ static char *app_data_dir_base;
+ /* python-for-android's start code (libmain.so) puts sys.path, "<files dir>/app/_python_bundle/stdlib.zip:<files
+  * dir>/app/_python_bundle/modules", into a buffer of 256 bytes, and Python can't start with what is cut off. That is
+  * enough for the paths of Android (/data/user/0/<package>), but not for those below a home directory: these apps get
+- * a short path too. Only within a Flatpak's sandbox, whose root directory is its own. */
++ * a short path too, and so do apps with Tor, whose control socket is in the data directory: the address of a Unix
++ * socket has room for 108 bytes, and Tor stops when the path is longer. Only within a Flatpak's sandbox, whose root directory is its own. */
+ static void shorten_data_path(const char *apk_classpath)
+ {
+ 	char *bundle = g_strdup_printf("lib/%s/libpybundle.so", app_abi);
+-	if (apk_has_file(apk_classpath, bundle) && !access("/.flatpak-info", F_OK)) {
++	char *tor = g_strdup_printf("lib/%s/libtor.so", app_abi);
++	if ((apk_has_file(apk_classpath, bundle) || apk_has_file(apk_classpath, "assets/private.mp3") // its older versions
++	     || apk_has_file(apk_classpath, tor)) && !access("/.flatpak-info", F_OK)) {
+ 		char target[PATH_MAX];
+ 		ssize_t len = -1;
+ 		mkdir("/data", 0755); // may be there: the launcher makes /data/data/<package>
+@@ -240,6 +244,7 @@ static void shorten_data_path(const char *apk_classpath)
+ 		}
+ 	}
+ 	g_free(bundle);
++	g_free(tor);
+ }
+ 
+ /* Android's public directories of the external storage are the user's folders on this system */
+@@ -901,8 +906,10 @@ const char *pre_initialize_native_bridge(void)
+ static void init_native_bridge(JNIEnv *env)
+ {
+ 	/* a process forked from the app's zygote: ZygoteHooks.postForkChild() initialized it */
+-	if (NativeBridgeInitialized())
++	if (NativeBridgeInitialized()) {
++		bridge_environ_init();
+ 		return;
++	}
+ 	const char *instruction_set = pre_initialize_native_bridge();
+ 	if (!instruction_set)
+ 		return;
+@@ -916,7 +923,9 @@ static void init_native_bridge(JNIEnv *env)
+ 	if (home)
+ 		g_setenv("HOME", home, TRUE);
+ 	g_free(home);
+-	if (!ok)
++	if (ok)
++		bridge_environ_init();
++	else
+ 		fprintf(stderr, "native bridge: initialization for %s failed\n", instruction_set);
+ }
+ 

@@ -1,0 +1,189 @@
+From 9e47a29e71f320e75ace365854b3556b7c30d329 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 19:20:30 +0000
+Subject: [PATCH] Broadcasts reach the app's other processes, on the main
+ thread
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/atl/ATLLoadedApp.java |  2 +
+ src/api-impl/android/atl/ATLProcess.java   | 96 ++++++++++++++++++++++
+ src/api-impl/android/content/Context.java  | 16 ++++
+ 3 files changed, 114 insertions(+)
+
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index 233f0b5..58a671e 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -938,6 +938,8 @@ public final class ATLLoadedApp {
+ 	}
+ 
+ 	private void deliverBroadcast(PackageParser.Activity receiver, Context context, Intent intent, int resultCode) {
++		if (this == getPrimaryApplication() && !ATLProcess.receivesHere(receiver.info.processName))
++			return;
+ 		try {
+ 			/* ActivityThread.handleReceiver(): with the class loader of the application's base context, or of its
+ 			 * split's context */
+diff --git a/src/api-impl/android/atl/ATLProcess.java b/src/api-impl/android/atl/ATLProcess.java
+index f7f2626..97099f8 100644
+--- a/src/api-impl/android/atl/ATLProcess.java
++++ b/src/api-impl/android/atl/ATLProcess.java
+@@ -53,6 +53,9 @@ public final class ATLProcess {
+ 	private static final int UNBIND_MAIN_SERVICE = IBinder.FIRST_CALL_TRANSACTION + 13;
+ 	/* to the main process: Process.killProcess() of its pid from another process */
+ 	private static final int RESTART_MAIN = IBinder.FIRST_CALL_TRANSACTION + 14;
++	/* both ways: a broadcast of the calling process for the receivers of the called one; the main process hands
++	 * it on to its other processes */
++	private static final int BROADCAST = IBinder.FIRST_CALL_TRANSACTION + 15;
+ 	/* to the caller of START_ACTIVITY: the activity finished, with its result */
+ 	private static final int ACTIVITY_FINISHED = IBinder.FIRST_CALL_TRANSACTION;
+ 	/* to the caller of START_ACTIVITY: the activity left its task for the pinned task (picture-in-picture), or
+@@ -462,6 +465,11 @@ public final class ATLProcess {
+ 				startHere(data);
+ 				return true;
+ 			}
++			if (code == BROADCAST) {
++				int resultCode = data.readInt();
++				broadcastToProcesses(receiveBroadcastHere(data, resultCode), resultCode, r);
++				return true;
++			}
+ 			if (code == RESTART_MAIN) {
+ 				boolean me = data.readInt() == Process.myPid();
+ 				reply.writeInt(me ? 1 : 0);
+@@ -491,6 +499,90 @@ public final class ATLProcess {
+ 		}
+ 	}
+ 
++	/* ---------------------------------------------------------------- broadcasts */
++
++	/** a broadcast of this process to the receivers of the app's other running processes (AOSP: the system sends
++	 * it to every process with a matching receiver) */
++	public static void forwardBroadcast(final Intent intent, final int resultCode) {
++		if (isIsolated())
++			return;
++		if (!isSecondary()) {
++			broadcastToProcesses(intent, resultCode, null);
++			return;
++		}
++		if (main_connection == null)
++			return; // Application.onCreate() of this process still runs
++		final Intent copy = new Intent(intent);
++		worker_here.execute(new Runnable() {
++			@Override
++			public void run() {
++				transactBroadcast(main_connection.getContextObject(), copy, resultCode);
++			}
++		});
++	}
++
++	/* to the processes of the main process, except the one it came from */
++	private static void broadcastToProcesses(Intent intent, final int resultCode, ProcessRecord sender) {
++		ArrayList<ProcessRecord> targets = new ArrayList<>();
++		synchronized (processes) {
++			for (ProcessRecord r : processes.values()) {
++				if (r != sender && !r.isolated)
++					targets.add(r);
++			}
++		}
++		if (targets.isEmpty())
++			return;
++		final Intent copy = new Intent(intent);
++		for (final ProcessRecord r : targets) {
++			submit(r, new Runnable() {
++				@Override
++				public void run() {
++					if (r.appThread != null)
++						transactBroadcast(r.appThread, copy, resultCode);
++				}
++			});
++		}
++	}
++
++	private static void transactBroadcast(IBinder to, Intent intent, int resultCode) {
++		try {
++			Parcel data = Parcel.obtain();
++			data.writeInt(resultCode);
++			intent.writeToParcel(data, 0);
++			to.transact(BROADCAST, data, Parcel.obtain(), 0);
++		} catch (RemoteException | RuntimeException e) {
++			/* an extra that cannot be sent (AOSP throws in sendBroadcast()), or the process is gone */
++			Slog.w(TAG, "sendBroadcast: " + intent + " to another process: " + e);
++		}
++	}
++
++	/* a broadcast of another process for the receivers here, on the main thread */
++	private static Intent receiveBroadcastHere(Parcel data, final int resultCode) {
++		final Intent intent = Intent.CREATOR.createFromParcel(data);
++		new Handler(Looper.getMainLooper()).post(new Runnable() {
++			@Override
++			public void run() {
++				Context context = ATLLoadedApp.getPrimaryApplication().getApplication();
++				intent.setExtrasClassLoader(context.getClassLoader());
++				context.receiveBroadcastFromProcess(intent, resultCode);
++			}
++		});
++		return intent;
++	}
++
++	/** whether a receiver of the manifest gets a broadcast in this process: in its own one if that runs, else in
++	 * the main process, which does not start a process for it */
++	public static boolean receivesHere(String receiverProcess) {
++		if (receiverProcess == null || receiverProcess.equals(myProcessName()))
++			return true;
++		if (isSecondary())
++			return main_connection == null;
++		synchronized (processes) {
++			ProcessRecord r = processes.get(receiverProcess);
++			return r == null || r.appThread == null || r.connection.isDead();
++		}
++	}
++
+ 	/* ---------------------------------------------------------------- activities */
+ 
+ 	/** the process an activity of the app runs in (android:process) when it is another one than this, else
+@@ -817,6 +909,10 @@ public final class ATLProcess {
+ 				case STOP_SERVICE:
+ 					ATLLoadedApp.getPrimaryApplication().stopService(Intent.CREATOR.createFromParcel(data));
+ 					return true;
++				case BROADCAST:
++					int resultCode = data.readInt();
++					receiveBroadcastHere(data, resultCode);
++					return true;
+ 				case ACQUIRE_PROVIDER:
+ 					reply.writeStrongBinder(ATLRemoteContentProvider.transportFor(data.readString()));
+ 					return true;
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 6a89c92..5e05bce 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -16,6 +16,7 @@ import android.app.UiModeManager;
+ import android.app.job.JobScheduler;
+ import android.atl.ATLLoadedApp;
+ import android.atl.ATLLoadedAppManager;
++import android.atl.ATLProcess;
+ import android.atl.annotation.Export;
+ import android.bluetooth.BluetoothManager;
+ import android.content.pm.ApplicationInfo;
+@@ -957,6 +958,21 @@ public abstract class Context {
+ 		if ("org.unifiedpush.android.distributor.REGISTER".equals(intent.getAction())) {
+ 			nativeRegisterUnifiedPush(intent.getStringExtra("token"), intent.getStringExtra("application"));
+ 		}
++		String targetPackage = intent.getComponent() != null ? intent.getComponent().getPackageName() : intent.getPackage();
++		if (targetPackage == null || targetPackage.equals(ATLLoadedApp.getPrimaryPackage().packageName))
++			ATLProcess.forwardBroadcast(intent, resultCode);
++		if (Looper.myLooper() == Looper.getMainLooper())
++			deliverBroadcast(intent, resultCode);
++		else // onReceive() runs on the main thread
++			new Handler(Looper.getMainLooper()).post(() -> deliverBroadcast(intent, resultCode));
++	}
++
++	/** @hide a broadcast another process of the app sent */
++	public void receiveBroadcastFromProcess(Intent intent, int resultCode) {
++		deliverBroadcast(intent, resultCode);
++	}
++
++	private void deliverBroadcast(final Intent intent, final int resultCode) {
+ 		for (ReceiverRegistry.Registration registration : receiverRegistrations) {
+ 			if (registration.filter.matchAction(intent.getAction())) {
+ 				/* the Context it was registered with (LoadedApk.ReceiverDispatcher.mContext), not the sender's */

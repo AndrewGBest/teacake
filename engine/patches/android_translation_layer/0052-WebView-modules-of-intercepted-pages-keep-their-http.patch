@@ -1,0 +1,107 @@
+From 42f1fb41886e9e4c29a5fd1b8bcc8b8d5a613261 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 19:20:29 +0000
+Subject: [PATCH] WebView: modules of intercepted pages keep their https URLs
+
+WebKit resolved relative imports against the atl-intercept:// URL of the
+response, so a module could be loaded twice under two URLs.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_webkit_WebView.c          | 68 +++++++++++++++++++
+ 1 file changed, 68 insertions(+)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index ec06841..202aac8 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -310,6 +310,66 @@ static char **intercept_parse(GBytes *bytes, GBytes **body)
+ 	return g_strsplit(head, "\n", -1);
+ }
+ 
++static void absolute_specifier(const GMatchInfo *match, GString *result, const char *base)
++{
++	g_autofree char *before = g_match_info_fetch_named(match, "before");
++	g_autofree char *specifier = g_match_info_fetch_named(match, "specifier");
++	g_autofree char *url = specifier && *specifier ? g_uri_resolve_relative(base, specifier, G_URI_FLAGS_NONE, NULL) : NULL;
++	if (url) {
++		g_autofree char *quote = g_match_info_fetch_named(match, "quote");
++		g_string_append_printf(result, "%s%s%s", before, url, quote);
++	} else if (g_str_has_prefix(before, "import.meta")) {
++		g_string_append_printf(result, "\"%s\"", base);
++	} else {
++		g_autofree char *all = g_match_info_fetch(match, 0);
++		g_string_append(result, all);
++	}
++}
++
++/* WebKit resolves the imports of a module against the URL its response came from. The page asked for the first module
++ * at its http(s) URL, so a chunk that imports it back ("./index.js", as Vite's do) would name it at its atl-intercept:
++ * URL, and WebKit would load and run it a second time: two Reacts, where the hooks of one are not set up. So the
++ * relative specifiers in the module, and import.meta.url, name the URLs the module has on Android. */
++static GBytes *intercept_absolute_imports(GBytes *body, const char *url)
++{
++	static GRegex *regex = NULL;
++	if (g_once_init_enter_pointer(&regex)) {
++		g_once_init_leave_pointer(&regex, g_regex_new("(?<before>\\b(?:from|import)\\s*\\(?\\s*(?<quote>[\"'`]))(?<specifier>\\.{0,2}/[^\"'`\\s$]*)\\g{quote}"
++		                                                "|(?<![.\\w$])(?<before>import\\.meta\\.url)\\b",
++		                                                G_REGEX_RAW | G_REGEX_OPTIMIZE | G_REGEX_DUPNAMES, 0, NULL));
++	}
++	gsize size;
++	const char *data = g_bytes_get_data(body, &size);
++	if (!size || size > G_MAXINT || !g_strstr_len(data, size, "import"))
++		return g_bytes_ref(body);
++	GString *result = NULL;
++	g_autoptr(GMatchInfo) match = NULL;
++	gsize copied = 0;
++	g_regex_match_full(regex, data, size, 0, 0, &match, NULL);
++	while (g_match_info_matches(match)) {
++		int start, end;
++		g_match_info_fetch_pos(match, 0, &start, &end);
++		if (!result)
++			result = g_string_sized_new(size + 4096);
++		g_string_append_len(result, data + copied, start - copied);
++		absolute_specifier(match, result, url);
++		copied = end;
++		if (!g_match_info_next(match, NULL))
++			break;
++	}
++	if (!result)
++		return g_bytes_ref(body);
++	g_string_append_len(result, data + copied, size - copied);
++	return g_string_free_to_bytes(result);
++}
++
++static bool is_javascript(const char *type, const char *url)
++{
++	g_autofree char *path = NULL;
++	return strstr(type, "javascript") || strstr(type, "ecmascript")
++	    || (g_uri_split(url, G_URI_FLAGS_NONE, NULL, NULL, NULL, NULL, &path, NULL, NULL, NULL) && (g_str_has_suffix(path, ".js") || g_str_has_suffix(path, ".mjs")));
++}
++
+ static void intercept_respond(WebKitURISchemeRequest *request, GBytes *bytes)
+ {
+ 	if (!bytes) {
+@@ -320,6 +380,12 @@ static void intercept_respond(WebKitURISchemeRequest *request, GBytes *bytes)
+ 	g_autoptr(GBytes) body = NULL;
+ 	char **line = intercept_parse(bytes, &body);
+ 	g_bytes_unref(bytes);
++	g_autofree char *url = intercept_original_uri(webkit_uri_scheme_request_get_uri(request));
++	if (url && g_strv_length(line) >= 3 && is_javascript(line[2], url)) {
++		GBytes *script = intercept_absolute_imports(body, url);
++		g_bytes_unref(body);
++		body = script;
++	}
+ 	g_autoptr(GInputStream) stream = g_memory_input_stream_new_from_bytes(body);
+ 	g_autoptr(WebKitURISchemeResponse) response = webkit_uri_scheme_response_new(stream, g_bytes_get_size(body));
+ 	if (g_strv_length(line) >= 3) {
+@@ -331,6 +397,8 @@ static void intercept_respond(WebKitURISchemeRequest *request, GBytes *bytes)
+ 			char *colon = strchr(*header, ':');
+ 			if (colon) {
+ 				*colon = '\0';
++				if (!g_ascii_strcasecmp(*header, "Content-Length")) // the stream has the length, and scripts are changed
++					continue;
+ 				soup_message_headers_append(headers, *header, g_strstrip(colon + 1));
+ 			}
+ 		}
