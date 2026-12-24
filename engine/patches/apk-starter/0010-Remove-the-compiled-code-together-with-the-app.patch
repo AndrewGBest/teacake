@@ -1,0 +1,74 @@
+From 2fba3dc771137408862676a3f7b47d0bfb40a2da Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 16:07:27 +0000
+Subject: [PATCH] Remove the compiled code together with the app
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/cli.py    |  3 +++
+ src/apk_starter/dexopt.py | 10 ++++++++++
+ tests/test_dexopt.py      | 16 ++++++++++++++++
+ 3 files changed, 29 insertions(+)
+
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index 8493d89..fb782c4 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -439,8 +439,11 @@ def remove_app(paths: Paths, pkg: str, purge: bool) -> list[str]:
+         for f in (paths.apk(pkg), paths.meta(pkg), paths.icon(pkg), paths.started(pkg), paths.launch_dir() / f"{pkg}.apk"):
+             f.unlink(missing_ok=True)
+         shutil.rmtree(paths.splits_dir(pkg), ignore_errors=True)
++        code = [paths.apk(pkg), paths.launch_dir() / f"{pkg}.apk", paths.splits_dir(pkg)]
+         if purge:
+             _delete_data(paths, pkg)
++            code.append(paths.data(pkg))
++        dexopt.remove_code(paths, *code)   # often larger than the app
+     return warnings
+ 
+ 
+diff --git a/src/apk_starter/dexopt.py b/src/apk_starter/dexopt.py
+index f08a0dc..84a86b3 100644
+--- a/src/apk_starter/dexopt.py
++++ b/src/apk_starter/dexopt.py
+@@ -338,6 +338,16 @@ def extract_natives(paths: Paths, pkg: str, apk: Path) -> None:
+         raise DexoptError(str(e)) from None
+ 
+ 
++def remove_code(paths: Paths, *locations: Path) -> None:
++    """Delete the compiled code of removed APKs, and of every file below a removed folder."""
++    names = tuple(str(p)[1:].replace("/", "@") + "@" for p in locations)
++    for folder in (dalvik_cache(paths), _state_dir(paths)):
++        with contextlib.suppress(FileNotFoundError):
++            for f in list(folder.iterdir()):
++                if f.name.startswith(names) and not f.is_dir():
++                    f.unlink(missing_ok=True)
++
++
+ def stale_installed(paths: Paths) -> list[str]:
+     """Installed apps whose compiled code is missing or not FULL for this Flatpak build."""
+     out = []
+diff --git a/tests/test_dexopt.py b/tests/test_dexopt.py
+index 1234c95..96a50ae 100644
+--- a/tests/test_dexopt.py
++++ b/tests/test_dexopt.py
+@@ -318,3 +318,19 @@ def test_native_libraries_of_the_abi_atl_picks_with_the_bridge(art, tmp_path, mo
+     lib = art.paths.data(PKG) / f"{PKG}.apk_" / "lib"
+     assert [p.read_bytes() for p in lib.glob("*/libfoo.so")] == [expected]
+     assert not [*lib.rglob("lib0.so")]                                             # nothing of the other ABI
++
++
++def test_remove_code_leaves_other_apps(art, tmp_path):
++    p = art.paths
++    mine, other = p.apps_dir() / "a.b.apk", p.apps_dir() / "a.b.c.apk"
++    part, dex = p.splits_dir("a.b") / "config.de.apk", p.data("a.b") / "code_cache" / "x.dex"
++    files = {}
++    for apk in (mine, other, part, dex):
++        files[apk] = [dexopt.cache_file(p, str(apk)), dexopt._vdex(dexopt.cache_file(p, str(apk))),
++                      dexopt._state_file(p, str(apk))]
++        for f in files[apk]:
++            f.parent.mkdir(parents=True, exist_ok=True)
++            f.write_bytes(b"x")
++    dexopt.remove_code(p, mine, p.splits_dir("a.b"), p.data("a.b"))
++    assert not any(f.exists() for apk in (mine, part, dex) for f in files[apk])
++    assert all(f.exists() for f in files[other])

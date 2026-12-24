@@ -1,0 +1,105 @@
+From 8a55568de0de4d9e19a0c600cdf3405f56fa8903 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 16:10:02 +0000
+Subject: [PATCH] No messages between attaching a window and its first layout,
+ as on Android
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/os/Looper.java       | 37 +++++++++++++++++++++++
+ src/api-impl/android/os/MessageQueue.java |  6 ++++
+ src/api-impl/android/view/Window.java     |  1 +
+ 3 files changed, 44 insertions(+)
+
+diff --git a/src/api-impl/android/os/Looper.java b/src/api-impl/android/os/Looper.java
+index 21406c9..f3b7acb 100644
+--- a/src/api-impl/android/os/Looper.java
++++ b/src/api-impl/android/os/Looper.java
+@@ -21,6 +21,9 @@ import android.atl.annotation.Export;
+ import android.util.Log;
+ import android.util.PrefixPrinter;
+ import android.util.Printer;
++import android.view.View;
++
++import java.util.ArrayList;
+ 
+ /**
+  * Class used to run a message loop for a thread.  Threads by default do
+@@ -123,6 +126,38 @@ public final class Looper {
+ 		loop(myLooper(), false);
+ 	}
+ 
++	/* views of windows that were attached and not laid out yet, and how long messages may still wait for them */
++	private static final ArrayList<View> sUnlaid = new ArrayList<>();
++	private static long sUnlaidDeadline;
++	private static final int LAYOUT_TIMEOUT_MILLIS = 500; // for a window that is not shown
++
++	/** @hide AOSP attaches, measures and lays out a new window in one call (ViewRootImpl.performTraversals()), so no
++	 * message runs in between. Here GTK lays it out with its next frame; until then the messages wait. Compose apps
++	 * rely on it: an effect of the first composition may use what only the first layout sets up. */
++	public static void waitForLayout(View root) {
++		sUnlaid.add(root);
++		sUnlaidDeadline = 0;
++	}
++
++	private static boolean waitsForLayout() {
++		for (int i = sUnlaid.size() - 1; i >= 0; i--) {
++			View root = sUnlaid.get(i);
++			if (root.isLaidOut() || !root.isAttachedToWindow())
++				sUnlaid.remove(i);
++		}
++		if (sUnlaid.isEmpty())
++			return false;
++		long now = SystemClock.uptimeMillis();
++		if (sUnlaidDeadline == 0)
++			sUnlaidDeadline = now + LAYOUT_TIMEOUT_MILLIS;
++		if (now >= sUnlaidDeadline) {
++			sUnlaid.clear();
++			return false;
++		}
++		sMainLooper.mQueue.pollAgainIn(4);
++		return true;
++	}
++
+ 	/**
+ 	 * Run the message queue in this thread. Be sure to call
+ 	 * {@link #quit()} to end the loop.
+@@ -156,6 +191,8 @@ public final class Looper {
+ 		//final long ident = Binder.clearCallingIdentity();
+ 
+ 		for (;;) {
++			if (me == sMainLooper && !nested && waitsForLayout())
++				return;
+ 			Message msg = queue.next(nested); // might block
+ 			if (msg == null) {
+ 				// No message indicates that the message queue is quitting.
+diff --git a/src/api-impl/android/os/MessageQueue.java b/src/api-impl/android/os/MessageQueue.java
+index fc948fc..1bca76b 100644
+--- a/src/api-impl/android/os/MessageQueue.java
++++ b/src/api-impl/android/os/MessageQueue.java
+@@ -148,6 +148,12 @@ public final class MessageQueue {
+ 		return next(main != null && main.mQueue == this);
+ 	}
+ 
++	/* of the main thread: GLib asks again after the time, or when a message comes */
++	void pollAgainIn(int millis) {
++		if (mPtr != 0)
++			nativePollOnce(mPtr, millis);
++	}
++
+ 	/* nested: a loop of the app on the main thread (Looper.loop()), which waits in GLib's main loop instead of
+ 	 * returning to it */
+ 	Message next(boolean nested) {
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 0c923ee..5642de8 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -181,6 +181,7 @@ public class Window {
+ 				if (Window.this.callback != null)
+ 					Window.this.callback.onAttachedToWindow();
+ 				Window.this.requestApplyInsets();
++				Looper.waitForLayout(this);
+ 			}
+ 
+ 			@Override

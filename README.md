@@ -96,6 +96,9 @@ Known not to work:
 
 ## Limits
 
+- Neither engine has Google's services at first, and apps that insist on them
+  may not work. Droidloom has them as an extra package, `droidloom-gapps`, which
+  is not tested with Teacake yet.
 - Droidloom needs a Wayland session, and its ARM packages are for Arch Linux
   ARM only.
 - After its first start, Droidloom starts Android at every login. To have it
