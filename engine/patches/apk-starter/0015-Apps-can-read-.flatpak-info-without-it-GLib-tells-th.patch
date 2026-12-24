@@ -1,0 +1,43 @@
+From a140c901a5b0bfd86c8337f950c9d19d764acbb6 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 21:18:55 +0000
+Subject: [PATCH] Apps can read /.flatpak-info: without it GLib tells them that
+ there is no network
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/confine.py | 2 ++
+ tests/test_confine.py      | 9 +++++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/src/apk_starter/confine.py b/src/apk_starter/confine.py
+index ec97bc1..28c5454 100644
+--- a/src/apk_starter/confine.py
++++ b/src/apk_starter/confine.py
+@@ -172,6 +172,8 @@ class Confined(isolation.Sandbox):
+         # An older Flatpak gives all devices where a newer one gives the game controllers. The camera only comes
+         # through the desktop, which asks the user
+         rules += [(node, ALL) for node in Path("/dev").iterdir() if not node.name.startswith(CAMERAS)]
++        # GLib and GTK read what the Flatpak may do; without it GLib says that there is no network
++        ro.append(Path("/.flatpak-info"))
+         rules += [(p, READ) for p in [*ro, code, *self.files]] + [(p, ALL) for p in rw]
+         for name, folder in self._user_dirs().items():
+             if name not in MEDIA or not folder.is_dir():
+diff --git a/tests/test_confine.py b/tests/test_confine.py
+index 7c0d388..254f2b4 100644
+--- a/tests/test_confine.py
++++ b/tests/test_confine.py
+@@ -106,3 +106,12 @@ def test_the_internet_needs_the_permission(home):
+ def test_no_io_uring(home):
+     script = "import ctypes; l = ctypes.CDLL(None, use_errno=True); print(l.syscall(425, 1, None), ctypes.get_errno())"
+     assert run(home, info("INTERNET"), script) == "-1 38"
++
++
++def test_glib_may_read_what_the_flatpak_can_do(home):
++    """GLib takes the network for missing if it cannot read the file (GitNex, Breezy Weather)."""
++    paths = Paths(home / "data", home / "cache", Path("/app"))
++    confined = confine.Confined(paths, info(), "id", {"HOME": str(home)}, ())
++    confined.sockets.mkdir(parents=True)
++    confined._prepare_home(confined._desktop_config())
++    assert (Path("/.flatpak-info"), confine.READ) in confined._rules()

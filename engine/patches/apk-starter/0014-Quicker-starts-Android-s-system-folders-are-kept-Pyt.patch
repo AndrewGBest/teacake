@@ -1,0 +1,310 @@
+From 6ede4306aa003acddfdcbf562e1796e77ee0f0aa Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 20:56:57 +0000
+Subject: [PATCH] Quicker starts: Android's system folders are kept, Python's
+ code comes compiled, the full compile waits
+
+Also: cameras only through the desktop, shaders for rounded shapes and symbolic icons
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ io.github.Jimbambuli.ApkStarter.yml |  4 +-
+ src/apk_starter/androidroot.py      | 92 ++++++++++++++++++++++-------
+ src/apk_starter/cli.py              |  5 ++
+ src/apk_starter/confine.py          | 13 ++--
+ src/apk_starter/dexopt.py           |  5 +-
+ src/apk_starter/shaders.py          | 25 ++++++--
+ 6 files changed, 113 insertions(+), 31 deletions(-)
+
+diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
+index 5227acc..c1110e7 100644
+--- a/io.github.Jimbambuli.ApkStarter.yml
++++ b/io.github.Jimbambuli.ApkStarter.yml
+@@ -63,8 +63,10 @@ build-options:
+     JAVA_HOME: /usr/lib/sdk/openjdk21/jvm/openjdk-21
+ 
+ # ART's boot image and the code of ATL's jars, once for everybody instead of at everybody's first start. After all
+-# modules, since flatpak-builder strips each module's ELF files, which these are too.
++# modules, since flatpak-builder strips each module's ELF files, which these are too. Python's compiled code likewise:
++# /app is read only later, and the times of its files are not those that Python would compare.
+ cleanup-commands:
++  - python3 -m compileall -q --invalidation-mode unchecked-hash /app/share/apk-starter/apk_starter
+   - PYTHONPATH=/app/share/apk-starter python3 -c 'from apk_starter import dexopt, paths; import os;
+     dexopt.ship_runtime(paths.Paths.from_env(os.environ))'
+ 
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+index 9b70214..b0034d7 100644
+--- a/src/apk_starter/androidroot.py
++++ b/src/apk_starter/androidroot.py
+@@ -7,14 +7,19 @@ Flatpak's sandbox is a tmpfs of its own that the app may write to, so the paths
+ /system/fonts and stops the app without that folder; the C library of ARM code reads the time zones from its own. Each
+ start of an app has its own sandbox (flatpak run), so they always belong to the one app that runs in it."""
+ import base64
++import contextlib
+ import hashlib
+ import itertools
+ import os
+ import re
++import shutil
+ import struct
+ import subprocess
++import tempfile
++import time
+ from pathlib import Path
+ 
++from .dexopt import FLATPAK_INFO, runtime_key
+ from .paths import Paths
+ 
+ GETPROP = """#!/bin/sh
+@@ -96,7 +101,7 @@ def _time_zones(zoneinfo: Path, root: Path) -> None:
+     header = struct.pack(">12s3I", b"tzdata2025a", start, start + len(index), start + len(index) + len(data))
+     file.parent.mkdir(parents=True, exist_ok=True)
+     file.write_bytes(header + index + data)
+-    _link(root / TZDATA[1], file)
++    _link(root / TZDATA[1], os.path.relpath(file, (root / TZDATA[1]).parent))
+ 
+ 
+ def _fonts(paths: Paths, system: Path) -> None:
+@@ -177,7 +182,69 @@ def _certificates(bundle: Path, root: Path) -> None:
+         name = hashlib.md5(subject, usedforsecurity=False).digest()[3::-1].hex()
+         number = next(i for i in itertools.count() if not (folder / f"{name}.{i}").exists())
+         (folder / f"{name}.{number}").write_text(pem + "\n")
+-    _link(root / CERTIFICATES[1], folder)
++    _link(root / CERTIFICATES[1], os.path.relpath(folder, (root / CERTIFICATES[1]).parent))
++
++
++def _programs(paths: Paths, sdk: int, programs: Path) -> None:
++    """Android's programs (toybox): those of the runtime have the same names."""
++    programs.mkdir(parents=True)
++    for name in os.listdir("/usr/bin"):
++        os.symlink(f"/usr/bin/{name}", f"{programs}/{name}")
++    loader = paths.prefix / "libexec/bionic/linker64"
++    if loader.is_file():
++        (programs / "linker64").symlink_to(loader)
++    getprop = programs / "getprop"
++    getprop.unlink(missing_ok=True)
++    release = sdk - 20 if sdk >= 33 else 12 if sdk >= 31 else sdk - 19 if sdk >= 28 else 8
++    getprop.write_text(GETPROP.replace("{sdk}", str(sdk)).replace("{release}", str(release)), encoding="utf-8")
++    getprop.chmod(0o755)
++
++
++FONT_FOLDERS = ("/usr/share/fonts", "/usr/local/share/fonts", "/run/host/fonts", "/run/host/local-fonts",
++                "/run/host/user-fonts")
++KEEP_S = 30 * 24 * 3600
++
++
++def _state(paths: Paths, sdk: int) -> str:
++    """Changes when the files below /system would: with the build, the runtime, the Android version, the fonts of the
++    computer (a folder's time changes with what is in it) and its certificates."""
++    parts = [runtime_key(paths), str(sdk)]
++    with contextlib.suppress(OSError, UnicodeError):
++        parts += re.findall(r"(?m)^runtime-commit=.*", FLATPAK_INFO.read_text(encoding="utf-8"))
++    with contextlib.suppress(OSError):
++        parts.append(str(os.stat("/etc/ssl/certs/ca-certificates.crt").st_mtime_ns))
++    for top in FONT_FOLDERS:
++        parts += [f"{folder} {os.stat(folder).st_mtime_ns}" for folder, _folders, _files in os.walk(top)]
++    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:24]
++
++
++def _android(paths: Paths, sdk: int) -> Path:
++    """The folders system/ and apex/, which are the same for all apps. Making them takes a quarter of a second, much
++    longer on a slow computer, so they are kept."""
++    folder = shared(paths)
++    made = folder / _state(paths, sdk)
++    if made.is_dir():
++        os.utime(made)
++        return made
++    folder.mkdir(parents=True, exist_ok=True)
++    for old in folder.iterdir():
++        if time.time() - old.stat().st_mtime > KEEP_S:
++            shutil.rmtree(old, ignore_errors=True)
++    tmp = Path(tempfile.mkdtemp(dir=folder))
++    tmp.chmod(0o755)
++    _time_zones(Path("/usr/share/zoneinfo"), tmp)
++    _certificates(Path("/etc/ssl/certs/ca-certificates.crt"), tmp)
++    _fonts(paths, tmp / "system")
++    _programs(paths, sdk, tmp / "system/bin")
++    try:
++        tmp.rename(made)
++    except OSError:                                       # another app was faster
++        shutil.rmtree(tmp, ignore_errors=True)
++    return made
++
++
++def shared(paths: Paths) -> Path:
++    return paths.cache_home / "apk-starter" / "android"
+ 
+ 
+ def prepare(paths: Paths, pkg: str, sdk: int, root: Path = Path("/")) -> None:
+@@ -188,23 +255,8 @@ def prepare(paths: Paths, pkg: str, sdk: int, root: Path = Path("/")) -> None:
+         _link(root / "data/user/0", root / "data/data")
+         _link(root / "storage/emulated/0", files)
+         _link(root / "sdcard", files)
+-        _time_zones(Path("/usr/share/zoneinfo"), root)
+-        _certificates(Path("/etc/ssl/certs/ca-certificates.crt"), root)
+-        _fonts(paths, root / "system")
+-        programs = root / "system/bin"
+-        if programs.is_dir():
+-            return
+-        # Android's programs (toybox): those of the runtime have the same names
+-        programs.mkdir(parents=True)
+-        for name in os.listdir("/usr/bin"):
+-            (programs / name).symlink_to(f"/usr/bin/{name}")
+-        loader = paths.prefix / "libexec/bionic/linker64"
+-        if loader.is_file():
+-            (programs / "linker64").symlink_to(loader)
+-        getprop = programs / "getprop"
+-        getprop.unlink(missing_ok=True)
+-        release = sdk - 20 if sdk >= 33 else 12 if sdk >= 31 else sdk - 19 if sdk >= 28 else 8
+-        getprop.write_text(GETPROP.replace("{sdk}", str(sdk)).replace("{release}", str(release)), encoding="utf-8")
+-        getprop.chmod(0o755)
++        android = _android(paths, sdk)
++        for name in ("system", "apex"):
++            _link(root / name, android / name)
+     except (OSError, ValueError, IndexError):
+         pass
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index 27c7088..a44d34d 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -28,6 +28,7 @@ from .run import (read_build_info, run_atl)
+ 
+ VERSION = "0.9.6"
+ COMPILE_GRACE_S = 20.0      # how long the end of the app waits for the full compile that runs in the background
++COMPILE_DELAY_S = 10.0      # after a start, so that a slow computer has the first seconds for the app itself
+ APP_ID = "io.github.Jimbambuli.ApkStarter"
+ # A test build's menu entries and windows are its own (profile), so they do not replace those of stable.
+ _PROFILE = os.environ.get("APK_STARTER_PROFILE", "")
+@@ -675,7 +676,10 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+     if paths.meta(info.package).is_file():         # «last started» in the window
+         with contextlib.suppress(OSError):
+             paths.started(info.package).touch()
++    ending = threading.Event()
++
+     def in_background() -> None:
++        ending.wait(COMPILE_DELAY_S)
+         if confine.enabled(env):
+             shaders.make(paths, child_env)              # for the next app's first start
+         _compile_later(paths, env, later)
+@@ -708,6 +712,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+         # the Flatpak instance (and every process in it) ends with this one: a compile that is nearly done may
+         # finish, a long one is given up (renamed into place only when done, tried again at the next start), so
+         # that closing the last window always ends the Starter
++        ending.set()
+         background.join(COMPILE_GRACE_S)
+ 
+ 
+diff --git a/src/apk_starter/confine.py b/src/apk_starter/confine.py
+index fba9132..ec97bc1 100644
+--- a/src/apk_starter/confine.py
++++ b/src/apk_starter/confine.py
+@@ -30,7 +30,7 @@ import sys
+ from collections.abc import Callable, Iterable, Mapping
+ from pathlib import Path
+ 
+-from . import isolation, shaders
++from . import androidroot, isolation, shaders
+ from .apkinfo import ApkInfo
+ from .paths import Paths
+ 
+@@ -41,8 +41,9 @@ MEDIA = {"PICTURES": (*ALL_FILES, "READ_MEDIA_IMAGES"), "VIDEOS": (*ALL_FILES, "
+          "MUSIC": (*ALL_FILES, "READ_MEDIA_AUDIO"), "DOCUMENTS": ALL_FILES, "DOWNLOAD": ALL_FILES}
+ # The sandbox's folders without anything of the user in them; /home and /var (where Flatpak shows the data of all
+ # apps once more) are missing here on purpose
+-SYSTEM = ("app", "usr", "etc", "bin", "sbin", "lib", "lib32", "lib64", "proc", "sys", "dev", "tmp", "run",
++SYSTEM = ("app", "usr", "etc", "bin", "sbin", "lib", "lib32", "lib64", "proc", "sys", "tmp", "run",
+           "data", "storage", "sdcard", "system", "apex")
++CAMERAS = ("video", "media", "v4l")
+ 
+ # linux/landlock.h; the system calls have the same numbers on all of Linux's architectures
+ CREATE_RULESET, ADD_RULE, RESTRICT_SELF = 444, 445, 446
+@@ -92,7 +93,8 @@ def _ruleset(rules: list[tuple[Path, int]]) -> int:
+             continue                    # not there
+         try:
+             allowed = rights & handled if os.path.isdir(f"/proc/self/fd/{fd}") else rights & handled & FILE
+-            if _libc.syscall(ADD_RULE, ruleset, PATH_BENEATH, struct.pack("=Qi", allowed, fd), 0) < 0:
++            if _libc.syscall(ADD_RULE, ruleset, PATH_BENEATH, struct.pack("=Qi", allowed, fd), 0) < 0 \
++                    and ctypes.get_errno() != errno.EBADFD:             # a pipe (/dev/stderr): no rules apply to it
+                 raise OSError(ctypes.get_errno(), "landlock_add_rule", str(path))
+         except BaseException:
+             os.close(ruleset)
+@@ -162,11 +164,14 @@ class Confined(isolation.Sandbox):
+ 
+     def _rules(self) -> list[tuple[Path, int]]:
+         rw, ro, _rw_try, _ro_try = self.exposed()
+-        ro.append(self.paths.cache_home / "fontconfig")
++        ro += [self.paths.cache_home / "fontconfig", androidroot.shared(self.paths)]
+         home = Path(self.env.get("HOME", "/"))
+         ro += [*self._desktop_config().values(), home / ".themes", home / ".local/share/themes"]
+         code = Path(__file__).resolve().parent.parent
+         rules = [(Path("/", name), ALL) for name in SYSTEM]
++        # An older Flatpak gives all devices where a newer one gives the game controllers. The camera only comes
++        # through the desktop, which asks the user
++        rules += [(node, ALL) for node in Path("/dev").iterdir() if not node.name.startswith(CAMERAS)]
+         rules += [(p, READ) for p in [*ro, code, *self.files]] + [(p, ALL) for p in rw]
+         for name, folder in self._user_dirs().items():
+             if name not in MEDIA or not folder.is_dir():
+diff --git a/src/apk_starter/dexopt.py b/src/apk_starter/dexopt.py
+index df132a3..9aee002 100644
+--- a/src/apk_starter/dexopt.py
++++ b/src/apk_starter/dexopt.py
+@@ -207,11 +207,14 @@ def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str,
+     tmp = out.parent / f".apk-starter-{os.getpid()}-{time.monotonic_ns()}"
+     tmp.mkdir()
+     isa, features = ISAS[platform.machine()]
++    jobs = len(os.sched_getaffinity(0))
++    if idle:                                        # next to a running app: half of the processor, less memory
++        jobs = max(1, jobs // 2)
+     try:
+         proc = _run(["dex2oat", f"--dex-file={location}", f"--oat-file={tmp / out.name}",
+                      f"--instruction-set={isa}", f"--instruction-set-features={features}", "--host",
+                      f"--boot-image={boot_image(paths)}", f"--class-loader-context={context}",
+-                     f"--compiler-filter={flt}", f"-j{len(os.sched_getaffinity(0))}"],
++                     f"--compiler-filter={flt}", f"-j{jobs}"],
+                     env, idle, (lambda: urgent_active(paths, own=location)) if pausable else None)
+         if proc.returncode != 0 or not (tmp / out.name).is_file():
+             raise DexoptError(_failure(proc))
+diff --git a/src/apk_starter/shaders.py b/src/apk_starter/shaders.py
+index c9e5bca..4cdeb51 100644
+--- a/src/apk_starter/shaders.py
++++ b/src/apk_starter/shaders.py
+@@ -92,11 +92,14 @@ def _draw() -> None:
+                  Gdk.MemoryFormat.R8G8B8A8)]
+     text = window.create_pango_layout("Aa 1 \u2764\ufe0f")
+     text.set_font_description(Pango.FontDescription.from_string("sans 14"))
+-    stops = []
+-    for offset, name in ((0, "red"), (1, "#0000ff80")):
+-        stop = Gsk.ColorStop()
+-        stop.offset, stop.color = offset, color(name)
+-        stops.append(stop)
++
++    def gradient(*colors: str) -> list[Gsk.ColorStop]:
++        stops = [Gsk.ColorStop() for _ in colors]
++        for i, (stop, name) in enumerate(zip(stops, colors)):
++            stop.offset, stop.color = i / (len(colors) - 1), color(name)
++        return stops
++
++    stops, solid = gradient("red", "#0000ff80"), gradient("#eee", "#ddd")
+ 
+     def shapes(s: Gtk.Snapshot) -> None:
+         area = rect(10.5, 10.5, 60, 40)
+@@ -116,6 +119,18 @@ def _draw() -> None:
+         s = Gtk.Snapshot()
+         s.scale(scale, scale)
+         shapes(s)
++        grey = Graphene.Matrix().init_from_float([0.3, 0.3, 0.3, 0] * 3 + [0, 0, 0, 1])     # symbolic icons
++        s.push_color_matrix(grey, Graphene.Vec4().init(0, 0, 0, 0))
++        s.append_texture(textures[0], rect(10, 10, 32, 32))
++        s.pop()
++        for radius in (4, 20):                              # a filled round shape, with a colour and a gradient
++            s.push_rounded_clip(rounded(rect(10, 10, 40, 40), radius))
++            s.append_color(color("teal"), rect(10, 10, 40, 40))
++            s.pop()
++            s.push_rounded_clip(rounded(rect(10, 10, 40, 40), radius))
++            s.append_linear_gradient(rect(0, 0, 90, 90), Graphene.Point().init(0, 0), Graphene.Point().init(0, 50), stops)
++            s.append_linear_gradient(rect(0, 0, 90, 90), Graphene.Point().init(0, 0), Graphene.Point().init(0, 50), solid)
++            s.pop()
+         for bounds in (rounded(rect(5, 5, 90, 90), 12), rounded(rect(5.5, 5.5, 90, 90), 0)):
+             s.push_rounded_clip(bounds)
+             shapes(s)

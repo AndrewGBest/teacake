@@ -1,0 +1,268 @@
+From e90c3af506e46d5633346333a91c5ecd9ac2e4fe Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 21:18:55 +0000
+Subject: [PATCH] The microphone needs the user's permission; dialogs can go
+ without a title; databases opened by name
+
+Whoever may play sound on the desktop can also record it, so apps got the microphone without a question. The first requestPermissions() for RECORD_AUDIO now asks, as on Android, and AudioRecord stays silent without the answer.
+
+Dialog installed its window's decor before the app could ask for FEATURE_NO_TITLE, and alerts got their title twice.
+
+Context.openOrCreateDatabase() opened a relative name in the current folder (Moonlight).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/Activity.java        |  12 +-
+ src/api-impl/android/app/Dialog.java          |   2 +-
+ .../android/atl/MicrophonePermission.java     | 112 ++++++++++++++++++
+ src/api-impl/android/content/Context.java     |   2 +-
+ .../android/content/pm/PackageManager.java    |   2 +-
+ src/api-impl/android/media/AudioRecord.java   |   8 +-
+ src/api-impl/android/view/Window.java         |   6 +
+ src/api-impl/meson.build                      |   1 +
+ 8 files changed, 137 insertions(+), 8 deletions(-)
+ create mode 100644 src/api-impl/android/atl/MicrophonePermission.java
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index a88ab42..101ee95 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -3021,8 +3021,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	public void requestPermissions(String[] permissions, final int requestCode, final int deviceId) {
+ 		if (requestCode < 0)
+ 			throw new IllegalArgumentException("requestCode should be >= 0");
+-		// ATL has no permission dialog: like AOSP, the answer always arrives later on the main thread, here with the
+-		// current grant state of each permission. The camera is the exception: the desktop asks for it
++		// Like AOSP, the answer always arrives later on the main thread, here with the current grant state of each
++		// permission. ATL asks the user for the microphone, the desktop for the camera; there is no other dialog
+ 		final String[] requested = permissions.clone();
+ 		final Runnable answer = new Runnable() {
+ 			public void run() {
+@@ -3032,6 +3032,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 				onRequestPermissionsResult(requestCode, requested, results, deviceId);
+ 			}
+ 		};
++		if (java.util.Arrays.asList(requested).contains(android.Manifest.permission.RECORD_AUDIO)
++		    && android.atl.MicrophonePermission.needsQuestion())
++			new Handler(Looper.getMainLooper()).post(() -> android.atl.MicrophonePermission.ask(this, () -> answerPermissions(requested, answer)));
++		else
++			answerPermissions(requested, answer);
++	}
++
++	private void answerPermissions(String[] requested, final Runnable answer) {
+ 		final Handler handler = new Handler(Looper.getMainLooper());
+ 		if (java.util.Arrays.asList(requested).contains(android.Manifest.permission.CAMERA)
+ 		    && PackageManager.canAskForCamera(getPackageName())) {
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index afb8679..fecffe1 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -99,7 +99,7 @@ public class Dialog implements Window.Callback, DialogInterface, KeyEvent.Callba
+ 		}
+ 		inAppWindow = ownerActivity != null;
+ 		window = new Window(this.context, this);
+-		nativePtr = nativeInit(window.getDecorView().gtkWidget());
++		nativePtr = nativeInit(window.decorWidget());
+ 
+ 		window.set_native_window(nativePtr);
+ 
+diff --git a/src/api-impl/android/atl/MicrophonePermission.java b/src/api-impl/android/atl/MicrophonePermission.java
+new file mode 100644
+index 0000000..cb1828b
+--- /dev/null
++++ b/src/api-impl/android/atl/MicrophonePermission.java
+@@ -0,0 +1,112 @@
++package android.atl;
++
++import java.io.File;
++import java.io.IOException;
++import java.nio.file.Files;
++
++import android.Manifest;
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.ContextWrapper;
++import android.content.pm.PackageManager;
++import android.content.res.Configuration;
++import android.content.res.Resources;
++
++/* The one permission that nobody else asks the user for: the desktop has a question for the camera and the location,
++ * but whoever may play sound may also record it. As on Android, the app gets the microphone after it asked for it
++ * and the user agreed; the answer is kept beside the app's data folder. */
++public final class MicrophonePermission {
++	private MicrophonePermission() {}
++
++	private static final String ALLOWED = "allowed";
++	private static final String DENIED = "denied";
++	private static final String DENIED_TWICE = "denied twice"; // from then on Android does not ask any more
++
++	private static File file() {
++		String folder = System.getenv("ANDROID_APP_DATA_DIR");
++		return folder != null ? new File(folder, "microphone") : null;
++	}
++
++	private static String answer() {
++		File file = file();
++		if (file == null || !file.isFile())
++			return "";
++		try {
++			return new String(Files.readAllBytes(file.toPath())).trim();
++		} catch (IOException e) {
++			return "";
++		}
++	}
++
++	private static ATLLoadedApp app() {
++		return ATLLoadedApp.getPrimaryApplication();
++	}
++
++	private static boolean requested() {
++		return app().pkg.requestedPermissions.contains(Manifest.permission.RECORD_AUDIO)
++		    && !PackageManager.deniedByUser(Manifest.permission.RECORD_AUDIO);
++	}
++
++	/** apps from before Android 6 do not ask; Android grants them what their manifest names */
++	public static boolean granted() {
++		return requested() && (app().pkg.applicationInfo.targetSdkVersion < 23 || file() == null || answer().equals(ALLOWED));
++	}
++
++	public static boolean deniedOnce() {
++		return requested() && !granted() && answer().equals(DENIED);
++	}
++
++	/** whether Activity.requestPermissions() has to show the question */
++	public static boolean needsQuestion() {
++		return requested() && !granted() && !answer().equals(DENIED_TWICE)
++		    && android.media.AudioRecord.microphonePresent();
++	}
++
++	private static void keep(String answer) {
++		try {
++			Files.write(file().toPath(), answer.getBytes());
++		} catch (IOException e) {
++			e.printStackTrace();
++		}
++	}
++
++	/** the activity, without the app's own theme and view classes: those would restyle the question */
++	private static class PlainContext extends ContextWrapper {
++		private final Resources.Theme theme;
++
++		PlainContext(Activity activity) {
++			super(activity);
++			theme = activity.getResources().newTheme();
++		}
++
++		@Override
++		public Resources.Theme getTheme() {
++			return theme;
++		}
++
++		@Override
++		public Object getSystemService(String name) {
++			if (LAYOUT_INFLATER_SERVICE.equals(name))
++				return getApplicationContext().getSystemService(name);
++			return super.getSystemService(name);
++		}
++	}
++
++	/** then runs once the user has answered, also when they close the question without an answer */
++	public static void ask(Activity activity, Runnable then) {
++		Resources system = Resources.getSystem();
++		String action = system.getString(com.android.internal.R.string.permgroupdesc_microphone);
++		CharSequence label = activity.getApplicationInfo().loadLabel(activity.getPackageManager());
++		boolean night = (activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
++		int theme = night ? android.R.style.Theme_DeviceDefault_Dialog_Alert : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
++		boolean before = answer().equals(DENIED);
++		AlertDialog dialog = new AlertDialog.Builder(new PlainContext(activity), theme)
++		    .setTitle(label + " \u2013 " + system.getString(com.android.internal.R.string.permgrouplab_microphone))
++		    .setMessage(action.substring(0, 1).toUpperCase() + action.substring(1) + "?")
++		    .setPositiveButton(com.android.internal.R.string.allow, (d, which) -> keep(ALLOWED))
++		    .setNegativeButton(com.android.internal.R.string.deny, (d, which) -> keep(before ? DENIED_TWICE : DENIED))
++		    .create();
++		dialog.setOnDismissListener(d -> then.run());
++		dialog.show();
++	}
++}
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 793703e..6c83c3c 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -1468,7 +1468,7 @@ public abstract class Context {
+ 		if ((mode & MODE_NO_LOCALIZED_COLLATORS) != 0) {
+ 			flags |= SQLiteDatabase.NO_LOCALIZED_COLLATORS;
+ 		}
+-		SQLiteDatabase db = SQLiteDatabase.openDatabase(filename, factory, flags, errorHandler);
++		SQLiteDatabase db = SQLiteDatabase.openDatabase(getDatabasePath(filename).getPath(), factory, flags, errorHandler);
+ 		return db;
+ 	}
+ 
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 183d4dd..6b765eb 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2564,7 +2564,7 @@ public class PackageManager {
+ 	public boolean shouldShowRequestPermissionRationale(String permName) {
+ 		if (checkPermission(permName, android.atl.ATLLoadedApp.getPrimaryApplication().pkg.packageName) == PERMISSION_GRANTED)
+ 			return false;
+-		if (!deniedByUser(permName))
++		if (!deniedByUser(permName) && !(android.Manifest.permission.RECORD_AUDIO.equals(permName) && android.atl.MicrophonePermission.deniedOnce()))
+ 			return false;
+ 		try {
+ 			getPermissionInfo(permName, 0);
+diff --git a/src/api-impl/android/media/AudioRecord.java b/src/api-impl/android/media/AudioRecord.java
+index cabb0ad..9dc0e95 100644
+--- a/src/api-impl/android/media/AudioRecord.java
++++ b/src/api-impl/android/media/AudioRecord.java
+@@ -26,8 +26,10 @@ public class AudioRecord implements AudioRouting, MicrophoneDirection, AudioReco
+ 
+ 	/** in a Flatpak the microphone is PulseAudio's (--socket=pulseaudio); outside only with ATL_UGLY_ENABLE_MICROPHONE */
+ 	public static boolean microphoneAvailable() {
+-		if (android.content.pm.PackageManager.deniedByUser("android.permission.RECORD_AUDIO"))
+-			return false;                   // switched off for this app
++		return android.atl.MicrophonePermission.granted() && microphonePresent();
++	}
++
++	public static boolean microphonePresent() {
+ 		return System.getenv("ATL_UGLY_ENABLE_MICROPHONE") != null || new java.io.File("/.flatpak-info").exists();
+ 	}
+ 
+@@ -69,7 +71,7 @@ public class AudioRecord implements AudioRouting, MicrophoneDirection, AudioReco
+ 				break;
+ 		}
+ 		/* AOSP: without RECORD_AUDIO the native setup fails and the AudioRecord stays uninitialized */
+-		if (!android.content.pm.PackageManager.deniedByUser("android.permission.RECORD_AUDIO"))
++		if (android.atl.MicrophonePermission.granted())
+ 			pcm_handle = native_constructor(streamType, sampleRateInHz, channelConfig, audioFormat, bufferSizeInBytes);
+ 	}
+ 
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index cc73bd3..4e624c5 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -1054,6 +1054,12 @@ public class Window {
+ 		return decorView != null ? decorView.getRootSurfaceControl() : null;
+ 	}
+ 
++	/** @hide the GTK widget of the decor view for the new window of a dialog. The decor is not installed yet: the
++	 * dialog can still ask for features, usually for no title */
++	public long decorWidget() {
++		return decorView.gtkWidget();
++	}
++
+ 	public View getDecorView() {
+ 		installDecor();
+ 		return decorView;
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 12f8319..3cf64bb 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -446,6 +446,7 @@ srcs = [
+ 	'android/atl/ATLProvider.java',
+ 	'android/atl/ATLRawDocumentsProvider.java',
+ 	'android/atl/ATLSecrets.java',
++	'android/atl/MicrophonePermission.java',
+ 	'android/atl/ATLRemoteContentProvider.java',
+ 	'android/atl/ATLStubHits.java',
+ 	'android/atl/ATLViewDump.java',

@@ -123,16 +123,18 @@ area of its own that the Linux kernel guards (Landlock and seccomp):
   Downloads, only if its manifest names Android's permission for them. An app
   without it gets a folder of its own in Downloads.
 - It is offline unless its manifest asks for the internet.
-- For the webcam and the location the desktop asks you first.
+- For the webcam and the location the desktop asks you first, for the
+  microphone the app's window does, when the app wants to record.
 
 What this does not do yet:
 
 - Android asks you when an app wants a permission. Here, what the manifest names
-  is granted; you can switch permissions off for each app in APK Starter's window.
+  is granted, except for the three above; you can switch permissions off for each app in APK Starter's window.
 - An app that is made to break out still has ways: it can ask the desktop to
   start another program in APK Starter's Flatpak, which can read the data of the
   other Android apps there. On X11, any program can also watch the keyboard.
-- The microphone is not guarded against an app's own native code.
+- The question for the microphone does not stop an app that is made to break
+  out: it can reach the desktop's sound server directly.
 
 Droidloom runs a real Android system with Android's own rules for apps.
 

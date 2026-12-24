@@ -358,7 +358,10 @@ def engine_log(path):
     lines = [line for line in text.splitlines() if "packed reloc" not in line]
     problem = r"bionic_linker|Exception|Error|FATAL|[Ff]atal|SIG[A-Z]|Caused|^\s+at |#\d\d pc "
     _, main, stack = threads.partition('"main"')
-    chosen = [line for line in lines if re.search(problem, line)][-80:] + ["…"] + lines[-15:] + (main + stack).splitlines()[:40]
+    problems = [line for line in lines if re.search(problem, line)]
+    if len(problems) > 100:                             # the first one is often the cause of all the others
+        problems = problems[:50] + ["…"] + problems[-50:]
+    chosen = problems + ["…"] + lines[-15:] + (main + stack).splitlines()[:40]
     return [f"LOG {line[:600]}" for line in chosen]
 
 

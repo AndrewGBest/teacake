@@ -406,7 +406,7 @@ steps = ["tap 93.5 9.7", "wait 3", "type music", "see music"]
 name = "GitNex"
 package = "org.mian.gitnex"
 kind = "tool"
-steps = ["tap Instance URL", "type codeberg.org", "see codeberg.org"]
+steps = ["see Token", "tap 40 45.5", "type git.example.com", "see git.example.com"]
 
 [[app]]
 name = "Baby Dots"
