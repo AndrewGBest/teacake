@@ -1,0 +1,447 @@
+From 963c0a85760bf76a2a09d6a190bf7452ff18524d Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 06:14:59 +0000
+Subject: [PATCH] Start programs for Android that apps ship
+
+execve() and its relatives load them with bionic_exec, as there is no
+/system/bin/linker64. Used by ART's ProcessBuilder too.
+---
+ libc/libc-exec.c              |  87 +++++++++++++++++++++++++
+ libc/libc.c                   |  14 ++--
+ linker/dlfcn.h                |   1 +
+ linker/exec.c                 | 115 +++++++++++++++++++++++++++++++++
+ main_executable/bionic_exec.c | 116 ++++++++++++++++++++++++++++++++++
+ meson.build                   |  16 +++++
+ 6 files changed, 339 insertions(+), 10 deletions(-)
+ create mode 100644 libc/libc-exec.c
+ create mode 100644 linker/exec.c
+ create mode 100644 main_executable/bionic_exec.c
+
+diff --git a/libc/libc-exec.c b/libc/libc-exec.c
+new file mode 100644
+index 0000000..340b88c
+--- /dev/null
++++ b/libc/libc-exec.c
+@@ -0,0 +1,87 @@
++/* exec*() of apps' native code: as bionic's (libc/bionic/exec.cpp), on bionic_execve() (linker/exec.c), which also
++ * starts programs for Android */
++#include <alloca.h>
++#include <errno.h>
++#include <limits.h>
++#include <paths.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "../linker/dlfcn.h"
++
++int bionic_execv(const char *name, char *const *argv)
++{
++	return bionic_execve(name, argv, environ);
++}
++
++int bionic_execvpe(const char *name, char *const *argv, char *const *envp)
++{
++	int error = ENOENT;
++	char file[PATH_MAX];
++	const char *path = getenv("PATH") ?: _PATH_DEFPATH;
++
++	if (!*name) {
++		errno = ENOENT;
++		return -1;
++	}
++	if (strchr(name, '/'))
++		return bionic_execve(name, argv, envp);
++	for (;; path++) {
++		int length = strcspn(path, ":");
++		int size = snprintf(file, sizeof(file), "%.*s%s%s", length, path, length ? "/" : "./", name);
++		if (size < (int)sizeof(file)) {
++			bionic_execve(file, argv, envp);
++			if (errno == EACCES)
++				error = EACCES;
++			else if (errno != ENOENT && errno != ENOTDIR)
++				return -1;
++		}
++		path += length;
++		if (!*path)
++			break;
++	}
++	errno = error;
++	return -1;
++}
++
++int bionic_execvp(const char *name, char *const *argv)
++{
++	return bionic_execvpe(name, argv, environ);
++}
++
++/* the arguments of execl*() up to the NULL as a vector, envp what follows it */
++#define ARGUMENTS(arg, argv, envp_type, envp) \
++	va_list list; \
++	size_t n = 1; \
++	va_start(list, arg); \
++	while (va_arg(list, char *)) \
++		n++; \
++	va_end(list); \
++	char **argv = alloca((n + 1) * sizeof(char *)); \
++	va_start(list, arg); \
++	argv[0] = (char *)arg; \
++	for (size_t i = 1; i <= n; i++) \
++		argv[i] = va_arg(list, char *); \
++	char *const *envp = envp_type; \
++	va_end(list);
++
++int bionic_execl(const char *name, const char *arg, ...)
++{
++	ARGUMENTS(arg, argv, environ, envp)
++	return bionic_execve(name, argv, envp);
++}
++
++int bionic_execlp(const char *name, const char *arg, ...)
++{
++	ARGUMENTS(arg, argv, environ, envp)
++	return bionic_execvpe(name, argv, envp);
++}
++
++int bionic_execle(const char *name, const char *arg, ...)
++{
++	ARGUMENTS(arg, argv, va_arg(list, char *const *), envp)
++	return bionic_execve(name, argv, envp);
++}
+diff --git a/libc/libc.c b/libc/libc.c
+index e6e7bed..1cf2774 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -395,15 +395,9 @@ bionic___libc_init(void *raw_args, void (*onexit)(void), int (*slingshot)(int, c
+ {
+ 	// linker has already called the constructors
+ 
+-	union {
+-		struct s {
+-			uintptr_t argc;
+-			char **argv;
+-		} s;
+-		char bytes[sizeof(struct s)];
+-	} arg;
+-
+-	memcpy(arg.bytes, raw_args, sizeof(arg.bytes));
++	// bionic's KernelArgumentBlock: what the kernel leaves on the stack, argc and then the vectors themselves
++	uintptr_t argc = *(uintptr_t *)raw_args;
++	char **argv = (char **)raw_args + 1;
+ 
+ 	__structors = structors;
+ 	if (structors->fini_array && atexit(__atexit_libc_fini)) {
+@@ -411,7 +405,7 @@ bionic___libc_init(void *raw_args, void (*onexit)(void), int (*slingshot)(int, c
+ 		abort();
+ 	}
+ 
+-	exit(slingshot(arg.s.argc, arg.s.argv, arg.s.argv + arg.s.argc + 1));
++	exit(slingshot(argc, argv, argv + argc + 1));
+ }
+ 
+ #ifndef __LP64__
+diff --git a/linker/dlfcn.h b/linker/dlfcn.h
+index 2f5ffe9..2aac399 100644
+--- a/linker/dlfcn.h
++++ b/linker/dlfcn.h
+@@ -15,6 +15,7 @@ void *bionic_dlopen(const char *filename, int flag);
+ const char *bionic_dlerror(void);
+ void *bionic_dlsym(void *handle, const char *symbol);
+ int bionic_dlclose(void *handle);
++int bionic_execve(const char *file, char *const argv[], char *const envp[]);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/linker/exec.c b/linker/exec.c
+new file mode 100644
+index 0000000..d89f252
+--- /dev/null
++++ b/linker/exec.c
+@@ -0,0 +1,115 @@
++/*
++ * Programs for Android: apps ship them in their native library directory (lib/<abi>/libNAME.so, an executable with
++ * the interpreter /system/bin/linker64) and start them with ProcessBuilder or execve(). The kernel cannot start
++ * them here, there is no such interpreter; bionic_exec (main_executable/bionic_exec.c) loads them with the shim
++ * linker instead.
++ */
++#include <alloca.h>
++#include <elf.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <link.h>
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "dlfcn.h"
++
++#define SYSTEM_BIN "/system/bin/"
++
++/* whether the file is an executable for Android and this processor. Only async-signal-safe calls here and below:
++ * they run between fork() and execve(). */
++static bool is_android_program(const char *file)
++{
++	bool found = false;
++	ElfW(Ehdr) header;
++	int fd = open(file, O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return false;
++	if (pread(fd, &header, sizeof(header), 0) == sizeof(header) && !memcmp(header.e_ident, ELFMAG, SELFMAG) &&
++	    header.e_ident[EI_CLASS] == (sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32) &&
++#if defined(__x86_64__)
++	    header.e_machine == EM_X86_64 &&
++#elif defined(__aarch64__)
++	    header.e_machine == EM_AARCH64 &&
++#elif defined(__i386__)
++	    header.e_machine == EM_386 &&
++#elif defined(__arm__)
++	    header.e_machine == EM_ARM &&
++#endif
++	    header.e_phentsize == sizeof(ElfW(Phdr))) {
++		for (int i = 0; i < header.e_phnum && !found; i++) {
++			ElfW(Phdr) segment;
++			char interpreter[sizeof(SYSTEM_BIN "linker") - 1];
++			if (pread(fd, &segment, sizeof(segment), header.e_phoff + i * sizeof(segment)) != sizeof(segment))
++				break;
++			if (segment.p_type == PT_INTERP)
++				found = pread(fd, interpreter, sizeof(interpreter), segment.p_offset) == sizeof(interpreter) &&
++				        !memcmp(interpreter, SYSTEM_BIN "linker", sizeof(interpreter));
++		}
++	}
++	close(fd);
++	return found;
++}
++
++/* execve() for apps: starts programs for Android with bionic_exec, and the desktop's program for one of
++ * /system/bin (sh, ls, ...) that does not exist */
++int bionic_execve(const char *file, char *const argv[], char *const envp[])
++{
++	int argc = 0, envc = 0;
++	char *none[] = {NULL};
++	if (!argv)
++		argv = none;
++	if (!envp)
++		envp = none;
++
++	/* "/system/bin/linker64 FILE ARGUMENT..." runs a program too */
++	if (!strncmp(file, SYSTEM_BIN "linker", sizeof(SYSTEM_BIN "linker") - 1) && argv[0] && argv[1]) {
++		argv++;
++		file = argv[0];
++	}
++	if (!strncmp(file, SYSTEM_BIN, sizeof(SYSTEM_BIN) - 1) && access(file, F_OK) != 0) {
++		const char *name = file + sizeof(SYSTEM_BIN) - 1;
++		char *path = alloca(sizeof("/usr/bin/") + strlen(name));
++		strcpy(path, "/usr/bin/");
++		strcat(path, name);
++		file = path;
++	}
++	if (!is_android_program(file))
++		return execve(file, argv, envp);
++
++	while (argv[argc])
++		argc++;
++	while (envp[envc])
++		envc++;
++	char **new_argv = alloca((argc + 4) * sizeof(char *));
++	char **new_envp = alloca((envc + 2) * sizeof(char *));
++	new_argv[0] = BIONIC_EXEC;
++	new_argv[1] = (char *)file;
++	new_argv[2] = argc ? argv[0] : (char *)file;
++	for (int i = 1; i <= argc; i++)
++		new_argv[i + 2] = argv[i];
++	if (!argc)
++		new_argv[3] = NULL;
++	/* the app's LD_LIBRARY_PATH has libraries for Android, which are not for bionic_exec itself */
++	int n = 0;
++	bool data_dirs = false;
++	for (int i = 0; i < envc; i++) {
++		if (!strncmp(envp[i], "BIONIC_LD_LIBRARY_PATH=", 23))
++			continue;
++		data_dirs |= !strncmp(envp[i], "XDG_DATA_DIRS=", 14);
++		if (!strncmp(envp[i], "LD_LIBRARY_PATH=", 16)) {
++			new_envp[n] = alloca(strlen(envp[i]) + sizeof("BIONIC_"));
++			strcpy(new_envp[n], "BIONIC_");
++			strcat(new_envp[n++], envp[i]);
++		} else {
++			new_envp[n++] = envp[i];
++		}
++	}
++	/* where the shim linker finds its configuration, also when the app starts with an empty environment */
++	if (!data_dirs)
++		new_envp[n++] = "XDG_DATA_DIRS=" BIONIC_DATA_DIR ":/usr/local/share:/usr/share";
++	new_envp[n] = NULL;
++	return execve(BIONIC_EXEC, new_argv, new_envp);
++}
+diff --git a/main_executable/bionic_exec.c b/main_executable/bionic_exec.c
+new file mode 100644
+index 0000000..f604250
+--- /dev/null
++++ b/main_executable/bionic_exec.c
+@@ -0,0 +1,116 @@
++/*
++ * bionic_exec FILE ARGV0 [ARGUMENT...]: runs a program for Android (see linker/exec.c) in this process: loads it
++ * with the shim linker, then starts it as the kernel would.
++ */
++#include <alloca.h>
++#include <elf.h>
++#include <fcntl.h>
++#include <libgen.h>
++#include <link.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "../linker/dlfcn.h"
++
++int bionic_dl_iterate_phdr(int (*cb)(struct dl_phdr_info *info, size_t size, void *data), void *data);
++
++extern char **environ;
++
++struct search {
++	const char *name;
++	uintptr_t base;
++};
++
++static int find_base(struct dl_phdr_info *info, size_t size, void *data)
++{
++	struct search *search = data;
++	const char *name = info->dlpi_name ? strrchr(info->dlpi_name, '/') : NULL;
++	if (info->dlpi_name && !strcmp(name ? name + 1 : info->dlpi_name, search->name)) {
++		search->base = info->dlpi_addr;
++		return 1;
++	}
++	return 0;
++}
++
++int main(int argc, char **argv)
++{
++	if (argc < 3) {
++		fprintf(stderr, "usage: bionic_exec FILE ARGV0 [ARGUMENT...]\n");
++		return 1;
++	}
++	/* what the kernel left behind the arguments: the environment, then the auxiliary vector; setenv() moves the first */
++	char **end = argv + argc + 1;
++	while (*end++)
++		;
++	const char *file = argv[1];
++	ElfW(Ehdr) header;
++	int fd = open(file, O_RDONLY | O_CLOEXEC);
++	if (fd < 0 || read(fd, &header, sizeof(header)) != sizeof(header)) {
++		perror(file);
++		return 126;
++	}
++	close(fd);
++
++	/* the program sees the variable that it was given */
++	const char *library_path = getenv("BIONIC_LD_LIBRARY_PATH");
++	if (library_path) {
++		setenv("LD_LIBRARY_PATH", library_path, 1);
++		unsetenv("BIONIC_LD_LIBRARY_PATH");
++	}
++	/* AOSP finds the libraries next to it with an rpath of $ORIGIN or LD_LIBRARY_PATH; here also without */
++	char *path = realpath(file, NULL);
++	char *folder = dirname(strdup(path));
++	char *paths = malloc((library_path ? strlen(library_path) : 0) + strlen(folder) + 2);
++	sprintf(paths, "%s%s%s", library_path ? library_path : "", library_path ? ":" : "", folder);
++	dl_parse_library_path(paths, ":");
++
++	if (!bionic_dlopen(path, 0)) {
++		fprintf(stderr, "bionic_exec: %s: %s\n", file, bionic_dlerror());
++		return 126;
++	}
++	struct search search = {.name = basename(strdup(path))};
++	bionic_dl_iterate_phdr(find_base, &search);
++	if (!search.base) {
++		fprintf(stderr, "bionic_exec: %s: not found after loading it\n", file);
++		return 126;
++	}
++	uintptr_t entry = search.base + header.e_entry;
++
++	/* what the kernel leaves at the stack pointer: argc, argv, envp and the auxiliary vector */
++	int envc = 0, auxc = 0;
++	while (environ[envc])
++		envc++;
++	ElfW(auxv_t) *auxv = (ElfW(auxv_t) *)end;
++	while (auxv[auxc].a_type != AT_NULL)
++		auxc++;
++	size_t size = (1 + (argc - 2) + 1 + envc + 1) * sizeof(uintptr_t) + (auxc + 1) * sizeof(*auxv);
++	uintptr_t *stack = (uintptr_t *)(((uintptr_t)alloca(size + 32) + 15) & ~(uintptr_t)15);
++	uintptr_t *top = stack;
++	*top++ = argc - 2;
++	memcpy(top, argv + 2, (argc - 1) * sizeof(char *));
++	top += argc - 1;
++	memcpy(top, environ, (envc + 1) * sizeof(char *));
++	environ = (char **)top;
++	top += envc + 1;
++	memcpy(top, auxv, (auxc + 1) * sizeof(*auxv));
++	for (ElfW(auxv_t) *a = (ElfW(auxv_t) *)top; a->a_type != AT_NULL; a++) {
++		if (a->a_type == AT_ENTRY)
++			a->a_un.a_val = entry;
++		else if (a->a_type == AT_EXECFN)
++			a->a_un.a_val = (uintptr_t)file;
++	}
++
++#if defined(__x86_64__)
++	__asm__ volatile("mov %0, %%rsp; xor %%ebp, %%ebp; xor %%edx, %%edx; jmp *%1" :: "r"(stack), "r"(entry) : "rdx", "memory");
++#elif defined(__aarch64__)
++	__asm__ volatile("mov sp, %0; mov x29, xzr; mov x30, xzr; mov x0, xzr; br %1" :: "r"(stack), "r"(entry) : "x0", "x30", "memory");
++#elif defined(__i386__)
++	__asm__ volatile("mov %0, %%esp; xor %%ebp, %%ebp; xor %%edx, %%edx; jmp *%1" :: "r"(stack), "r"(entry) : "edx", "memory");
++#elif defined(__arm__)
++	__asm__ volatile("mov sp, %0; mov lr, #0; mov r0, #0; bx %1" :: "r"(stack), "r"(entry) : "r0", "lr", "memory");
++#endif
++	__builtin_unreachable();
++}
+diff --git a/meson.build b/meson.build
+index d10ed17..3ea2d94 100644
+--- a/meson.build
++++ b/meson.build
+@@ -40,6 +40,7 @@ endif
+ dl_bio = shared_library('dl_bio',
+ 	sources: [
+ 		'linker/dlfcn.c',
++		'linker/exec.c',
+ 		'linker/linker.c',
+ 		'linker/linker_environ.c',
+ 		'linker/linker_tls.c',
+@@ -65,6 +66,8 @@ dl_bio = shared_library('dl_bio',
+ 		'-D_LARGEFILE64_SOURCE',
+ 		'-DLINKER_DEBUG=1',
+ 		'-DVERBOSE_FUNCTIONS=1',
++		'-DBIONIC_EXEC="@0@"'.format(get_option('prefix') / get_option('bindir') / 'bionic_exec'),
++		'-DBIONIC_DATA_DIR="@0@"'.format(get_option('prefix') / get_option('datadir')),
+ 		'-Wno-parentheses',
+ 	],
+ 	link_args: [
+@@ -113,6 +116,7 @@ c_bio = shared_library('c_bio',
+ 		'libc/libc.c',
+ 		'libc/libc-chk.c',
+ 		'libc/libc-math.c',
++		'libc/libc-exec.c',
+ 		'libc/libc-misc.c',
+ 		'libc/fdsan.c',
+ 		'libc/system_properties.c',
+@@ -161,6 +165,18 @@ stdcpp_bio = shared_library('stdc++_bio',
+ 	]
+ )
+ 
++executable('bionic_exec',
++	sources: [
++		'main_executable/bionic_compat.c',
++		'main_executable/bionic_exec.c'
++	],
++	c_args: c_args_common,
++	link_with: [
++		dl_bio
++	],
++	install: true
++)
++
+ install_data(
+ 	sources: [
+ 		'cfg.d/bionic_translation.cfg'

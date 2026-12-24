@@ -31,6 +31,7 @@ jobs:
         with:
           path: |
             work/state/cache
+            work/state/ccache
             work/state/downloads
             work/state/git
           key: parts-${{ runner.arch }}-${{ hashFiles('engine/**') }}

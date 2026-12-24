@@ -1,0 +1,25 @@
+From 86879b3c4798e2d4dac4dce34ec4226274dff4a1 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 06:14:59 +0000
+Subject: [PATCH] Extract an app's native libraries executable, some are
+ programs
+
+From: Teacake <teacake@oncrumpet.com>
+
+---
+ src/api-impl/android/content/res/AssetManager.java | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/api-impl/android/content/res/AssetManager.java b/src/api-impl/android/content/res/AssetManager.java
+index 8a4cb4c..36ee012 100644
+--- a/src/api-impl/android/content/res/AssetManager.java
++++ b/src/api-impl/android/content/res/AssetManager.java
+@@ -725,6 +725,8 @@ public final class AssetManager implements AutoCloseable {
+ 							if (inputStream != null) {
+ 								Files.createDirectories(file.getParent());
+ 								Files.copy(inputStream, file, StandardCopyOption.REPLACE_EXISTING);
++								if (path.startsWith("lib/"))
++									file.toFile().setExecutable(true, false); // AOSP: 0755, some are programs
+ 								return;
+ 							}
+ 						}

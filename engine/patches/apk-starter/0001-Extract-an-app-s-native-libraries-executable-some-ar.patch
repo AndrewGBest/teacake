@@ -1,0 +1,22 @@
+From b80d6d0f45b017decc4d1050488e3a9cdc2ad9d7 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 06:14:59 +0000
+Subject: [PATCH] Extract an app's native libraries executable, some are
+ programs
+
+---
+ src/apk_starter/dexopt.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/apk_starter/dexopt.py b/src/apk_starter/dexopt.py
+index d290a12..6855963 100644
+--- a/src/apk_starter/dexopt.py
++++ b/src/apk_starter/dexopt.py
+@@ -325,6 +325,7 @@ def extract_natives(paths: Paths, pkg: str, apk: Path) -> None:
+                 tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+                 with z.open(entry) as src, open(tmp, "wb") as dst:
+                     shutil.copyfileobj(src, dst, 1 << 20)
++                os.chmod(tmp, 0o755)  # as on Android: some are programs
+                 os.replace(tmp, dest)
+     except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, EOFError, ValueError) as e:
+         raise DexoptError(str(e)) from None
