@@ -19,7 +19,27 @@ xdotool mousemove $(at 6 20) sleep 0.2 click 1; sleep 2;  xdotool mousemove $(at
 sudo apt-get install -y gdb >/dev/null 2>&1
 P=$(pgrep -f "^android-translation" | head -1); cat /proc/$P/stat | cut -d' ' -f14,15; for t in /proc/$P/task/*; do echo "$(cat $t/comm) $(cut -d' ' -f3,14,15 $t/stat | tail -c 40) $(cat $t/wchan 2>/dev/null)"; done
 
-for i in 1 2 3; do sudo gdb -p $P -batch -ex "set pagination off" -ex "set auto-solib-add off" -ex "info threads" 2>/dev/null | grep -a SDLThread
 T=$(grep -l SDLThread /proc/$P/task/*/comm | cut -d/ -f5 | head -1)
-sudo gdb -p $T -batch -ex "set sysroot /proc/$P/root" -ex "bt 25" -ex "info registers pc lr sp" 2>&1 | grep -a "^#\|^pc\|^lr" | cut -c1-200; sleep 1; done
-grep -a "libSDL2\|libtuxpaint\|libmain" /proc/$P/maps | head -12
+cat > /tmp/fp.py <<'G'
+import gdb
+gdb.execute("set pagination off")
+t=[t for t in gdb.selected_inferior().threads() if t.name and "SDLThread" in t.name][0]; t.switch()
+f=gdb.newest_frame()
+v=lambda r: int(gdb.parse_and_eval("$"+r)) & (2**64-1)
+mask=(1<<48)-1
+print("CHAIN", hex(v("pc")), hex(v("x30")&mask), end=" ")
+x=v("x29")
+for i in range(40):
+    try:
+        m=bytes(gdb.selected_inferior().read_memory(x,16))
+    except Exception: break
+    x=int.from_bytes(m[:8],"little"); r=int.from_bytes(m[8:],"little")&mask
+    print(hex(r), end=" ")
+    if not x: break
+print()
+G
+for i in 1 2 3 4 5 6; do sudo gdb -p $P -batch -x /tmp/fp.py 2>/dev/null | grep -a CHAIN; sleep 0.37; done
+sudo apt-get install -y strace >/dev/null 2>&1
+sudo timeout 2 strace -tt -p $T 2>&1 | cut -c1-150 | tail -40
+grep -a "r-xp" /proc/$P/maps | cut -c1-240 | sed 's/ .* / /'
+echo ENDMAPS
