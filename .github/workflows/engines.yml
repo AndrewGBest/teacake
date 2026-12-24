@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo build --locked
       - name: Install Flatpak
         run: |
@@ -27,7 +27,7 @@ jobs:
       - name: Open the test app
         run: xvfb-run --server-args="-screen 0 1280x900x24" dbus-run-session -- tests/real-engine.sh
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: screens-${{ matrix.runner }}
           path: screens/
