@@ -1,10 +1,11 @@
-# Opens the test app and a few real ones with the real APK Starter, on x86-64 and 64-bit ARM.
+# Opens the test app and a few real ones with the real APK Starter, also by double-click,
+# on x86-64 and 64-bit ARM.
 # Slow and dependent on other projects' servers, so not on every push.
 name: Real engines
 on:
   workflow_dispatch:
   push:
-    paths: [src/**, tests/real-engine.sh, .github/workflows/engines.yml]
+    paths: [src/**, tests/real-engine.sh, tests/file-manager.sh, .github/workflows/engines.yml]
 permissions:
   contents: read
 
@@ -22,10 +23,14 @@ jobs:
       - name: Install Flatpak
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q flatpak xvfb imagemagick dbus-x11 x11-utils jq bc
+          sudo apt-get install -y -q flatpak xvfb imagemagick dbus-x11 x11-utils jq bc \
+            thunar nautilus dolphin openbox xdotool shared-mime-info desktop-file-utils xdg-utils
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-      - name: Open the test app
+      - name: Open apps
         run: xvfb-run --server-args="-screen 0 1280x900x24" dbus-run-session -- tests/real-engine.sh
+      - name: Double-click in file managers
+        if: always()
+        run: xvfb-run --server-args="-screen 0 1280x900x24" dbus-run-session -- tests/file-manager.sh
       - if: always()
         uses: actions/upload-artifact@v7
         with:
