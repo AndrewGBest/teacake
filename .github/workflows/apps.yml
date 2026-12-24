@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        part: [1, 2, 3, 4, 5, 6]
+        part: [1]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -46,4 +46,4 @@ jobs:
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$(mktemp -d)}"
           pulseaudio -n --daemonize=yes --exit-idle-time=-1 -L module-native-protocol-unix -L module-null-sink
           xvfb-run --server-args="-screen 0 1280x900x24" dbus-run-session -- sh -c 'openbox & exec "$@"' - \
-            tests/apps/use.py --part ${{ matrix.part }}/6 --log $NAMES
+            tests/apps/tux.sh
