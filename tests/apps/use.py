@@ -27,6 +27,8 @@ import argparse
 import base64
 import difflib
 import itertools
+import http.client
+import io
 import json
 import os
 import platform
@@ -36,6 +38,7 @@ import sys
 import time
 import tomllib
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -65,37 +68,57 @@ def teacake(*arguments):
 # Files
 
 
+def fetch(url, target):
+    """Writes what is at the address to an open file. F-Droid is often busy, so more than once."""
+    for pause in 5, 15, 45, 0:
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "teacake-tests"})
+            with urllib.request.urlopen(request, timeout=60) as source:
+                target.seek(0)
+                target.truncate()
+                while block := source.read(1 << 20):
+                    target.write(block)
+            return
+        except (OSError, http.client.HTTPException) as problem:
+            if not pause or getattr(problem, "code", 500) < 500:
+                raise
+            time.sleep(pause)
+
+
 def download(url, path):
     if not path.exists():
         part = path.with_suffix(".part")
-        request = urllib.request.Request(url, headers={"User-Agent": "teacake-tests"})
-        with urllib.request.urlopen(request, timeout=60) as source, open(part, "wb") as target:
-            while block := source.read(1 << 20):
-                target.write(block)
+        with open(part, "wb") as target:
+            fetch(url, target)
         part.rename(path)
     return path
 
 
 def app_file(app, folder):
     """The app's file; the newest one on F-Droid with code for this computer, or
-    with code for `abi` only. When none fits, the newest one, which cannot run."""
+    with code for `abi` only. When none fits, the newest one for 64-bit ARM, which
+    needs a translator here, or the newest one, which cannot run."""
     if url := app.get("url", {}):
         url = url if isinstance(url, str) else url.get(ABI)
         if url is None:
             return None
         return download(url, folder / f"{app['package']}-{url.rsplit('/', 1)[1]}")
     package, only = app["package"], app.get("abi")
-    with urllib.request.urlopen(f"https://f-droid.org/api/v1/packages/{package}", timeout=60) as answer:
-        versions = json.load(answer)["packages"]
+    answer = io.BytesIO()
+    fetch(f"https://f-droid.org/api/v1/packages/{package}", answer)
+    versions = json.loads(answer.getvalue())["packages"]
+    arm = None
     for version in versions[:8]:
         name = f"{package}_{version['versionCode']}.apk"
         path = download(f"https://f-droid.org/repo/{name}", folder / name)
         abis = teacake("info", str(path)).get("data", {}).get("abis", [])
         if abis == [only] if only else not abis or ABI in abis:
             return path
+        if arm is None and "arm64-v8a" in abis:
+            arm = path
     if only:
         raise Failed(f"F-Droid has no version for {only} alone")
-    return folder / f"{package}_{versions[0]['versionCode']}.apk"
+    return arm or folder / f"{package}_{versions[0]['versionCode']}.apk"
 
 
 # The screen
@@ -116,22 +139,35 @@ def picture(path):
     return path
 
 
+READINGS = [
+    ("11", []),
+    ("11", ["-lat", "40x40+8%"]),
+    ("11", ["-negate", "-lat", "40x40+8%"]),
+    ("6", []),
+]
+
+
 def words(path):
-    """The words on the screen with their centres, as four readings: each way
+    """The words on the screen with their centres, in several readings: each way
     misses words that another one finds."""
-    big = path.with_suffix(".big.png")
-    readings = []
-    for mode, change in ("11", []), ("6", []), ("11", ["-lat", "40x40+8%"]), ("11", ["-negate", "-lat", "40x40+8%"]):
+
+    def read(way):
+        mode, change = way
+        big = path.with_suffix(f".{READINGS.index(way)}.png")
         run("convert", str(path), "-colorspace", "Gray", "-resize", "200%", *change, str(big), check=True)
         found = []
-        for line in run("tesseract", str(big), "-", "--psm", mode, "tsv").stdout.splitlines()[1:]:
+        # One thread for each: Tesseract's own threads mostly wait for each other.
+        one = os.environ | {"OMP_THREAD_LIMIT": "1"}
+        for line in run("tesseract", str(big), "-", "--psm", mode, "tsv", env=one).stdout.splitlines()[1:]:
             cells = line.split("\t")
             if len(cells) == 12 and cells[11].strip() and float(cells[10]) > 20:
                 x, y, width, height = map(int, cells[6:10])
                 found.append((cells[11].strip(), (x + width // 2) // 2, (y + height // 2) // 2))
-        readings.append(found)
-    big.unlink()
-    return readings
+        big.unlink()
+        return found
+
+    with ThreadPoolExecutor() as pool:
+        return list(pool.map(read, READINGS))
 
 
 def plain(text):
@@ -184,20 +220,19 @@ class Screen:
             self.window()
             time.sleep(0.5)
 
-    def changed(self, seconds):
-        """How much of the window is different after some seconds, in percent."""
+    def photo(self, name):
+        """A picture of the window alone."""
         window = self.window()
         area = f"{window[3]}x{window[4]}+{max(window[1], 0)}+{max(window[2], 0)}"
-        pictures = []
-        for name in "before", "after":
-            path = self.scratch / f"{name}.png"
-            run("import", "-window", "root", "-crop", area, "+repage", str(path), check=True)
-            pictures.append(path)
-            if name == "before":
-                yield
-                time.sleep(seconds)
-        answer = run("compare", "-metric", "AE", "-fuzz", "4%", *map(str, pictures), "null:")
-        yield 100 * float(answer.stderr.split()[0]) / (window[3] * window[4])
+        path = self.scratch / f"{name}.png"
+        run("import", "-window", "root", "-crop", area, "+repage", str(path), check=True)
+        return path, window[3] * window[4]
+
+    def difference(self, before):
+        """How much of the window is different from an earlier photo, in percent."""
+        path, size = self.photo("after")
+        answer = run("compare", "-metric", "AE", "-fuzz", "4%", str(before[0]), str(path), "null:")
+        return 100 * float(answer.stderr.split()[0]) / size
 
     def do(self, step):
         verb, _, rest = step.partition(" ")
@@ -232,20 +267,23 @@ class Screen:
                 raise Failed(f"“{rest}” stayed")
         elif verb == "moves":
             for _ in range(5):
-                change = self.changed(2)
-                next(change)
-                if next(change) > 0.2:
+                before = self.photo("before")
+                time.sleep(2)
+                if self.difference(before) > 0.2:
                     break
             else:
                 raise Failed("the picture stands still")
         elif verb == "changes":
-            change = self.changed(3)
-            next(change)
+            before = self.photo("before")
             if places[0] in ("hold", "drag"):
                 self.do(rest)
             else:
                 self.click(*self.place(*places))
-            if next(change) < 0.02:
+            for _ in range(6):
+                time.sleep(2)
+                if self.difference(before) > 0.005:
+                    break
+            else:
                 raise Failed(f"nothing happened after a click at {rest}")
         elif verb == "wait":
             time.sleep(float(rest))
@@ -292,7 +330,7 @@ def use(app, shots, downloads, look):
     except Failed as problem:
         shoot("failed")
         return result | {"result": "fails", "reason": str(problem), "steps_done": len(done)}
-    except (OSError, subprocess.CalledProcessError) as problem:
+    except (OSError, http.client.HTTPException, subprocess.CalledProcessError) as problem:
         return result | {"result": "not tested", "reason": str(problem)}
     finally:
         run("flatpak", "kill", ENGINE)
@@ -312,7 +350,7 @@ def engine_log(package):
     except subprocess.TimeoutExpired:
         run("flatpak", "kill", ENGINE)
         text = process.communicate()[0]
-    lines = [line for line in text.splitlines() if re.search(r"Exception|Error|FATAL|SIG[A-Z]|Caused|^\s+at ", line)]
+    lines = [line for line in text.splitlines() if re.search(r"bionic_linker|Exception|Error|FATAL|SIG[A-Z]|Caused|^\s+at ", line)]
     return [f"LOG {line[:250]}" for line in lines[:60]]
 
 

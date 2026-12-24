@@ -1,0 +1,58 @@
+From cce962cc92811f37e4cc5e5e8cbd3afc1612ed28 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 10:31:30 +0000
+Subject: [PATCH] Look names of native functions up with dladdr(), libunwind
+ can unmap the whole process
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ system/core/libbacktrace/UnwindCurrent.cpp | 26 +++++++++-------------
+ 1 file changed, 10 insertions(+), 16 deletions(-)
+
+diff --git a/system/core/libbacktrace/UnwindCurrent.cpp b/system/core/libbacktrace/UnwindCurrent.cpp
+index 2c87fa83..309b37cd 100644
+--- a/system/core/libbacktrace/UnwindCurrent.cpp
++++ b/system/core/libbacktrace/UnwindCurrent.cpp
+@@ -14,6 +14,7 @@
+  * limitations under the License.
+  */
+ 
++#include <dlfcn.h>
+ #include <stdint.h>
+ #include <ucontext.h>
+ 
+@@ -29,24 +30,17 @@
+ #include "BacktraceLog.h"
+ #include "UnwindCurrent.h"
+ 
++// dladdr() and not unw_get_proc_name_by_ip(): for a library with a .gnu_debugdata section, as many
++// of a Linux distribution have, libunwind 1.8 uses an uninitialized list of allocations
++// (allocator_data in extract_minidebuginfo(), elfxx.c) and can call munmap(NULL, <any size>), which
++// takes the memory of the whole process away. So a thread dump or an abort message of the runtime
++// ended in a SIGSEGV without a word.
+ std::string UnwindCurrent::GetFunctionNameRaw(uintptr_t pc, uintptr_t* offset) {
+-  if (!initialized_) {
+-    // If init local is not called, then trying to get a function name will
+-    // fail, so try to initialize first.
+-    std::unique_ptr<unw_cursor_t> cursor(new unw_cursor_t);
+-    if (unw_init_local(cursor.get(), &context_) < 0) {
+-      return "";
+-    }
+-    initialized_ = true;
+-  }
+-
+   *offset = 0;
+-  char buf[512];
+-  unw_word_t value;
+-  if (unw_get_proc_name_by_ip(unw_local_addr_space, pc, buf, sizeof(buf),
+-                              &value, &context_) >= 0 && buf[0] != '\0') {
+-    *offset = static_cast<uintptr_t>(value);
+-    return buf;
++  Dl_info info;
++  if (dladdr(reinterpret_cast<void*>(pc), &info) != 0 && info.dli_sname != nullptr) {
++    *offset = pc - reinterpret_cast<uintptr_t>(info.dli_saddr);
++    return info.dli_sname;
+   }
+   return "";
+ }

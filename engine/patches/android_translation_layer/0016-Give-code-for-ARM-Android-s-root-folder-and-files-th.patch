@@ -1,0 +1,69 @@
+From e4687070af283108c0c543e446299c1d331db993 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 10:38:49 +0000
+Subject: [PATCH] Give code for ARM Android's root folder, and files that apps
+ have themselves their own
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/main-executable/libc_bio_path_overrides.c |  6 +++---
+ src/main-executable/main.c                    | 14 +++++++++++++-
+ 2 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/src/main-executable/libc_bio_path_overrides.c b/src/main-executable/libc_bio_path_overrides.c
+index 0ba46a0..6ddd483 100644
+--- a/src/main-executable/libc_bio_path_overrides.c
++++ b/src/main-executable/libc_bio_path_overrides.c
+@@ -100,7 +100,7 @@ bool apply_path_overrides(char **path)
+ 
+ 	/* TODO: read the overrides from a config file */
+ 	/* TODO: compare with canonicalized path */
+-	if (!strcmp(*path, "/system/etc/fonts.xml")) {
++	if (!strcmp(*path, "/system/etc/fonts.xml") && !file_exists(*path)) {
+ 		for (char **override = fonts_overrides(); *override; override++) {
+ 			if (file_exists(*override)) {
+ 				*path = *override;
+@@ -112,7 +112,7 @@ bool apply_path_overrides(char **path)
+ 	/* AOSP seems to put all the fonts in `/system/fonts`. On a standard Linux distro, the font
+ 	 * could be anywhere, so we need to get all the fonts fontconfig knows about and check
+ 	 * if the filename matches. */
+-	if (starts_with(*path, "/system/fonts/")) {
++	if (starts_with(*path, "/system/fonts/") && !file_exists(*path)) {
+ 		char *font_filename = strchr(*path + 8, '/'); // after /fonts
+ 		char *new_path = get_font_path(font_filename);
+ 		if (new_path)
+@@ -132,7 +132,7 @@ bool apply_path_overrides(char **path)
+ 		free_path = true;
+ 	}
+ 
+-	if (starts_with(*path, "/system/") || starts_with(*path, "/data/")) {
++	if ((starts_with(*path, "/system/") || starts_with(*path, "/data/")) && !file_exists(*path)) {
+ 		fprintf(stderr, "%s: !!! app trying to access >%s<, which will certainly fail\n", __func__, *path);
+ 		fflush(stderr);
+ 	}
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 04ce3dd..3ea8b76 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -877,7 +877,19 @@ static void init_native_bridge(JNIEnv *env)
+ 	if (NativeBridgeInitialized())
+ 		return;
+ 	const char *instruction_set = pre_initialize_native_bridge();
+-	if (instruction_set && !InitializeNativeBridge(env, instruction_set))
++	if (!instruction_set)
++		return;
++	/* The bridged code's C library takes the environment as it is now. It finds there what bionic_getenv() tells
++	 * native code of this processor; the host's libraries (ART looks for its files in ANDROID_ROOT) do not. */
++	char *home = g_strdup(g_getenv("HOME"));
++	g_unsetenv("HOME");
++	g_setenv("ANDROID_ROOT", "/system", TRUE);
++	bool ok = InitializeNativeBridge(env, instruction_set);
++	g_unsetenv("ANDROID_ROOT");
++	if (home)
++		g_setenv("HOME", home, TRUE);
++	g_free(home);
++	if (!ok)
+ 		fprintf(stderr, "native bridge: initialization for %s failed\n", instruction_set);
+ }
+ 

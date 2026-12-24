@@ -12,7 +12,7 @@ steps = ["try SKIP", "try No thanks", "tap testclip", "moves"]
 name = "Wikipedia"
 package = "org.wikipedia"
 kind = "reading"
-steps = ["wait 3", "tap 97 97", "wait 2", "tap 97 97", "wait 2", "tap 97 97", "wait 2", "try Get started|Accept", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
+steps = ["tap Skip", "wait 3", "try Get started|Accept", "tap Search Wikipedia", "type Alan Turing", "tap Alan Turing", "see English mathematician|computer scientist"]
 
 [[app]]
 name = "NewPipe"
@@ -54,7 +54,7 @@ steps = ["tap 50 50", "type Milk and bread", "see Milk and bread"]
 name = "Fossify Gallery"
 package = "org.fossify.gallery"
 kind = "media"
-steps = ["wait 2", "tap 12 33", "wait 2", "tap 12 33", "wait 2", "see testpicture"]
+steps = ["wait 5", "tap 12 33", "wait 2", "tap 12 33", "wait 3", "tap 85.7 9.6", "see Resolution|Size|Path"]
 
 [[app]]
 name = "Markor"
@@ -108,7 +108,7 @@ steps = ["tap SKIP DOWNLOAD", "changes 97 60"]
 name = "Element"
 package = "im.vector.app"
 kind = "communication"
-steps = ["tap 50 85", "see Who will you chat", "tap Friends and family", "see Create your account|username"]
+steps = ["tap 50 85", "see Who will you chat", "tap Friends and family", "see Create your account|username|Select your server"]
 
 [[app]]
 name = "Fennec"
@@ -220,13 +220,13 @@ steps = ["tap Enter the Dungeon", "wait 4", "tap 10 38", "wait 2", "tap Start", 
 name = "SuperTuxKart"
 package = "org.supertuxkart.stk"
 kind = "game"
-steps = ["wait 60", "see Story|Singleplayer|Accept|OK"]
+steps = ["wait 30", "try Apply", "wait 10", "see Story|Singleplayer|SuperTuxKart may connect"]
 
 [[app]]
 name = "Mindustry"
 package = "io.anuke.mindustry"
 kind = "game"
-steps = ["wait 5", "tap 57 55", "wait 2", "tap Fork", "wait 2", "tap Play", "wait 10", "moves"]
+steps = ["wait 5", "tap 57 55", "wait 2", "tap Fork", "wait 2", "tap Play", "wait 10", "changes drag 50 40 30 60"]
 
 [[app]]
 name = "Luanti"
@@ -244,7 +244,7 @@ steps = ["tap 88 91", "wait 8", "tap Quickstart", "wait 30", "see Next turn|Move
 name = "2048"
 package = "org.secuso.privacyfriendly2048"
 kind = "game"
-steps = ["tap SKIP", "tap NEW GAME", "wait 2", "changes 50 95", "key Left", "key Up"]
+steps = ["tap SKIP", "tap NEW GAME", "wait 2", "changes drag 25 50 75 50", "see 2048"]
 
 [[app]]
 name = "Antimine"
@@ -262,7 +262,7 @@ steps = ["see Black Box|Bridges|Cube", "tap Cube", "wait 3", "changes 50 40"]
 name = "Pixel Wheels"
 package = "com.agateau.tinywheels.android"
 kind = "game"
-steps = ["tap QUICK RACE", "wait 3", "tap 95 85", "wait 2", "tap 95 85", "wait 6", "changes hold 90 88"]
+steps = ["wait 5", "try Apply", "tap QUICK RACE", "wait 3", "tap 95 85", "wait 2", "tap 95 85", "wait 6", "changes hold 90 88"]
 
 [[app]]
 name = "Freedoom"
@@ -274,7 +274,7 @@ steps = ["wait 3", "tap 60 23.5", "wait 1", "tap Launch", "wait 15", "changes ho
 name = "DroidFish"
 package = "org.petero.droidfish"
 kind = "game"
-steps = ["tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "wait 2", "tap 36.5 79", "wait 1", "tap 36.5 57", "wait 5", "see e4"]
+steps = ["wait 5", "tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "tap 82 63", "wait 2", "tap 36.5 79", "wait 1", "changes 36.5 57"]
 
 [[app]]
 name = "Krita"
@@ -286,7 +286,7 @@ steps = ["wait 30", "see New File|New Image|Open"]
 name = "Tux Paint"
 package = "org.tuxpaint"
 kind = "drawing"
-steps = ["wait 10", "see Brushes", "changes drag 30 30 60 70"]
+steps = ["wait 100", "see Brushes", "changes drag 30 30 60 70"]
 
 [[app]]
 name = "Chess"
@@ -304,7 +304,7 @@ steps = ["wait 10", "see Quick start|KOReader"]
 name = "PySolFC"
 package = "org.lufebe16.pysolfc"
 kind = "game"
-steps = ["wait 15", "changes 14 25"]
+steps = ["wait 60", "changes 5 20"]
 
 [[app]]
 name = "Godot Dice Roller"

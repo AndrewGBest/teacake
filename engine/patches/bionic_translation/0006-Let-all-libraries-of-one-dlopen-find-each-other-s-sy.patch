@@ -1,0 +1,70 @@
+From ba736548688002fb577ef412ebab8d185d42aaa4 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 10:38:50 +0000
+Subject: [PATCH] Let all libraries of one dlopen() find each other's symbols
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ linker/linker.c | 27 +++++++++++++++++++++++----
+ 1 file changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/linker/linker.c b/linker/linker.c
+index f4cbe26..acefb1d 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -577,6 +577,9 @@ static ElfW(Sym) * apkenv__elf_lookup(soinfo *si, struct symbol_name *symbol_nam
+ 
+ const char *apkenv_last_library_used = NULL;
+ 
++/* the library that dlopen() is asked for, while it and all that it needs are being loaded */
++static soinfo *apkenv_group_root = NULL;
++
+ static ElfW(Sym) *
+     apkenv__do_lookup(soinfo *si, const char *name, ElfW(Addr) * base)
+ {
+@@ -624,6 +627,15 @@ static ElfW(Sym) *
+ 		}
+ 	}
+ 
++	/* As with bionic's linker, all libraries of the same dlopen() see each other: libsupport.so of SimpleX uses
++	 * libsimplex.so and does not say so, only libapp-lib.so needs both. */
++	if (apkenv_group_root && apkenv_group_root != si) {
++		lsi = apkenv_group_root;
++		s = apkenv_lookup_in_library(&lsi, name);
++		if (s != NULL)
++			goto done;
++	}
++
+ #if ALLOW_SYMBOLS_FROM_MAIN
+ 	/* If we are resolving relocations while dlopen()ing a library, it's OK for
+ 	 * the library to resolve a symbol that's defined in the executable itself,
+@@ -693,9 +705,8 @@ ElfW(Sym) * apkenv_lookup_in_library(soinfo **found, const char *name)
+ 				if (d->d_tag == DT_NEEDED) {
+ 					soinfo *lsi = (soinfo *)d->d_un.d_val;
+ 					int slot = apkenv_soinfo_slot(lsi);
+-					if (slot < 0) {
+-						DL_ERR("%5d bad DT_NEEDED pointer in %s", apkenv_pid, si->name);
+-					} else if (!visited[slot]) {
++					/* no soinfo: a library whose turn to be loaded has not come yet */
++					if (slot >= 0 && !visited[slot]) {
+ 						visited[slot] = true;
+ 						queue[tail++] = lsi;
+ 					}
+@@ -1903,7 +1914,15 @@ soinfo *apkenv_find_library(const char *name, const bool try_glibc, int glibc_fl
+ 	}
+ 
+ 	TRACE("[ %5d '%s' has not been loaded yet.  Locating...]\n", apkenv_pid, name);
+-	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle)) || !(si = apkenv_init_library(si)))
++	if (!(si = apkenv_load_library(name, try_glibc, glibc_flag, glibc_handle)))
++		return NULL;
++	const bool heads_group = !apkenv_group_root;
++	if (heads_group)
++		apkenv_group_root = si;
++	si = apkenv_init_library(si);
++	if (heads_group)
++		apkenv_group_root = NULL;
++	if (!si)
+ 		return NULL;
+ 
+ 	if (!strcmp(bname, "libstdc++.so")) {

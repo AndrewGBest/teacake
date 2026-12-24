@@ -1,0 +1,25 @@
+From 2a0b328e2d5b470e0dbf542f421d41192bdb5367 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 10:38:50 +0000
+Subject: [PATCH] Tell apps that they may read the places in pictures: they
+ may, and Gallery waits for it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/content/pm/PackageManager.java | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 781d330..2eafa9d 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2580,6 +2580,8 @@ public class PackageManager {
+ 			case "android.permission.READ_MEDIA_AUDIO":
+ 			case "android.permission.READ_MEDIA_IMAGES":
+ 			case "android.permission.READ_MEDIA_VIDEO":
++			/* the places in the pictures, which are not hidden from anyone here */
++			case "android.permission.ACCESS_MEDIA_LOCATION":
+ 			case "com.google.android.c2dm.permission.SEND":
+ 				return PERMISSION_GRANTED;
+ 			case "android.permission.ACCESS_NETWORK_STATE":

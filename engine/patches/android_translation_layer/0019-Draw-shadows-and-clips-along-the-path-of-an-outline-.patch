@@ -1,0 +1,501 @@
+From 0616549ecf1fa07eb9368bcb21549449db18584f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 10:38:50 +0000
+Subject: [PATCH] Draw shadows and clips along the path of an outline; let
+ touches through as React Native's views ask for
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android_view_RenderNode.h                 |  8 +--
+ .../generated_headers/android_view_View.h     |  4 +-
+ .../graphics/android_view_RenderNode.c        | 31 +++++++++-
+ src/api-impl-jni/views/android_view_View.c    | 15 ++++-
+ src/api-impl-jni/widgets/WrapperWidget.c      | 44 +++++++++++---
+ src/api-impl-jni/widgets/WrapperWidget.h      |  6 +-
+ src/api-impl/android/graphics/RenderNode.java |  8 ++-
+ src/api-impl/android/view/RenderNode.java     | 10 ++--
+ src/api-impl/android/view/View.java           | 57 +++++++++++++++++--
+ 9 files changed, 151 insertions(+), 32 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_view_RenderNode.h b/src/api-impl-jni/generated_headers/android_view_RenderNode.h
+index bff6460..6f79f45 100644
+--- a/src/api-impl-jni/generated_headers/android_view_RenderNode.h
++++ b/src/api-impl-jni/generated_headers/android_view_RenderNode.h
+@@ -82,18 +82,18 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeCreateEmpyNode
+ /*
+  * Class:     android_view_RenderNode
+  * Method:    nativeApplyProperties
+- * Signature: (JFFZZFFFFFJFFFFFFFF)J
++ * Signature: (JFFZZFFFFFJJFFFFFFFF)J
+  */
+ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeApplyProperties
+-  (JNIEnv *, jobject, jlong, jfloat, jfloat, jboolean, jboolean, jfloat, jfloat, jfloat, jfloat, jfloat, jlong, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat);
++  (JNIEnv *, jobject, jlong, jfloat, jfloat, jboolean, jboolean, jfloat, jfloat, jfloat, jfloat, jfloat, jlong, jlong, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat);
+ 
+ /*
+  * Class:     android_view_RenderNode
+  * Method:    nativeCreateShadowNode
+- * Signature: (FFFFFFIIFFZ)J
++ * Signature: (FFFFFJFIIFFZ)J
+  */
+ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeCreateShadowNode
+-  (JNIEnv *, jclass, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jint, jint, jfloat, jfloat, jboolean);
++  (JNIEnv *, jclass, jfloat, jfloat, jfloat, jfloat, jfloat, jlong, jfloat, jint, jint, jfloat, jfloat, jboolean);
+ 
+ /*
+  * Class:     android_view_RenderNode
+diff --git a/src/api-impl-jni/generated_headers/android_view_View.h b/src/api-impl-jni/generated_headers/android_view_View.h
+index df8912d..c42d693 100644
+--- a/src/api-impl-jni/generated_headers/android_view_View.h
++++ b/src/api-impl-jni/generated_headers/android_view_View.h
+@@ -710,10 +710,10 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1keep_1screen_1on
+ /*
+  * Class:     android_view_View
+  * Method:    native_setShadow
+- * Signature: (JIIIIFFFFFFFF)V
++ * Signature: (JIIIIFFFFFFFFJ)V
+  */
+ JNIEXPORT void JNICALL Java_android_view_View_native_1setShadow
+-  (JNIEnv *, jobject, jlong, jint, jint, jint, jint, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat);
++  (JNIEnv *, jobject, jlong, jint, jint, jint, jint, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat, jlong);
+ 
+ /*
+  * Class:     android_view_View
+diff --git a/src/api-impl-jni/graphics/android_view_RenderNode.c b/src/api-impl-jni/graphics/android_view_RenderNode.c
+index 6d4f9b3..6da435c 100644
+--- a/src/api-impl-jni/graphics/android_view_RenderNode.c
++++ b/src/api-impl-jni/graphics/android_view_RenderNode.c
+@@ -105,6 +105,26 @@ static GskRenderNode *patch_node(GskRenderNode *node, GskRenderNode *old_child,
+ 			gsk_render_node_unref(source);
+ 			break;
+ 		}
++		case GSK_BLUR_NODE: {
++			GskRenderNode *child = patch_node(gsk_blur_node_get_child(node), old_child, new_child);
++			if (child != gsk_blur_node_get_child(node))
++				new_node = gsk_blur_node_new(child, gsk_blur_node_get_radius(node));
++			else
++				new_node = gsk_render_node_ref(node);
++			gsk_render_node_unref(child);
++			break;
++		}
++		case GSK_BLEND_NODE: {
++			GskRenderNode *bottom = patch_node(gsk_blend_node_get_bottom_child(node), old_child, new_child);
++			GskRenderNode *top = patch_node(gsk_blend_node_get_top_child(node), old_child, new_child);
++			if (bottom != gsk_blend_node_get_bottom_child(node) || top != gsk_blend_node_get_top_child(node))
++				new_node = gsk_blend_node_new(bottom, top, gsk_blend_node_get_blend_mode(node));
++			else
++				new_node = gsk_render_node_ref(node);
++			gsk_render_node_unref(bottom);
++			gsk_render_node_unref(top);
++			break;
++		}
+ 		default:
+ 			new_node = gsk_render_node_ref(node);
+ 	}
+@@ -140,7 +160,7 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeTransform(JNIEnv *env
+ 
+ /* android.graphics.RenderNode: like hwui, clip in the node's own coordinates, then apply the
+  * alpha and the transforms (position and translation, scale and rotation around the pivot) */
+-JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeApplyProperties(JNIEnv *env, jobject this, jlong node_ptr, jfloat width, jfloat height, jboolean clip_to_bounds, jboolean clip_to_rect, jfloat clip_left, jfloat clip_top, jfloat clip_right, jfloat clip_bottom, jfloat clip_radius, jlong shadow_ptr, jfloat scale_x, jfloat scale_y, jfloat translate_x, jfloat translate_y, jfloat rotate, jfloat pivot_x, jfloat pivot_y, jfloat alpha)
++JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeApplyProperties(JNIEnv *env, jobject this, jlong node_ptr, jfloat width, jfloat height, jboolean clip_to_bounds, jboolean clip_to_rect, jfloat clip_left, jfloat clip_top, jfloat clip_right, jfloat clip_bottom, jfloat clip_radius, jlong clip_path_ptr, jlong shadow_ptr, jfloat scale_x, jfloat scale_y, jfloat translate_x, jfloat translate_y, jfloat rotate, jfloat pivot_x, jfloat pivot_y, jfloat alpha)
+ {
+ 	GskRenderNode *node = gsk_render_node_ref(_PTR(node_ptr));
+ 	GskRenderNode *new_node;
+@@ -161,6 +181,11 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeApplyProperties(JNIEn
+ 		gsk_render_node_unref(node);
+ 		node = new_node;
+ 	}
++	if (clip_path_ptr) {
++		new_node = gsk_fill_node_new(node, _PTR(clip_path_ptr), GSK_FILL_RULE_WINDING);
++		gsk_render_node_unref(node);
++		node = new_node;
++	}
+ 	if (alpha < 1.f) {
+ 		new_node = gsk_opacity_node_new(node, MAX(alpha, 0.f));
+ 		gsk_render_node_unref(node);
+@@ -180,12 +205,12 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeApplyProperties(JNIEn
+ 
+ /* the elevation shadow of an outline (see atl_snapshot_shadow()); hwui places the light relative to the window,
+  * which a render node does not know: here it is over the outline's center */
+-JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeCreateShadowNode(JNIEnv *env, jclass this_class, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat radius, jfloat z, jint ambient_color, jint spot_color, jfloat light_z, jfloat light_radius, jboolean transparent)
++JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeCreateShadowNode(JNIEnv *env, jclass this_class, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat radius, jlong path_ptr, jfloat z, jint ambient_color, jint spot_color, jfloat light_z, jfloat light_radius, jboolean transparent)
+ {
+ 	GtkSnapshot *snapshot = gtk_snapshot_new();
+ 	const GdkRGBA ambient = {((ambient_color >> 16) & 0xff) / 255.f, ((ambient_color >> 8) & 0xff) / 255.f, (ambient_color & 0xff) / 255.f, ((ambient_color >> 24) & 0xff) / 255.f};
+ 	const GdkRGBA spot = {((spot_color >> 16) & 0xff) / 255.f, ((spot_color >> 8) & 0xff) / 255.f, (spot_color & 0xff) / 255.f, ((spot_color >> 24) & 0xff) / 255.f};
+-	atl_snapshot_shadow(snapshot, &GRAPHENE_RECT_INIT(left, top, right - left, bottom - top), radius, z, &ambient, &spot,
++	atl_snapshot_shadow(snapshot, &GRAPHENE_RECT_INIT(left, top, right - left, bottom - top), radius, _PTR(path_ptr), z, &ambient, &spot,
+ 	                    (left + right) / 2, (top + bottom) / 2, light_z, light_radius, transparent);
+ 	return _INTPTR(gtk_snapshot_free_to_node(snapshot));
+ }
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 90a6ae6..e9123f7 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -6,6 +6,7 @@
+ #include "../defines.h"
+ #include "../util.h"
+ 
++#include "../app/android_app_Activity.h"
+ #include "../views/AndroidLayout.h"
+ #include "../widgets/WrapperWidget.h"
+ 
+@@ -161,6 +162,10 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 		if (action == ACTION_UP || action == ACTION_CANCEL)
+ 			_SET_BOOL_FIELD(this, "disallowIntercept", false);
+ 		ret = false;
++	} else if (phase == GTK_PHASE_CAPTURE && wrapper->touch_target && action != ACTION_DOWN) {
++		/* AOSP ViewGroup.dispatchTouchEvent(): without a child as touch target there is nothing to intercept;
++		 * onTouchEvent() alone gets the rest of the gesture */
++		ret = false;
+ 	} else if (phase == GTK_PHASE_CAPTURE && !wrapper->intercepting_touch) {
+ 		GdkEvent *outer = synthetic_propagation_failed;
+ 		synthetic_propagation_failed = NULL;
+@@ -182,6 +187,8 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 		GdkEvent *outer = synthetic_propagation_failed;
+ 		synthetic_propagation_failed = NULL;
+ 		ret = J__View__onTouchEventInternal(env, this, motion_event, (jboolean)is_synthetic) && !synthetic_propagation_failed;
++		if (action == ACTION_DOWN)
++			wrapper->touch_target = ret;
+ 		synthetic_propagation_failed = outer;
+ 	}
+ 
+@@ -192,6 +199,8 @@ bool view_dispatch_motionevent(JNIEnv *env, WrapperWidget *wrapper, GtkPropagati
+ 
+ 	if (action == ACTION_UP || action == ACTION_CANCEL)
+ 		wrapper->intercepting_touch = false;
++	if (action == ACTION_DOWN && phase == GTK_PHASE_CAPTURE)
++		wrapper->touch_target = false;
+ 
+ 	if (action == ACTION_CANCEL)
+ 		ret = false;
+@@ -1279,7 +1288,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundColor(JNIEnv
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_native_1setShadow(JNIEnv *env, jobject this, jlong widget_ptr, jint left, jint top, jint right, jint bottom, jfloat radius, jfloat z, jfloat alpha,
+-                                                               jfloat ambient_alpha, jfloat spot_alpha, jfloat light_y, jfloat light_z, jfloat light_radius)
++                                                               jfloat ambient_alpha, jfloat spot_alpha, jfloat light_y, jfloat light_z, jfloat light_radius, jlong path_ptr)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(widget));
+@@ -1288,7 +1297,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setShadow(JNIEnv *env, job
+ 	wrapper->light_radius = light_radius;
+ 	wrapper->ambient_shadow_alpha = ambient_alpha;
+ 	wrapper->spot_shadow_alpha = spot_alpha;
+-	wrapper_widget_set_shadow(wrapper, &GRAPHENE_RECT_INIT(left, top, right - left, bottom - top), radius, z, alpha);
++	wrapper_widget_set_shadow(wrapper, &GRAPHENE_RECT_INIT(left, top, right - left, bottom - top), radius, _PTR(path_ptr), z, alpha);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_native_1setClipBounds(JNIEnv *env, jobject this, jlong widget_ptr, jboolean enabled, jint left, jint top, jint right, jint bottom)
+@@ -1634,6 +1643,8 @@ JNIEXPORT jboolean JNICALL Java_android_view_View_nativeRequestFocus(JNIEnv *env
+ 		g_signal_connect(target, "map", G_CALLBACK(on_pending_focus_map), NULL);
+ 		return TRUE;
+ 	}
++	if (activity_pages_focus_later(target))
++		return TRUE;
+ 	return gtk_widget_grab_focus(target);
+ }
+ 
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 70f8c84..dd2871a 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -108,6 +108,7 @@ static void wrapper_widget_dispose(GObject *wrapper_widget)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(wrapper_widget);
+ 	g_clear_pointer(&WRAPPER_WIDGET(wrapper_widget)->outline_clip_path, gsk_path_unref);
++	g_clear_pointer(&WRAPPER_WIDGET(wrapper_widget)->shadow_path, gsk_path_unref);
+ 	GtkWidget *child = gtk_widget_get_first_child(widget);
+ 	while (child) {
+ 		GtkWidget *_child = gtk_widget_get_next_sibling(child);
+@@ -277,15 +278,19 @@ static void append_blurred(GdkSnapshot *snapshot, const GskRoundedRect *rect, co
+  * blurred (SkDrawShadowMetrics::GetSpotParams()). The light is given relative to the outline's
+  * coordinates, the colors carry the alphas. hwui sets kTransparentOccluder for a translucent caster
+  * (alpha < 1); without it Skia culls the shadow behind the occluder (SkShadowUtils.h, the ring of
+- * SurfaceDrawContext::drawFastShadow()), so it shows only outside the outline. */
+-void atl_snapshot_shadow(GdkSnapshot *snapshot, const graphene_rect_t *rect, float radius, float z, const GdkRGBA *ambient_color,
++ * SurfaceDrawContext::drawFastShadow()), so it shows only outside the outline. An outline that is no
++ * rounded rectangle comes as a path. */
++void atl_snapshot_shadow(GdkSnapshot *snapshot, const graphene_rect_t *rect, float radius, GskPath *path, float z, const GdkRGBA *ambient_color,
+                          const GdkRGBA *spot_color, float light_x, float light_y, float light_z, float light_radius, gboolean transparent)
+ {
+ 	GskRoundedRect caster;
+ 	gsk_rounded_rect_init_from_rect(&caster, rect, radius);
+ 	if (!transparent) { /* the shadow where the outline does not cover */
+ 		gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_INVERTED_ALPHA);
+-		gtk_snapshot_push_rounded_clip(snapshot, &caster);
++		if (path)
++			gtk_snapshot_push_fill(snapshot, path, GSK_FILL_RULE_WINDING);
++		else
++			gtk_snapshot_push_rounded_clip(snapshot, &caster);
+ 		gtk_snapshot_append_color(snapshot, &(GdkRGBA){0, 0, 0, 1}, rect);
+ 		gtk_snapshot_pop(snapshot);
+ 		gtk_snapshot_pop(snapshot);
+@@ -301,7 +306,19 @@ void atl_snapshot_shadow(GdkSnapshot *snapshot, const graphene_rect_t *rect, flo
+ 		gsk_rounded_rect_init_from_rect(&ambient, rect, radius);
+ 		/* kStrokeAndFill_Style outsets the path by half the stroke width */
+ 		gsk_rounded_rect_shrink(&ambient, -strokeWidth / 2, -strokeWidth / 2, -strokeWidth / 2, -strokeWidth / 2);
+-		append_blurred(snapshot, &ambient, ambient_color, radius_to_sigma(blurRadius));
++		if (path) {
++			GskStroke *stroke = gsk_stroke_new(strokeWidth);
++			const GdkRGBA opaque = {ambient_color->red, ambient_color->green, ambient_color->blue, 1};
++			gtk_snapshot_push_blur(snapshot, 2 * radius_to_sigma(blurRadius));
++			gtk_snapshot_push_opacity(snapshot, ambient_color->alpha); /* once for both */
++			gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING, &opaque);
++			gtk_snapshot_append_stroke(snapshot, path, stroke, &opaque);
++			gtk_snapshot_pop(snapshot);
++			gtk_snapshot_pop(snapshot);
++			gsk_stroke_free(stroke);
++		} else {
++			append_blurred(snapshot, &ambient, ambient_color, radius_to_sigma(blurRadius));
++		}
+ 	}
+ 
+ 	if (spot_color->alpha > 0 && light_z > z) {
+@@ -313,7 +330,17 @@ void atl_snapshot_shadow(GdkSnapshot *snapshot, const graphene_rect_t *rect, flo
+ 		gsk_rounded_rect_init_from_rect(&spot, &GRAPHENE_RECT_INIT(scale * rect->origin.x - zRatio * light_x, scale * rect->origin.y - zRatio * light_y,
+ 		                                                           scale * rect->size.width, scale * rect->size.height),
+ 		                                scale * radius);
+-		append_blurred(snapshot, &spot, spot_color, radius_to_sigma(spot_radius));
++		if (path) {
++			gtk_snapshot_push_blur(snapshot, 2 * radius_to_sigma(spot_radius));
++			gtk_snapshot_save(snapshot);
++			gtk_snapshot_translate(snapshot, &GRAPHENE_POINT_INIT(-zRatio * light_x, -zRatio * light_y));
++			gtk_snapshot_scale(snapshot, scale, scale);
++			gtk_snapshot_append_fill(snapshot, path, GSK_FILL_RULE_WINDING, spot_color);
++			gtk_snapshot_restore(snapshot);
++			gtk_snapshot_pop(snapshot);
++		} else {
++			append_blurred(snapshot, &spot, spot_color, radius_to_sigma(spot_radius));
++		}
+ 	}
+ 	if (!transparent)
+ 		gtk_snapshot_pop(snapshot);
+@@ -341,15 +368,18 @@ void wrapper_widget_snapshot_shadow(GtkWidget *parent, GtkWidget *child, GdkSnap
+ 	gtk_snapshot_save(snapshot);
+ 	gtk_snapshot_translate(snapshot, &origin);
+ 	/* the light relative to the child */
+-	atl_snapshot_shadow(snapshot, &wrapper->shadow_rect, wrapper->shadow_radius, z, &ambient_color, &spot_color,
++	atl_snapshot_shadow(snapshot, &wrapper->shadow_rect, wrapper->shadow_radius, wrapper->shadow_path, z, &ambient_color, &spot_color,
+ 	                    gtk_widget_get_width(root) / 2.0f - window_origin.x, wrapper->light_y - window_origin.y, wrapper->light_z, wrapper->light_radius, caster_alpha < 1);
+ 	gtk_snapshot_restore(snapshot);
+ }
+ 
+-void wrapper_widget_set_shadow(WrapperWidget *wrapper, graphene_rect_t *rect, float radius, float z, float alpha)
++void wrapper_widget_set_shadow(WrapperWidget *wrapper, graphene_rect_t *rect, float radius, GskPath *path, float z, float alpha)
+ {
+ 	wrapper->shadow_rect = *rect;
+ 	wrapper->shadow_radius = radius;
++	g_clear_pointer(&wrapper->shadow_path, gsk_path_unref);
++	if (path)
++		wrapper->shadow_path = gsk_path_ref(path);
+ 	wrapper->shadow_z = z;
+ 	wrapper->shadow_alpha = alpha;
+ 	GtkWidget *parent = gtk_widget_get_parent(GTK_WIDGET(wrapper));
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 842e125..4d28e26 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -20,6 +20,7 @@ struct _WrapperWidget {
+ 	gboolean laid_out; /* real_width/real_height come from View.layout(), 0 included */
+ 	gboolean needs_allocation;
+ 	gboolean intercepting_touch;
++	gboolean touch_target; /* the view took the gesture itself, no child of it did */
+ 	gboolean custom_dispatch_touch;
+ 	/* the DecorView, where the Java dispatch of the pointer events starts (like ViewRootImpl's root view) */
+ 	gboolean touch_root;
+@@ -35,6 +36,7 @@ struct _WrapperWidget {
+ 	/* elevation shadow around the view's outline, drawn when shadow_z > 0 */
+ 	graphene_rect_t shadow_rect;
+ 	float shadow_radius;
++	GskPath *shadow_path; /* the outline when it is no rounded rectangle, or NULL */
+ 	float shadow_z;
+ 	float shadow_alpha;
+ 	/* the light source (hwui's LightingInfo, from the theme's Lighting attributes) */
+@@ -80,10 +82,10 @@ int atl_android_meta_state(GdkModifierType state);
+ int atl_android_unicode_char(guint keyval);
+ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable);
+ gboolean wrapper_widget_lets_pointer_through(WrapperWidget *wrapper);
+-void wrapper_widget_set_shadow(WrapperWidget *wrapper, graphene_rect_t *rect, float radius, float z, float alpha);
++void wrapper_widget_set_shadow(WrapperWidget *wrapper, graphene_rect_t *rect, float radius, GskPath *path, float z, float alpha);
+ void wrapper_widget_set_outline_clip(WrapperWidget *wrapper, gboolean enabled, graphene_rect_t *rect, float radius, GskPath *path);
+ void wrapper_widget_snapshot_shadow(GtkWidget *parent, GtkWidget *child, GdkSnapshot *snapshot);
+-void atl_snapshot_shadow(GdkSnapshot *snapshot, const graphene_rect_t *rect, float radius, float z, const GdkRGBA *ambient_color,
++void atl_snapshot_shadow(GdkSnapshot *snapshot, const graphene_rect_t *rect, float radius, GskPath *path, float z, const GdkRGBA *ambient_color,
+                          const GdkRGBA *spot_color, float light_x, float light_y, float light_z, float light_radius, gboolean transparent);
+ void wrapper_widget_consume_touch_events(WrapperWidget *wrapper);
+ void wrapper_widget_register_invalidation_listener(WrapperWidget *wrapper);
+diff --git a/src/api-impl/android/graphics/RenderNode.java b/src/api-impl/android/graphics/RenderNode.java
+index 01fc25c..2b7a29a 100644
+--- a/src/api-impl/android/graphics/RenderNode.java
++++ b/src/api-impl/android/graphics/RenderNode.java
+@@ -140,10 +140,11 @@ public final class RenderNode extends android.view.RenderNode {
+ 			if (clip != outlineRect)
+ 				clipRadius = 0;
+ 		}
++		long clipPath = clipToOutline && outline != null && outline.mMode == Outline.MODE_PATH ? outline.mPath.getGskPath() : 0;
+ 		long shadow = createShadowNode();
+ 		long transformed = nativeApplyProperties(node, right - left, bottom - top, clipToBounds,
+ 		                                         clip != null, clip != null ? clip.left : 0, clip != null ? clip.top : 0,
+-		                                         clip != null ? clip.right : 0, clip != null ? clip.bottom : 0, clipRadius, shadow,
++		                                         clip != null ? clip.right : 0, clip != null ? clip.bottom : 0, clipRadius, clipPath, shadow,
+ 		                                         getScaleX(), getScaleY(), left + getTranslationX(), top + getTranslationY(),
+ 		                                         getRotationZ(), getPivotX(), getPivotY(), getAlpha());
+ 		if (shadow != 0)
+@@ -170,14 +171,15 @@ public final class RenderNode extends android.view.RenderNode {
+ 		if (outline.getRect(outlineRect)) {
+ 			bounds.set(outlineRect);
+ 			radius = Math.max(outline.getRadius(), 0);
+-		} else if (outline.mPath != null) { // convex path: its bounds
++		} else if (outline.mPath != null) {
+ 			outline.mPath.computeBounds(bounds, true);
+ 		} else {
+ 			return 0;
+ 		}
+ 		float casterAlpha = getAlpha() * outline.getAlpha();
+ 		float density = android.content.res.Resources.getSystem().getDisplayMetrics().density;
+-		return nativeCreateShadowNode(bounds.left, bounds.top, bounds.right, bounds.bottom, radius, z,
++		return nativeCreateShadowNode(bounds.left, bounds.top, bounds.right, bounds.bottom, radius,
++		                              outline.mMode == Outline.MODE_PATH ? outline.mPath.getGskPath() : 0, z,
+ 		                              shadowColor(ambientShadowColor, AMBIENT_SHADOW_ALPHA * casterAlpha),
+ 		                              shadowColor(spotShadowColor, SPOT_SHADOW_ALPHA * casterAlpha),
+ 		                              LIGHT_Z_DP * density, LIGHT_RADIUS_DP * density, casterAlpha < 1);
+diff --git a/src/api-impl/android/view/RenderNode.java b/src/api-impl/android/view/RenderNode.java
+index 58565e9..fea1a71 100644
+--- a/src/api-impl/android/view/RenderNode.java
++++ b/src/api-impl/android/view/RenderNode.java
+@@ -50,12 +50,12 @@ public class RenderNode {
+ 	/* the clip, transforms and alpha of android.graphics.RenderNode; returns a new node */
+ 	protected native long nativeApplyProperties(long node, float width, float height, boolean clipToBounds,
+ 	                                            boolean clipToRect, float clipLeft, float clipTop, float clipRight, float clipBottom,
+-	                                            float clipRadius, long shadowNode,
++	                                            float clipRadius, long clipPath, long shadowNode,
+ 	                                            float scaleX, float scaleY, float translationX, float translationY,
+ 	                                            float rotation, float pivotX, float pivotY, float alpha);
+-	/* the elevation shadow of an outline rectangle, a new node; transparent: the caster is translucent
++	/* the elevation shadow of an outline (a rounded rectangle, or path when it is not 0), a new node; transparent: the caster is translucent
+ 	 * (hwui's kTransparentOccluder), otherwise the shadow is left out behind the outline */
+-	protected static native long nativeCreateShadowNode(float left, float top, float right, float bottom, float radius, float z,
++	protected static native long nativeCreateShadowNode(float left, float top, float right, float bottom, float radius, long path, float z,
+ 	                                                    int ambientColor, int spotColor, float lightZ, float lightRadius, boolean transparent);
+ 	/* a blur of sigma and an offset (RenderEffect); returns a new node */
+ 	protected static native long nativeApplyEffect(long node, float sigma, float offsetX, float offsetY);
+@@ -349,8 +349,8 @@ public class RenderNode {
+ 				nativeUnref(node);
+ 			if (clipToOutline) {
+ 				Rect bounds = new Rect();
+-				outline.getRect(bounds);
+-				transformed_node = nativeClip(transformed_node, bounds.left, bounds.top, bounds.right, bounds.bottom);
++				if (outline != null && outline.getRect(bounds))
++					transformed_node = nativeClip(transformed_node, bounds.left, bounds.top, bounds.right, bounds.bottom);
+ 			}
+ 		}
+ 		return transformed_node;
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index b5188d9..133fc3e 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -27,6 +27,7 @@ import android.graphics.Camera;
+ import android.graphics.Canvas;
+ import android.graphics.Matrix;
+ import android.graphics.Outline;
++import android.graphics.Path;
+ import android.graphics.Paint;
+ import android.graphics.Point;
+ import android.graphics.BlendMode;
+@@ -4117,6 +4118,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	 * that handles these events itself is taken to take them. */
+ 	@Export
+ 	public boolean letsPointerThrough() {
++		int pointerEvents = pointerEvents(this);
++		if (pointerEvents == POINTER_EVENTS_NONE || pointerEvents == POINTER_EVENTS_BOX_NONE)
++			return true;
++		for (ViewParent p = getParent(); p instanceof View; p = p.getParent()) {
++			pointerEvents = pointerEvents((View)p);
++			if (pointerEvents == POINTER_EVENTS_NONE || pointerEvents == POINTER_EVENTS_BOX_ONLY)
++				return true;
++		}
+ 		ListenerInfo li = mListenerInfo;
+ 		return !isClickable() && !isLongClickable() && !isContextClickable() && tooltipText == null && mTouchDelegate == null &&
+ 		    on_touch_listener == null && mPointerIcon == null &&
+@@ -4124,6 +4133,44 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		    !handlesPointerItself(getClass());
+ 	}
+ 
++	/* React Native's pointerEvents: its views handle all events themselves and answer false in onTouchEvent() when
++	 * the event is for the views below (box-none, none) and intercept those for their children (none, box-only) */
++	private static final int POINTER_EVENTS_AUTO = 0, POINTER_EVENTS_NONE = 1, POINTER_EVENTS_BOX_NONE = 2, POINTER_EVENTS_BOX_ONLY = 3;
++	private static final java.util.Map<Class<?>, java.lang.reflect.Method> pointerEventsMethods = new java.util.HashMap<>();
++
++	private static int pointerEvents(View view) {
++		Class<?> cls = view.getClass();
++		java.lang.reflect.Method method = pointerEventsMethods.get(cls);
++		if (method == null) {
++			if (pointerEventsMethods.containsKey(cls))
++				return POINTER_EVENTS_AUTO;
++			for (Class<?> c = cls; c != View.class && method == null; c = c.getSuperclass()) {
++				for (Class<?> i : c.getInterfaces()) {
++					try {
++						if (i.getName().equals("com.facebook.react.uimanager.ReactPointerEventsView"))
++							method = i.getMethod("getPointerEvents");
++					} catch (ReflectiveOperationException | LinkageError e) {
++					}
++				}
++			}
++			pointerEventsMethods.put(cls, method);
++			if (method == null)
++				return POINTER_EVENTS_AUTO;
++		}
++		try {
++			switch (String.valueOf(method.invoke(view))) {
++				case "NONE":
++					return POINTER_EVENTS_NONE;
++				case "BOX_NONE":
++					return POINTER_EVENTS_BOX_NONE;
++				case "BOX_ONLY":
++					return POINTER_EVENTS_BOX_ONLY;
++			}
++		} catch (ReflectiveOperationException e) {
++		}
++		return POINTER_EVENTS_AUTO;
++	}
++
+ 	private static final java.util.Map<Class<?>, Boolean> pointerHandlingClasses = new java.util.HashMap<>();
+ 
+ 	private static boolean handlesPointerItself(Class<?> cls) {
+@@ -4971,7 +5018,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		}
+ 		if (z <= 0 || outline == null || outline.isEmpty() || outline.getAlpha() <= 0) {
+ 			if (has_shadow)
+-				gtk(() -> native_setShadow(widget, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
++				gtk(() -> native_setShadow(widget, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+ 			has_shadow = false;
+ 			return;
+ 		}
+@@ -4979,7 +5026,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		float radius = 0;
+ 		if (outline.getRect(rect)) {
+ 			radius = Math.max(outline.getRadius(), 0);
+-		} else if (outline.mPath != null) { // convex path: use its bounds
++		} else if (outline.mPath != null) {
+ 			RectF bounds = new RectF();
+ 			outline.mPath.computeBounds(bounds, true);
+ 			bounds.round(rect);
+@@ -4995,12 +5042,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		a.recycle();
+ 		final float shadowRadius = radius;
+ 		final float shadowAlpha = outline.getAlpha();
++		final Path shadowPath = outline.mMode == Outline.MODE_PATH ? new Path(outline.mPath) : null;
+ 		gtk(() -> native_setShadow(widget, rect.left, rect.top, rect.right, rect.bottom, shadowRadius, z, shadowAlpha,
+-				 ambientShadowAlpha / 255.f, spotShadowAlpha / 255.f, lightY, lightZ, lightRadius));
++				 ambientShadowAlpha / 255.f, spotShadowAlpha / 255.f, lightY, lightZ, lightRadius,
++				 shadowPath != null ? shadowPath.getGskPath() : 0));
+ 		has_shadow = true;
+ 	}
+ 	private native void native_setShadow(long widget, int left, int top, int right, int bottom, float radius, float z, float alpha,
+-					     float ambientAlpha, float spotAlpha, float lightY, float lightZ, float lightRadius);
++					     float ambientAlpha, float spotAlpha, float lightY, float lightZ, float lightRadius, long path);
+ 	private native void native_setOutlineClip(long widget, boolean enabled, int left, int top, int right, int bottom, float radius, long path);
+ 
+ 	public int getMeasuredWidthAndState() {

@@ -1,0 +1,218 @@
+From f95fdca37376f4972bee020f97d8ab83dbb23655 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 10:38:50 +0000
+Subject: [PATCH] Read and write the place of a mutex in 32-bit words, ARM has
+ no unaligned atomic access
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ pthread_wrapper/libpthread.c | 93 +++++++++++++++++++++++++-----------
+ 1 file changed, 66 insertions(+), 27 deletions(-)
+
+diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
+index ff04b83..2812aaf 100644
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -127,12 +127,12 @@ struct bionic_pthread_cleanup_t {
+ 
+ // For checking, if our glibc version is mapped to memory.
+ // Used for sanity checking and static initialization below.
+-#define IS_MAPPED(x) is_mapped(x->glibc, sizeof(*x))
++#define IS_MAPPED(x) is_mapped(load_slot(&x->glibc))
+ 
+ // For handling static initialization.
+ #define INIT_IF_NOT_MAPPED(x, init) do { if (!IS_MAPPED(x)) init(x); } while(0)
+ 
+-// The glibc objects come from calloc(), so they are aligned and lie above mmap_min_addr.
++// The glibc objects come from new_object(), so they are aligned and lie above mmap_min_addr.
+ // What else can be in the pointer slot is small: a bionic static initializer (0, or the type bits
+ // << 14 for mutexes) or DESTROYED. This check runs on every lock, unlock, wait and signal, so it
+ // must not cost a syscall: with mincore() here, JW Library's V8/ICU start-up spent 323 208
+@@ -141,25 +141,64 @@ struct bionic_pthread_cleanup_t {
+ // NormalMutexTryLock()).
+ #define MAPPED_MIN_ADDR 0x10000
+ #define MAPPED_ALIGN 16
+-static bool is_mapped(void *mem, const size_t sz)
++static bool is_mapped(void *mem)
+ {
+-	(void)sz;
+-	const uintptr_t addr = (uintptr_t)mem;
++	const uint32_t addr = (uintptr_t)mem; // the lower word on 64-bit processors
+ 	return addr >= MAPPED_MIN_ADDR && !(addr & (MAPPED_ALIGN - 1));
+ }
+ 
++// bionic's objects are arrays of 32-bit words, so on 64-bit processors an app may have them at any
++// multiple of four, where 64-bit ARM has no atomic access to a pointer (a bus error). So the lower
++// word, which alone tells an initializer from an object, is written last and read first.
++static void *load_slot(const void *slot)
++{
++#ifdef __LP64__
++	const uint32_t *words = slot;
++	const uintptr_t low = __atomic_load_n(&words[0], __ATOMIC_ACQUIRE);
++	return (void *)(low | (uintptr_t)__atomic_load_n(&words[1], __ATOMIC_RELAXED) << 32);
++#else
++	return __atomic_load_n((void *const *)slot, __ATOMIC_ACQUIRE);
++#endif
++}
++
++static void store_slot(void *slot, void *object)
++{
++#ifdef __LP64__
++	uint32_t *words = slot;
++	__atomic_store_n(&words[1], (uint32_t)((uintptr_t)object >> 32), __ATOMIC_RELAXED);
++	__atomic_store_n(&words[0], (uint32_t)(uintptr_t)object, __ATOMIC_RELEASE);
++#else
++	__atomic_store_n((void **)slot, object, __ATOMIC_RELEASE);
++#endif
++}
++
++// A lower word that looks like an initializer would not do, so memory at such an address stays unused.
++static void *new_object(size_t size)
++{
++	void *object;
++	do {
++		object = calloc(1, size);
++	} while (object && !is_mapped(object));
++	return object;
++}
++
+ // An object with a static initializer (every std::mutex, std::condition_variable and
+ // std::shared_mutex) gets its glibc one at its first use. Several threads may come to that at the
+ // same time, and all of them must end up with the same one: two threads with a mutex each would
+ // both be in the critical section.
+ static void publish(void *slot, const void *initializer, void *object)
+ {
+-	void *expected = (void *)initializer;
++	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+ 	assert(object && "out of memory");
+-	if (!__atomic_compare_exchange_n((void **)slot, &expected, object, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+-		free(object);
+-		assert(is_mapped(expected, 0) && "no such default initializer???");
++	pthread_mutex_lock(&lock);
++	void *now = load_slot(slot);
++	if (now == initializer) {
++		store_slot(slot, object);
++		object = NULL;
+ 	}
++	pthread_mutex_unlock(&lock);
++	free(object);
++	assert((!object || is_mapped(now)) && "no such default initializer???");
+ }
+ 
+ // After free() the slot must no longer look mapped. 0xffff is what AOSP stores in a destroyed
+@@ -293,9 +332,9 @@ static void default_sem_init(bionic_sem_t *sem)
+ {
+ 	// Apparently some android apps (hearthstone) do not call sem_init()
+ 	assert(sem);
+-	void *old = __atomic_load_n((void **)&sem->glibc, __ATOMIC_ACQUIRE);
+-	if (!is_mapped(old, 0))
+-		publish(&sem->glibc, old, calloc(1, sizeof(*sem->glibc)));
++	void *old = load_slot(&sem->glibc);
++	if (!is_mapped(old))
++		publish(&sem->glibc, old, new_object(sizeof(*sem->glibc)));
+ }
+ 
+ int bionic_sem_init(bionic_sem_t *sem, int pshared, unsigned int value)
+@@ -304,7 +343,7 @@ int bionic_sem_init(bionic_sem_t *sem, int pshared, unsigned int value)
+ 	// From SEM_INIT(3)
+ 	// Initializing a semaphore that has already been initialized results in underined behavior.
+ 	*sem = (bionic_sem_t){0};
+-	sem->glibc = calloc(1, sizeof(*sem->glibc));
++	sem->glibc = new_object(sizeof(*sem->glibc));
+ 	return sem_init(sem->glibc, pshared, value);
+ }
+ 
+@@ -400,15 +439,15 @@ static void default_rwlock_init(bionic_rwlock_t *rwlock)
+ {
+ 	// Apparently some android apps/libs (Qt5) do not call pthread_rwlock_init()
+ 	assert(rwlock);
+-	void *old = __atomic_load_n((void **)&rwlock->glibc, __ATOMIC_ACQUIRE);
+-	if (!is_mapped(old, 0))
+-		publish(&rwlock->glibc, old, calloc(1, sizeof(*rwlock->glibc)));
++	void *old = load_slot(&rwlock->glibc);
++	if (!is_mapped(old))
++		publish(&rwlock->glibc, old, new_object(sizeof(*rwlock->glibc)));
+ }
+ 
+ int bionic_pthread_rwlock_init(bionic_rwlock_t *restrict rwlock, const bionic_rwlockattr_t *restrict attr)
+ {
+ 	assert(rwlock);
+-	rwlock->glibc = calloc(1, sizeof(*rwlock->glibc));
++	rwlock->glibc = new_object(sizeof(*rwlock->glibc));
+ 	return pthread_rwlock_init(rwlock->glibc, (pthread_rwlockattr_t *)attr);
+ }
+ 
+@@ -818,7 +857,7 @@ int bionic_pthread_mutexattr_init(bionic_mutexattr_t *attr)
+ 	// From PTHREAD_MUTEXATTR_INIT(3)
+ 	// The results of initializing an already initialized mutex attributes object are undefined.
+ 	*attr = (bionic_mutexattr_t){0};
+-	attr->glibc = calloc(1, sizeof(*attr->glibc));
++	attr->glibc = new_object(sizeof(*attr->glibc));
+ 	return pthread_mutexattr_init(attr->glibc);
+ }
+ 
+@@ -832,12 +871,12 @@ static void default_pthread_mutex_init(bionic_mutex_t *mutex)
+ {
+ 	assert(mutex);
+ 
+-	void *old = __atomic_load_n((void **)&mutex->glibc, __ATOMIC_ACQUIRE);
++	void *old = load_slot(&mutex->glibc);
+ 	for (size_t i = 0; i < ARRAY_SIZE(bionic_mutex_init_map); i++) {
+ 		if (bionic_mutex_init_map[i].bionic.glibc != old)
+ 			continue;
+ 
+-		pthread_mutex_t *object = calloc(1, sizeof(*object));
++		pthread_mutex_t *object = new_object(sizeof(*object));
+ 		if (object)
+ 			memcpy(object, &bionic_mutex_init_map[i].glibc, sizeof(*object));
+ 		publish(&mutex->glibc, old, object);
+@@ -845,7 +884,7 @@ static void default_pthread_mutex_init(bionic_mutex_t *mutex)
+ 	}
+ 
+ 	// We might have been mapped by another thread in the meantime, otherwise fail
+-	assert(is_mapped(old, 0) && "no such default initializer???");
++	assert(is_mapped(old) && "no such default initializer???");
+ }
+ 
+ int bionic_pthread_mutex_destroy(bionic_mutex_t *mutex)
+@@ -865,7 +904,7 @@ int bionic_pthread_mutex_init(bionic_mutex_t *mutex, const bionic_mutexattr_t *a
+ 	// From PTHREAD_MUTEX_INIT(3)
+ 	// Attempting to initialize an already initialized mutex result in undefined behavior.
+ 	*mutex = (bionic_mutex_t){0};
+-	mutex->glibc = calloc(1, sizeof(*mutex->glibc));
++	mutex->glibc = new_object(sizeof(*mutex->glibc));
+ 	return pthread_mutex_init(mutex->glibc, (attr ? attr->glibc : NULL));
+ }
+ 
+@@ -932,7 +971,7 @@ int bionic_pthread_condattr_destroy(bionic_condattr_t *attr)
+ int bionic_pthread_condattr_init(bionic_condattr_t *attr)
+ {
+ 	*attr = (bionic_condattr_t){0};
+-	attr->glibc = calloc(1, sizeof(*attr->glibc));
++	attr->glibc = new_object(sizeof(*attr->glibc));
+ 	return pthread_condattr_init(attr->glibc);
+ }
+ 
+@@ -969,9 +1008,9 @@ int bionic_pthread_condattr_setpshared(bionic_condattr_t *attr, int value)
+ static void default_pthread_cond_init(bionic_cond_t *cond)
+ {
+ 	assert(cond);
+-	void *old = __atomic_load_n((void **)&cond->glibc, __ATOMIC_ACQUIRE);
+-	if (!is_mapped(old, 0))
+-		publish(&cond->glibc, old, calloc(1, sizeof(*cond->glibc)));
++	void *old = load_slot(&cond->glibc);
++	if (!is_mapped(old))
++		publish(&cond->glibc, old, new_object(sizeof(*cond->glibc)));
+ }
+ 
+ int bionic_pthread_cond_destroy(bionic_cond_t *cond)
+@@ -991,7 +1030,7 @@ int bionic_pthread_cond_init(bionic_cond_t *cond, const bionic_condattr_t *attr)
+ 	// From PTHREAD_COND_INIT(3)
+ 	// Attempting to initialize an already initialized mutex result in undefined behavior.
+ 	*cond = (bionic_cond_t){0};
+-	cond->glibc = calloc(1, sizeof(*cond->glibc));
++	cond->glibc = new_object(sizeof(*cond->glibc));
+ 	return pthread_cond_init(cond->glibc, (attr ? attr->glibc : NULL));
+ }
+ 
