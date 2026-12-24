@@ -2,6 +2,7 @@
 
 mod app;
 mod brand;
+mod bundle;
 mod desktop;
 mod engine;
 mod error;

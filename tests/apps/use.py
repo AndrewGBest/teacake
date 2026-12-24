@@ -41,6 +41,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import bundle
+
 HERE = Path(__file__).resolve().parent
 TEACAKE = os.environ.get("TEACAKE", str(HERE / "../../target/debug/teacake"))
 ENGINE = "io.github.Jimbambuli.ApkStarter"
@@ -304,6 +306,12 @@ def use(app, shots, downloads, look):
         path = app_file(app, downloads)
         if path is None:
             return result | {"result": "skipped", "reason": f"no version for {ABI}"}
+        if app.get("parts"):
+            if not bundle.possible():
+                return result | {"result": "skipped", "reason": "the tools to split it are for x86-64 only"}
+            path = bundle.split(path, download)
+            # the same app in one file may be there from an earlier test
+            teacake("uninstall", app["package"])
         start = time.monotonic()
         answer = teacake("open", str(path))
         if not answer["ok"]:

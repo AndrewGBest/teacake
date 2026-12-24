@@ -12,6 +12,7 @@ use serde::Serialize;
 use tempfile::TempDir;
 use zip::ZipArchive;
 
+use crate::bundle;
 use crate::error::{Code, Error, Result};
 use crate::res::{self, Text};
 
@@ -247,10 +248,15 @@ type Unpacked = (Vec<PathBuf>, Vec<(String, PathBuf)>);
 fn unpack(zip: &mut ZipArchive<File>, source: &Path, folder: &Path) -> Result<Unpacked> {
     let doing = format!("cannot unpack {}", source.display());
     let (mut apks, mut game_data) = (Vec::new(), Vec::new());
+    let toc = read_entry(zip, "toc.pb", MAX_MANIFEST).unwrap_or_default();
+    let wanted = bundle::parts(&toc);
     for i in 0..zip.len() {
         let mut entry = zip
             .by_index(i)
             .map_err(Error::with(Code::BadFile, &doing))?;
+        if wanted.as_ref().is_some_and(|w| !w.contains(entry.name())) {
+            continue;
+        }
         let name = entry
             .name()
             .rsplit('/')

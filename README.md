@@ -85,7 +85,7 @@ Not tested with the real thing yet:
 - **Droidloom.** The code follows its documentation and source, and has only
   run against a stand-in.
 - **NVIDIA and AMD graphics**, with either engine.
-- **Demanding 3D games, and apps in several parts from a store.**
+- **Demanding 3D games.**
 
 Known not to work:
 

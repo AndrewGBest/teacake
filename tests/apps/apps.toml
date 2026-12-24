@@ -494,3 +494,27 @@ package = "org.cromite.cromite"
 kind = "browser"
 url = { x86_64 = "https://github.com/uazo/cromite/releases/latest/download/x64_ChromePublic.apk", arm64-v8a = "https://github.com/uazo/cromite/releases/latest/download/arm64_ChromePublic.apk" }
 steps = ["wait 5", "tap Continue", "wait 5", "tap Brave", "wait 1", "tap 83.5 93.5", "wait 5", "tap 50 14", "wait 1", "type chrome://version", "key Return", "see JavaScript|Command Line|Revision"]
+
+# In parts, as stores deliver them: `parts` splits the app with Google's bundletool.
+
+[[app]]
+name = "Unciv (in parts)"
+package = "com.unciv.app"
+kind = "game"
+parts = true
+steps = ["tap 88 91", "wait 8", "tap Quickstart", "wait 30", "see Next turn|Move|Found city|Turn"]
+
+[[app]]
+name = "AntennaPod (in parts)"
+package = "de.danoeh.antennapod"
+kind = "media"
+parts = true
+steps = ["tap Subscriptions", "tap 96 87", "see Add podcast|Search"]
+
+[[app]]
+name = "LocalSend (in parts, for ARM only)"
+package = "org.localsend.localsend_app"
+kind = "tool"
+abi = "arm64-v8a"
+parts = true
+steps = ["tap Settings", "see Theme|Language"]
