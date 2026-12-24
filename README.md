@@ -15,8 +15,8 @@ Teacake uses Droidloom when it is installed and APK Starter otherwise. If an
 app does not suit one engine, it tries the other, and you can choose for each
 app.
 
-> **Status: early.** The automated tests use stand-ins for the engines. Runs
-> with the real ones, on x86 and ARM and on NVIDIA and AMD, are still to come.
+> **Status: early, not ready for everyday use.** See
+> [what works and what does not](#what-works-and-what-does-not).
 
 ## What it does
 
@@ -31,7 +31,9 @@ app.
 
 ## Install
 
-Take the file for your system from the releases page:
+There is no release yet. `packaging/build.sh` makes these files, and every
+[build](https://github.com/AndrewGBest/teacake/actions/workflows/build.yml) keeps
+them as `packages`:
 
 - Debian, Ubuntu, Mint: `sudo apt install ./teacake_*_amd64.deb`
 - Fedora, openSUSE: `sudo dnf install ./teacake-*.x86_64.rpm`
@@ -61,9 +63,35 @@ Starter. For Droidloom, run `teacake setup droidloom` in a terminal.
 Other programs can use all of these with `--json`; see
 [docs/INTERFACE.md](docs/INTERFACE.md).
 
+## What works and what does not
+
+Tested on GitHub's x86-64 and 64-bit ARM machines, with software graphics and
+an X11 display, as of December 2026:
+
+| | |
+|---|---|
+| APK Starter: Editor, Wikipedia, VLC, mpv and a test app | Each installs and shows its window, on both processors. Nothing beyond the first screen was tried |
+| First open of an app | 1.3 to 34 seconds until the window, by app size. The very first one also prepares the engine |
+| Opening it again | Under a second for the test app |
+| Installing APK Starter through Teacake | Works |
+
+Not tested with the real thing yet:
+
+- **Droidloom.** The code follows its documentation and source, and has only
+  run against a stand-in.
+- **NVIDIA and AMD graphics**, with either engine.
+- **A double-click in a file manager** on a full desktop. The commands behind
+  it are tested.
+- **Apps with ARM code only on x86-64**, which need the engine's translator.
+- **Games, Google Play services, and apps in several parts from a store.**
+
+Known not to work:
+
+- Apps with 32-bit code only, in either engine.
+- Game data (OBB) with APK Starter.
+
 ## Limits
 
-- Apps with 32-bit code only do not run in either engine.
 - Droidloom needs a Wayland session, and its ARM packages are for Arch Linux
   ARM only.
 - After its first start, Droidloom starts Android at every login. To have it

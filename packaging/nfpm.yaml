@@ -2,7 +2,7 @@
 name: teacake
 arch: ${ARCH}
 version: ${VERSION}
-maintainer: AndrewGBest <7053299+AndrewGBest@users.noreply.github.com>
+maintainer: Teacake <teacake@oncrumpet.com>
 description: Open Android apps on Linux with a double-click
 homepage: https://github.com/AndrewGBest/teacake
 license: GPL-3.0-or-later
