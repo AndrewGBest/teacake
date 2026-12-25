@@ -1,0 +1,113 @@
+From f0210b00f585ae22a2dcacaf5e1e77defe25df78 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 16:23:15 +0000
+Subject: [PATCH] Alarms also come after a restart of the computer
+
+While an app has an alarm to come, the desktop's Background portal starts the process that waits for it at login.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/alarms.py | 23 +++++++++++++++++++++++
+ src/apk_starter/cli.py    |  8 ++++++--
+ tests/test_alarms.py      | 11 +++++++++++
+ 3 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/src/apk_starter/alarms.py b/src/apk_starter/alarms.py
+index bc0eb63..e5d1a6d 100644
+--- a/src/apk_starter/alarms.py
++++ b/src/apk_starter/alarms.py
+@@ -68,6 +68,27 @@ def hold(lock: str):
+     return f
+ 
+ 
++def start_at_login(yes: bool, locks: str) -> None:
++    """Whether the desktop starts the waiting (apk-starter --wait-alarms) at the next login, so that alarms also come
++    after a restart of the computer. The desktop's Background portal does it for a Flatpak; the user can forbid it
++    in the desktop's settings."""
++    done = os.path.join(locks, "alarms.login")
++    if yes == os.path.exists(done) or not os.path.exists("/.flatpak-info"):
++        return
++    options = "{'autostart': <%s>, 'commandline': <['apk-starter', '--wait-alarms']>}" % ("true" if yes else "false")
++    try:
++        subprocess.run(["gdbus", "call", "--session", "--timeout", "10", "--dest", "org.freedesktop.portal.Desktop",
++                        "--object-path", "/org/freedesktop/portal/desktop",
++                        "--method", "org.freedesktop.portal.Background.RequestBackground", "", options],
++                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
++    except (OSError, subprocess.SubprocessError):
++        return
++    if yes:
++        open(done, "w").close()
++    else:
++        os.unlink(done)
++
++
+ def wait(data: str, apps: str, locks: str, program: str) -> None:
+     waiting = hold(os.path.join(locks, "alarms"))
+     if waiting is None:
+@@ -79,7 +100,9 @@ def wait(data: str, apps: str, locks: str, program: str) -> None:
+         alarms = pending(data, apps, now)
+         children = [c for c in children if c.poll() is None]
+         if not alarms and not children:
++            start_at_login(False, locks)
+             return
++        start_at_login(True, locks)
+         sleep = LOOK_AGAIN_S
+         for pkg, at in alarms.items():
+             if at > now:
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index 70eaf0a..57827ba 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -506,6 +506,7 @@ def _parser() -> argparse.ArgumentParser:
+     g.add_argument("--allow-files", metavar="PACKAGE", help=argparse.SUPPRESS)  # an app wants the user's files
+     g.add_argument("--allow-microphone", metavar="PACKAGE", help=argparse.SUPPRESS)
+     g.add_argument("--alarm", metavar="PACKAGE", help=argparse.SUPPRESS)  # an alarm of the app is due (alarms.py)
++    g.add_argument("--wait-alarms", action="store_true", help=argparse.SUPPRESS)  # started at login (alarms.py)
+     g.add_argument("--setup-microg-window", action="store_true", help=argparse.SUPPRESS)  # microG offered: the window
+     g.add_argument("--setup-aurora", action="store_true",
+                    help=_("download Aurora Store from F-Droid, check its signature and install it"))
+@@ -617,6 +618,9 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
+         if not paths.meta(args.alarm).is_file():
+             return 1
+         return _start(paths, args, None, None, [args.alarm], env)
++    if args.wait_alarms:                                # the desktop starts this at login (alarms.start_at_login())
++        _wait_for_alarms(paths, True)
++        return 0
+     if not tail and level is None and args.sdk is None and not args.size:
+         if not any(env.get(v) for v in DISPLAY_VARS):
+             parser.error(_("no APK given and no display for the window"))
+@@ -630,12 +634,12 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
+         _wait_for_alarms(paths)
+ 
+ 
+-def _wait_for_alarms(paths: Paths) -> None:
++def _wait_for_alarms(paths: Paths, always: bool = False) -> None:
+     """The app has ended. If an app has an alarm that starts it, this process goes on as the one that waits for it
+     (a new program, which gives back the memory of this one)."""
+     data, apps = str(paths.data_home / "data"), str(paths.apps_dir())
+     locks = paths.lock("a.a").parent
+-    if not alarms.pending(data, apps, int(time.time() * 1000)):
++    if not always and not alarms.pending(data, apps, int(time.time() * 1000)):
+         return
+     sys.stdout.flush()
+     sys.stderr.flush()
+diff --git a/tests/test_alarms.py b/tests/test_alarms.py
+index 117dc95..71ddd4f 100644
+--- a/tests/test_alarms.py
++++ b/tests/test_alarms.py
+@@ -50,3 +50,14 @@ def test_wait(tmp_path):
+     finally:
+         waiting.kill()
+         is_open.close()
++
++
++def test_start_at_login(tmp_path, monkeypatch):
++    """The desktop is asked once to start the waiting at login, and once to stop that."""
++    calls = []
++    monkeypatch.setattr(alarms.subprocess, "run", lambda command, **_: calls.append(command[-1]))
++    exists = alarms.os.path.exists
++    monkeypatch.setattr(alarms.os.path, "exists", lambda path: path == "/.flatpak-info" or exists(path))
++    for yes in (False, True, True, False, False):
++        alarms.start_at_login(yes, str(tmp_path))
++    assert ["<true>" in call for call in calls] == [True, False]

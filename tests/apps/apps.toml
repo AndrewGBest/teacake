@@ -62,7 +62,7 @@ steps = ["see use your files", "tap 87 77", "wait 5", "tap 12 33", "wait 2", "ta
 name = "Markor"
 package = "net.gsantner.markor"
 kind = "tool"
-steps = ["tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "tap OK", "tap 41 96", "tap 50 50", "type Hello Markor", "see Hello Markor"]
+steps = ["tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "wait 1", "tap 95 94", "wait 1", "tap OK", "tap 41 96", "wait 2", "tap 50 50", "type Hello Markor", "see Hello Markor"]
 
 [[app]]
 name = "Material Files"
@@ -844,3 +844,40 @@ name = "Identiconizer"
 package = "com.germainz.identiconizer"
 kind = "tool"
 steps = ["see Automatic identicons", "tap Size", "see Cancel", "tap Done", "see Contacts list"]
+
+# texts that adjust their size to their box
+[[app]]
+name = "Passwords to remember"
+package = "v4lpt.vpt.pwg"
+kind = "tool"
+steps = ["see Passwords to remember", "tap Generate", "see New password"]
+
+[[app]]
+name = "Openreads"
+package = "software.mdev.bookstracker"
+kind = "tool"
+steps = ["see Welcome to Openreads"]
+
+[[app]]
+name = "Space Trader Classic"
+package = "io.github.lunchwine.spacetraderclassic"
+kind = "game"
+steps = ["see Space Trader", "tap 10 64", "see New Commander"]
+
+[[app]]
+name = "Persian Calendar"
+package = "com.byagowi.persiancalendar"
+kind = "tool"
+steps = ["wait 3", "see December|January|February|March|April|May|June|July|August|September|October|November"]
+
+[[app]]
+name = "Destination Sol"
+package = "com.miloshpetrov.sol2.android"
+kind = "game"
+steps = ["see Tutorial|Options"]
+
+[[app]]
+name = "Super Productivity"
+package = "com.superproductivity.superproductivity"
+kind = "tool"
+steps = ["see Today", "see Inbox"]

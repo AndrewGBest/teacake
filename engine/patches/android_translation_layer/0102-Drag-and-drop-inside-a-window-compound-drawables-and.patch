@@ -1,0 +1,689 @@
+From 3d0f610a20e24f74876b32e2f239762032737cbf Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 16:49:39 +0000
+Subject: [PATCH] Drag and drop inside a window, compound drawables and error
+ messages of input fields
+
+startDragAndDrop() carries a view's data to another view of the same window. An EditText leaves room for its
+compound drawables and draws them. setError() shows its sign and message. A popup that takes no touches is no longer pale.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_widget_PopupWindow.c      |  12 +-
+ src/api-impl/android/view/View.java           |  64 +++++++--
+ src/api-impl/android/view/Window.java         |  39 +++++-
+ src/api-impl/android/view/WindowDrag.java     | 127 ++++++++++++++++++
+ src/api-impl/android/widget/EditText.java     |  42 +++++-
+ src/api-impl/android/widget/ErrorPopup.java   |  97 +++++++++++++
+ src/api-impl/android/widget/TextView.java     |  60 ++++++++-
+ src/api-impl/meson.build                      |   2 +
+ 8 files changed, 414 insertions(+), 29 deletions(-)
+ create mode 100644 src/api-impl/android/view/WindowDrag.java
+ create mode 100644 src/api-impl/android/widget/ErrorPopup.java
+
+diff --git a/src/api-impl-jni/widgets/android_widget_PopupWindow.c b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+index 0926f05..6f92e0a 100644
+--- a/src/api-impl-jni/widgets/android_widget_PopupWindow.c
++++ b/src/api-impl-jni/widgets/android_widget_PopupWindow.c
+@@ -551,16 +551,20 @@ JNIEXPORT jint JNICALL Java_android_widget_PopupWindow_native_1getHeight(JNIEnv
+ 	return content_size(GTK_WIDGET(_PTR(popover_ptr))).height;
+ }
+ 
++static gboolean is_fading_out(GtkWidget *popover);
++
+ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1setTouchable(JNIEnv *env, jobject this, jlong popover_ptr, jboolean touchable)
+ {
+ 	GtkWidget *popover = GTK_WIDGET(_PTR(popover_ptr));
+-	gtk_widget_set_sensitive(popover, touchable);
++	/* not gtk_widget_set_sensitive(), which would also draw the popup pale */
++	g_object_set_data(G_OBJECT(popover), "untouchable", GINT_TO_POINTER(!touchable));
++	gtk_widget_set_can_target(popover, touchable && !is_fading_out(popover));
+ }
+ 
+ JNIEXPORT jboolean JNICALL Java_android_widget_PopupWindow_native_1isTouchable(JNIEnv *env, jobject this, jlong popover_ptr)
+ {
+ 	GtkWidget *popover = GTK_WIDGET(_PTR(popover_ptr));
+-	return gtk_widget_is_sensitive(popover);
++	return !g_object_get_data(G_OBJECT(popover), "untouchable");
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1setFocusable(JNIEnv *env, jobject this, jlong popover_ptr, jboolean focusable)
+@@ -651,7 +655,7 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1fadeOutDone(JNIEn
+ 	GtkWidget *popover = GTK_WIDGET(_PTR(popover_ptr));
+ 	g_object_set_data(G_OBJECT(popover), "fading-out", NULL);
+ 	gtk_popover_popdown(GTK_POPOVER(popover));
+-	gtk_widget_set_can_target(popover, TRUE);
++	gtk_widget_set_can_target(popover, !g_object_get_data(G_OBJECT(popover), "untouchable"));
+ 	gtk_widget_set_can_focus(popover, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(popover), "focusable")));
+ 	gtk_widget_set_opacity(popover, 1);
+ }
+@@ -662,7 +666,7 @@ JNIEXPORT void JNICALL Java_android_widget_PopupWindow_native_1resetFade(JNIEnv
+ 	GtkWidget *popover = GTK_WIDGET(_PTR(popover_ptr));
+ 	g_object_set_data(G_OBJECT(popover), "fading-out", NULL);
+ 	g_object_set_data(G_OBJECT(popover), "dismiss-notified", NULL);
+-	gtk_widget_set_can_target(popover, TRUE);
++	gtk_widget_set_can_target(popover, !g_object_get_data(G_OBJECT(popover), "untouchable"));
+ 	gtk_widget_set_can_focus(popover, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(popover), "focusable")));
+ 	gtk_widget_set_opacity(popover, 1);
+ }
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 9d1ecb0..ee66907 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1501,7 +1501,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 			paddingBottom = bottomPadding;
+ 		resolvePaddingValues();
+ 
+-		gtk(() -> native_setPadding(widget, paddingLeft, paddingTop, paddingRight, paddingBottom));
++		applyNativePadding();
+ 
+ 		if (a.hasValue(com.android.internal.R.styleable.View_layoutDirection)) {
+ 			/* the attribute's values are ltr, rtl, inherit and locale, in the order of the constants */
+@@ -1677,6 +1677,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	public void onDraw(Canvas canvas) {
+ 		if (widget != 0)
+ 			GtkDrawing.draw(canvas, getWidth(), getHeight(), snapshot -> native_drawContent(widget, snapshot));
++		if (contentInset != null)
++			drawBesideContent(canvas);
+ 	}
+ 
+ 	@Export
+@@ -2608,13 +2610,41 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		paddingTop = top;
+ 		paddingRight = right;
+ 		paddingBottom = bottom;
+-		gtk(() -> native_setPadding(widget, left, top, right, bottom));
++		applyNativePadding();
+ 		if (paddingChanged) {
+ 			requestLayout();
+ 		}
+ 	}
+ 	public native void native_setPadding(long widget, int left, int top, int right, int bottom);
+ 
++	/* the room beside the native widget: the padding, and in an EditText that of its compound drawables */
++	private void applyNativePadding() {
++		int left = paddingLeft, top = paddingTop, right = paddingRight, bottom = paddingBottom;
++		Rect inset = contentInset;
++		gtk(() -> {
++			if (inset == null)
++				native_setPadding(widget, left, top, right, bottom);
++			else
++				native_setPadding(widget, left + inset.left, top + inset.top, right + inset.right, bottom + inset.bottom);
++		});
++	}
++
++	private Rect contentInset;
++
++	/** @hide what onDraw() paints beside the native widget needs this room between the padding and the widget */
++	protected void setContentInset(int left, int top, int right, int bottom) {
++		Rect inset = new Rect(left, top, right, bottom);
++		if (contentInset == null ? inset.isEmpty() && left + top + right + bottom == 0 : contentInset.equals(inset))
++			return;
++		contentInset = inset;
++		applyNativePadding();
++		gtk(() -> native_drawThroughJava(widget)); // onDraw() is called only for views that are drawn that way
++		requestLayout();
++	}
++
++	/** @hide drawn by onDraw() after the native widget */
++	protected void drawBesideContent(Canvas canvas) {}
++
+ 	public void setBackgroundResource(int resid) {
+ 		setBackground(resid == 0 ? null : getContext().getDrawable(resid));
+ 	}
+@@ -3424,7 +3454,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 				paddingRight = userPaddingRightInitial;
+ 				paddingTop = bgPadding.top;
+ 				paddingBottom = bgPadding.bottom;
+-				gtk(() -> native_setPadding(widget, paddingLeft, paddingTop, paddingRight, paddingBottom));
++				applyNativePadding();
+ 				if (bgPaddingChanged)
+ 					requestLayout();
+ 			}
+@@ -4473,7 +4503,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		int right = paddingRight;
+ 		resolvePaddingValues();
+ 		if (left != paddingLeft || right != paddingRight) {
+-			gtk(() -> native_setPadding(widget, paddingLeft, paddingTop, paddingRight, paddingBottom));
++			applyNativePadding();
+ 			requestLayout();
+ 		}
+ 	}
+@@ -8053,13 +8083,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		return payload;
+ 	}
+ 
+-	/* AOSP View.startDragAndDrop(), updateDragShadow() and cancelDragAndDrop(): the drag of a view's data to a
+-	 * view of any window. ATL has no drag source (GTK's GtkDragSource is not wired to the views, only drops from the
+-	 * desktop reach onDragEvent()), so a drag cannot start: AOSP's answer for a drag that did not start is false, and
+-	 * with no drag going on updateDragShadow() and cancelDragAndDrop() do what AOSP does then, log and return. */
++	/* AOSP View.startDragAndDrop(), updateDragShadow() and cancelDragAndDrop(): the drag of a view's data to another
++	 * view of the same window (WindowDrag); ATL carries none to other windows. */
+ 	public final boolean startDragAndDrop(ClipData data, DragShadowBuilder shadowBuilder, Object myLocalState, int flags) {
+-		Slog.w("View", "startDragAndDrop: ATL has no drag source, no drag is started");
+-		return false;
++		Window window = Window.of(getRootView());
++		if (window == null) {
++			Slog.w("View", "startDragAndDrop called on a view that is in no window of an activity or dialog");
++			return false;
++		}
++		return window.startDrag(data, shadowBuilder, myLocalState, flags);
+ 	}
+ 
+ 	@Deprecated
+@@ -8068,11 +8100,19 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	}
+ 
+ 	public final void updateDragShadow(DragShadowBuilder shadowBuilder) {
+-		Slog.w("View", "updateDragShadow called when not dragging.");
++		Window window = Window.of(getRootView());
++		if (window == null || window.drag == null)
++			Slog.w("View", "updateDragShadow called when not dragging.");
++		else
++			window.drag.setShadow(shadowBuilder);
+ 	}
+ 
+ 	public final void cancelDragAndDrop() {
+-		Slog.w("View", "No active drag to cancel");
++		Window window = Window.of(getRootView());
++		if (window == null || window.drag == null)
++			Slog.w("View", "No active drag to cancel");
++		else
++			window.drag.end(false);
+ 	}
+ 
+ 	/* ---- AOSP View, autofill and assist structure. ATL has no autofill service or assist: the system never calls
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index a1516be..0dd54e0 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -1095,6 +1095,32 @@ public class Window {
+ 	 * Window.Callback (the Activity or Dialog) gets the event first and hands it to the views through
+ 	 * superDispatch*(), so Activity.onTouchEvent() hears the touches no view handled. ATL's window has no
+ 	 * features (mFeatureId) and does not track isDestroyed(). */
++	/* the window whose decor view this is, or null (the root of a popup) */
++	static Window of(View root) {
++		return root instanceof DecorView ? ((DecorView)root).window() : null;
++	}
++
++	boolean dispatchToCallback(MotionEvent ev) {
++		final Callback cb = getCallback();
++		return cb != null ? cb.dispatchTouchEvent(ev) : superDispatchTouchEvent(ev);
++	}
++
++	/* the drag that a view of this window started, and where the pointer is that such a drag follows */
++	WindowDrag drag;
++	private boolean touchDown;
++	private float touchX, touchY;
++
++	boolean startDrag(android.content.ClipData data, View.DragShadowBuilder shadow, Object localState, int flags) {
++		if (drag != null || !touchDown)
++			return false;
++		WindowDrag started = new WindowDrag(this, (ViewGroup)getDecorView(), data, localState, flags, touchX, touchY);
++		started.setShadow(shadow);
++		drag = started;
++		touchDown = false;
++		getDecorView().post(started::start);
++		return true;
++	}
++
+ 	private class DecorView extends FrameLayout {
+ 		DecorView(Context context) {
+ 			super(context);
+@@ -1106,8 +1132,13 @@ public class Window {
+ 				mInputQueue.send(ev);
+ 				return true;
+ 			}
+-			final Callback cb = getCallback();
+-			return cb != null ? cb.dispatchTouchEvent(ev) : super.dispatchTouchEvent(ev);
++			if (drag != null)
++				return drag.onTouch(ev);
++			int action = ev.getActionMasked();
++			touchDown = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
++			touchX = ev.getX();
++			touchY = ev.getY();
++			return dispatchToCallback(ev);
+ 		}
+ 
+ 		@Override
+@@ -1136,6 +1167,10 @@ public class Window {
+ 			return Window.this.showContextMenu(originalView, x, y);
+ 		}
+ 
++		Window window() {
++			return Window.this;
++		}
++
+ 		boolean superDispatchTouchEvent(MotionEvent event) {
+ 			return super.dispatchTouchEvent(event);
+ 		}
+diff --git a/src/api-impl/android/view/WindowDrag.java b/src/api-impl/android/view/WindowDrag.java
+new file mode 100644
+index 0000000..b6a877b
+--- /dev/null
++++ b/src/api-impl/android/view/WindowDrag.java
+@@ -0,0 +1,127 @@
++package android.view;
++
++import android.content.ClipData;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Point;
++import android.graphics.drawable.BitmapDrawable;
++import android.widget.FrameLayout;
++
++/**
++ * A drag that a view started with {@link View#startDragAndDrop}, inside the window of the view. It plays the part of
++ * AOSP's window manager (DragState, DragDropController): from the start on the pointer that is down belongs to the
++ * drag, the views get ACTION_CANCEL and then DragEvents, and the drag's shadow follows the pointer. The shadow is a
++ * view on top of the others, which GTK moves without drawing anything anew.
++ */
++class WindowDrag {
++	private final Window window;
++	private final ViewGroup decor;
++	private final ClipData data;
++	private final Object localState;
++	private final float shadowAlpha;
++	private final Point touch = new Point();
++	private View shadow;
++	private float x, y;
++	private boolean started, over;
++
++	WindowDrag(Window window, ViewGroup decor, ClipData data, Object localState, int flags, float x, float y) {
++		this.window = window;
++		this.decor = decor;
++		this.data = data;
++		this.localState = localState;
++		this.x = x;
++		this.y = y;
++		// AOSP DragState.DRAG_SHADOW_ALPHA_TRANSPARENT
++		shadowAlpha = (flags & View.DRAG_FLAG_OPAQUE) != 0 ? 1 : .7071f;
++	}
++
++	void setShadow(View.DragShadowBuilder builder) {
++		Point size = new Point();
++		builder.onProvideShadowMetrics(size, touch);
++		if (size.x < 0 || size.y < 0 || touch.x < 0 || touch.y < 0)
++			throw new IllegalStateException("Drag shadow dimensions must not be negative");
++		removeShadow();
++		if (size.x == 0 || size.y == 0)
++			return;
++		Bitmap bitmap = Bitmap.createBitmap(size.x, size.y, Bitmap.Config.ARGB_8888);
++		builder.onDrawShadow(new Canvas(bitmap));
++		shadow = new View(decor.getContext());
++		shadow.setBackground(new BitmapDrawable(decor.getResources(), bitmap));
++		shadow.setAlpha(shadowAlpha);
++		decor.addView(shadow, new FrameLayout.LayoutParams(size.x, size.y, Gravity.LEFT | Gravity.TOP));
++		moveShadow();
++	}
++
++	private void moveShadow() {
++		if (shadow != null) {
++			shadow.setTranslationX(x - touch.x - decor.getPaddingLeft());
++			shadow.setTranslationY(y - touch.y - decor.getPaddingTop());
++		}
++	}
++
++	private void removeShadow() {
++		if (shadow != null)
++			decor.removeView(shadow);
++		shadow = null;
++	}
++
++	/* The app hears of the drag after startDragAndDrop() has returned, as on Android */
++	void start() {
++		if (started || over)
++			return;
++		started = true;
++		MotionEvent cancel = MotionEvent.obtain(android.os.SystemClock.uptimeMillis(), android.os.SystemClock.uptimeMillis(),
++		                                        MotionEvent.ACTION_CANCEL, x, y, 0);
++		window.dispatchToCallback(cancel);
++		cancel.recycle();
++		View.sCurrentDragView = null;
++		send(DragEvent.ACTION_DRAG_STARTED, false);
++	}
++
++	boolean onTouch(MotionEvent event) {
++		start();
++		x = event.getX();
++		y = event.getY();
++		switch (event.getActionMasked()) {
++			case MotionEvent.ACTION_MOVE:
++				moveShadow();
++				send(DragEvent.ACTION_DRAG_LOCATION, false);
++				break;
++			case MotionEvent.ACTION_UP:
++				send(DragEvent.ACTION_DRAG_LOCATION, false); // the view under the pointer now is the one that gets the drop
++				end(View.sCurrentDragView != null && send(DragEvent.ACTION_DROP, false));
++				break;
++			case MotionEvent.ACTION_CANCEL:
++			case MotionEvent.ACTION_DOWN: // the end of the gesture never came
++				end(false);
++				break;
++		}
++		return true;
++	}
++
++	void end(boolean result) {
++		if (over)
++			return;
++		over = true;
++		window.drag = null;
++		removeShadow();
++		if (started) {
++			send(DragEvent.ACTION_DRAG_ENDED, result);
++			View.sCurrentDragView = null;
++		}
++	}
++
++	private boolean send(int action, boolean result) {
++		if (over && action != DragEvent.ACTION_DRAG_ENDED)
++			return false;
++		boolean place = action != DragEvent.ACTION_DRAG_ENDED;
++		DragEvent event = DragEvent.obtain(action, place ? x : 0, place ? y : 0, touch.x, touch.y, localState,
++		                                   data != null && place ? data.getDescription() : null,
++		                                   action == DragEvent.ACTION_DROP ? data : null, null, null, result);
++		boolean taken = decor.dispatchDragEvent(event);
++		if (action == DragEvent.ACTION_DRAG_LOCATION && !event.mEventHandlerWasCalled)
++			View.setDragFocus(null, event);
++		event.recycle();
++		return taken;
++	}
++}
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 2116abb..327419d 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -4,6 +4,7 @@ import android.atl.InputTrace;
+ import android.atl.annotation.Export;
+ import android.content.Context;
+ import android.content.res.ColorStateList;
++import android.graphics.Canvas;
+ import android.graphics.Rect;
+ import android.graphics.Typeface;
+ import android.graphics.drawable.Drawable;
+@@ -112,7 +113,7 @@ public class EditText extends TextView {
+ 		}
+ 		super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+ 		if (mMultiline && mWrapsContent && gtkReady())
+-			mContentHeight = native_getContentHeight(widget, getMeasuredWidth() - getPaddingLeft() - getPaddingRight());
++			mContentHeight = native_getContentHeight(widget, getMeasuredWidth() - getCompoundPaddingLeft() - getCompoundPaddingRight());
+ 	}
+ 	private native void native_setLineLimits(long widget, int minLines, int maxLines);
+ 	private native int native_getContentHeight(long widget, int width);
+@@ -123,7 +124,7 @@ public class EditText extends TextView {
+ 			return;
+ 		android.view.ViewGroup.LayoutParams params = getLayoutParams();
+ 		if (params != null && params.width == android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+-		    || mWrapsContent && native_getContentHeight(widget, getWidth() - getPaddingLeft() - getPaddingRight()) != mContentHeight)
++		    || mWrapsContent && native_getContentHeight(widget, getWidth() - getCompoundPaddingLeft() - getCompoundPaddingRight()) != mContentHeight)
+ 			requestLayout();
+ 	}
+ 
+@@ -138,7 +139,7 @@ public class EditText extends TextView {
+ 				int[] cursor = isFocused() ? native_getCursor(widget) : null;
+ 				if (cursor != null) {
+ 					Rect rect = new Rect(cursor[0], cursor[1], cursor[2], cursor[3]);
+-					rect.offset(getPaddingLeft(), getPaddingTop());
++					rect.offset(getCompoundPaddingLeft(), getCompoundPaddingTop());
+ 					requestRectangleOnScreen(rect, false, RECTANGLE_ON_SCREEN_REQUEST_SOURCE_TEXT_CURSOR);
+ 				}
+ 			};
+@@ -511,6 +512,7 @@ public class EditText extends TextView {
+ 		Editable s = getText();
+ 		/* AOSP TextView.sendBeforeTextChanged(), sendOnTextChanged(), onTextChanged(), sendAfterTextChanged(): the
+ 		 * GtkText has changed already, so the "before" call gets the text from before with the new length */
++		mErrorWasChanged = false;
+ 		ArrayList<TextWatcher> watchers = listeners == null ? new ArrayList<TextWatcher>() : new ArrayList<TextWatcher>(listeners);
+ 		SpannableStringBuilder old = new SpannableStringBuilder(previous);
+ 		for (TextWatcher watcher : watchers)
+@@ -520,6 +522,8 @@ public class EditText extends TextView {
+ 		onTextChanged(s, 0, old.length(), s.length());
+ 		for (TextWatcher watcher : watchers)
+ 			watcher.afterTextChanged(s);
++		if (!programmatic_text)
++			hideErrorIfUnchanged();
+ 		if (mSelectionChangePending) {
+ 			mSelectionChangePending = false;
+ 			onSelectionChanged(getSelectionStart(), getSelectionEnd());
+@@ -647,10 +651,36 @@ public class EditText extends TextView {
+ 	}
+ 	private native void native_setPassword(long widget, boolean password);
+ 
+-	/* the GtkText has no room for compound drawables: they are kept (getCompoundDrawablesRelative() is how
+-	 * TextInputLayout finds its icons) but not drawn */
++	/* the GtkText has no room for compound drawables: it gets less room and onDraw() paints them beside it */
++	@Override
++	protected void updateNativeCompoundDrawables() {
++		setContentInset(getCompoundPaddingLeft() - getPaddingLeft(), getCompoundPaddingTop() - getPaddingTop(),
++		                getCompoundPaddingRight() - getPaddingRight(), getCompoundPaddingBottom() - getPaddingBottom());
++		invalidate();
++	}
++
++	/* AOSP TextView.onDraw(): each drawable stands in the middle of its side */
+ 	@Override
+-	protected void updateNativeCompoundDrawables() {}
++	protected void drawBesideContent(Canvas canvas) {
++		Drawable[] d = getCompoundDrawables();
++		int left = getCompoundPaddingLeft(), top = getCompoundPaddingTop();
++		int width = getWidth() - left - getCompoundPaddingRight(), height = getHeight() - top - getCompoundPaddingBottom();
++		if (d[0] != null)
++			drawAt(canvas, d[0], getPaddingLeft(), top + (height - d[0].getBounds().height()) / 2);
++		if (d[1] != null)
++			drawAt(canvas, d[1], left + (width - d[1].getBounds().width()) / 2, getPaddingTop());
++		if (d[2] != null)
++			drawAt(canvas, d[2], getWidth() - getPaddingRight() - d[2].getBounds().width(), top + (height - d[2].getBounds().height()) / 2);
++		if (d[3] != null)
++			drawAt(canvas, d[3], left + (width - d[3].getBounds().width()) / 2, getHeight() - getPaddingBottom() - d[3].getBounds().height());
++	}
++
++	private static void drawAt(Canvas canvas, Drawable drawable, int x, int y) {
++		canvas.save();
++		canvas.translate(x, y);
++		drawable.draw(canvas);
++		canvas.restore();
++	}
+ 
+ 	@Override
+ 	public void setHint(CharSequence s) {
+diff --git a/src/api-impl/android/widget/ErrorPopup.java b/src/api-impl/android/widget/ErrorPopup.java
+new file mode 100644
+index 0000000..bf8e1bf
+--- /dev/null
++++ b/src/api-impl/android/widget/ErrorPopup.java
+@@ -0,0 +1,97 @@
++package android.widget;
++
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.Paint;
++import android.graphics.PixelFormat;
++import android.graphics.drawable.Drawable;
++import android.graphics.drawable.GradientDrawable;
++import android.util.TypedValue;
++import android.view.View;
++
++/**
++ * What {@link TextView#setError} shows: the sign in the field and, while the field has the focus, the text below it
++ * (AOSP Editor.showError(), ErrorPopup and the drawable indicator_input_error).
++ */
++class ErrorPopup {
++	private static final int RED = 0xffd32f2f;
++
++	private final PopupWindow popup;
++
++	ErrorPopup(TextView field, CharSequence error) {
++		Context context = field.getContext();
++		TextView message = new TextView(context);
++		message.setText(error);
++		message.setTextColor(Color.WHITE);
++		message.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
++		int side = dp(context, 12), above = dp(context, 8);
++		message.setPadding(side, above, side, above);
++		GradientDrawable background = new GradientDrawable();
++		background.setColor(0xff323232);
++		background.setCornerRadius(dp(context, 4));
++		message.setBackground(background);
++		// AOSP: as wide as the text, up to 240 dp
++		message.measure(View.MeasureSpec.makeMeasureSpec(dp(context, 240), View.MeasureSpec.AT_MOST),
++		                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
++		popup = new PopupWindow(message, message.getMeasuredWidth(), message.getMeasuredHeight());
++		popup.setFocusable(false);
++		popup.setTouchable(false);
++		boolean rtl = field.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
++		popup.showAsDropDown(field, rtl ? 0 : Math.max(0, field.getWidth() - message.getMeasuredWidth()), 0);
++	}
++
++	void dismiss() {
++		popup.dismiss();
++	}
++
++	private static int dp(Context context, float dp) {
++		return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, context.getResources().getDisplayMetrics()));
++	}
++
++	static Drawable icon(Context context) {
++		Drawable icon = new Icon(dp(context, 24));
++		icon.setBounds(0, 0, icon.getIntrinsicWidth(), icon.getIntrinsicHeight());
++		return icon;
++	}
++
++	private static class Icon extends Drawable {
++		private final int size;
++		private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
++
++		Icon(int size) {
++			this.size = size;
++		}
++
++		@Override
++		public void draw(Canvas canvas) {
++			float unit = getBounds().width() / 24f, x = getBounds().exactCenterX(), y = getBounds().exactCenterY();
++			paint.setColor(RED);
++			canvas.drawCircle(x, y, 10 * unit, paint);
++			paint.setColor(Color.WHITE);
++			canvas.drawRect(x - unit, y - 5 * unit, x + unit, y + unit, paint);
++			canvas.drawRect(x - unit, y + 3 * unit, x + unit, y + 5 * unit, paint);
++		}
++
++		@Override
++		public int getIntrinsicWidth() {
++			return size;
++		}
++
++		@Override
++		public int getIntrinsicHeight() {
++			return size;
++		}
++
++		@Override
++		public void setAlpha(int alpha) {}
++
++		@Override
++		public void setColorFilter(android.graphics.ColorFilter filter) {}
++
++		@Override
++		public int getOpacity() {
++			return PixelFormat.TRANSLUCENT;
++		}
++	}
++}
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 4e913b2..f7bde9c 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -2037,17 +2037,67 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		return new Bundle();
+ 	}
+ 
+-	/* AOSP Editor.mError: ATL shows no error popup or icon, setError() only remembers the error (a Spanned is kept as such,
+-	 * TextUtils.stringOrSpannedString()) so getError() returns it */
++	/* AOSP Editor.setError(), setErrorIcon(), showError() and hideError(): the sign is one of the compound drawables,
++	 * the text shows while the view has the focus, and typing takes both away (hideErrorIfUnchanged()) */
+ 	private CharSequence mError;
++	boolean mErrorWasChanged;
++	private ErrorPopup mErrorPopup;
+ 
+ 	public void setError(CharSequence error) {
+-		mError = error == null ? null : TextUtils.stringOrSpannedString(error);
++		setError(error, error == null ? null : ErrorPopup.icon(getContext()));
+ 	}
+ 
+-	/** AOSP setError(CharSequence, Drawable): the icon is not shown (see above), the error is kept as in setError(CharSequence) */
+ 	public void setError(CharSequence error, Drawable icon) {
+-		setError(error);
++		mErrorWasChanged = true;
++		if (error == null && mError == null)
++			return;
++		mError = error == null ? null : TextUtils.stringOrSpannedString(error);
++		if (mDrawables == null)
++			mDrawables = new Drawables(getContext());
++		mDrawables.setErrorDrawable(error == null ? null : icon, this);
++		resetResolvedDrawables();
++		resolveDrawables();
++		requestLayout();
++		invalidate();
++		hideErrorPopup();
++		if (mError != null && isFocused())
++			showErrorPopup();
++	}
++
++	private void showErrorPopup() {
++		post(() -> { // after the layout, which gives the popup its place
++			if (mError == null || mErrorPopup != null || !isFocused() || !isAttachedToWindow() || !isShown() || mError.length() == 0)
++				return;
++			mErrorPopup = new ErrorPopup(this, mError);
++		});
++	}
++
++	private void hideErrorPopup() {
++		if (mErrorPopup != null)
++			mErrorPopup.dismiss();
++		mErrorPopup = null;
++	}
++
++	void hideErrorIfUnchanged() {
++		if (mError != null && !mErrorWasChanged)
++			setError(null, null);
++	}
++
++	@Override
++	protected void onFocusChanged(boolean gainFocus, int direction, Rect previouslyFocusedRect) {
++		super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
++		if (mError == null)
++			return;
++		if (gainFocus)
++			showErrorPopup();
++		else
++			hideErrorPopup();
++	}
++
++	@Override
++	protected void onDetachedFromWindow() {
++		super.onDetachedFromWindow();
++		hideErrorPopup();
+ 	}
+ 
+ 	/** AOSP getError(): mEditor == null ? null : mEditor.mError (in ATL an input type stands for the Editor, see mInputType) */
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 7e494b6..fcf9b32 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -2499,6 +2499,7 @@ srcs = [
+ 	'android/view/ViewTreeObserver.java',
+ 	'android/view/Window.java',
+ 	'android/view/WindowCallbackWrapper.java',
++	'android/view/WindowDrag.java',
+ 	'android/view/WindowId.java',
+ 	'android/view/WindowInsets.java',
+ 	'android/view/WindowInsetsAnimation.java',
+@@ -2759,6 +2760,7 @@ srcs = [
+ 	'android/widget/DatePicker.java',
+ 	'android/widget/EdgeEffect.java',
+ 	'android/widget/EditText.java',
++	'android/widget/ErrorPopup.java',
+ 	'android/widget/ExpandableListAdapter.java',
+ 	'android/widget/ExpandableListConnector.java',
+ 	'android/widget/ExpandableListPosition.java',

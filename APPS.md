@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 131 of 132 on x86 and 128 of 129 on ARM.
+Working now: 135 of 136 on x86 and 132 of 133 on ARM.
 
 ## Tools
 
@@ -38,8 +38,8 @@ Working now: 131 of 132 on x86 and 128 of 129 on ARM.
 | GymMane | 2.9.0 | works | works |
 | Home Assistant (with Google services) | 2026.12.3-full | works | works |
 | Huallet | 1.3.8 | works | works |
-| Identiconizer |  | not tested | not tested |
-| Invoice Ninja |  | not tested | not tested |
+| Identiconizer | 1.4 | works | works |
+| Invoice Ninja | 5.1.47 | works | works |
 | IR Blaster Remote | 3.3.2 | works | works |
 | Joplin | 3.7.14 | works | works |
 | KDE Connect | 1.37.6 | works | works |
@@ -50,7 +50,7 @@ Working now: 131 of 132 on x86 and 128 of 129 on ARM.
 | Loop Habits | 2.3.2 | works | works |
 | LukeLauncher | 2.0.4 | works | works |
 | MA Passwords | v2.7.0 | works | works |
-| Mapple |  | not tested | not tested |
+| Mapple | 1.0.3 | works | works |
 | Markor | 2026.10.0 | works | works |
 | Material Files | 1.7.5 | works | works |
 | Meditate | 26.11.1 | works | works |
@@ -58,9 +58,13 @@ Working now: 131 of 132 on x86 and 128 of 129 on ARM.
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
+| Openreads |  | not tested | not tested |
+| Passwords to remember |  | not tested | not tested |
+| Persian Calendar |  | not tested | not tested |
 | Phocid | 20261214 | works | works |
-| Reverb |  | not tested | not tested |
+| Reverb | 0.1.3 | works | works |
 | Spartathlon | 0.8.2 | works | works |
+| Super Productivity |  | not tested | not tested |
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
 | usageDirect Plus | 0.9.3 | works | works |
@@ -165,6 +169,7 @@ Working now: 131 of 132 on x86 and 128 of 129 on ARM.
 | Antimine | 17.6.3 F | works | works |
 | Baby Dots | 1.10.0 | works | works |
 | Chess | v2.7.0 | works | works |
+| Destination Sol |  | not tested | not tested |
 | Dolphin | 2603a | works | works |
 | DroidFish | 1.90 | works | works |
 | FreeCell | 2.2 | works | works |
@@ -187,6 +192,7 @@ Working now: 131 of 132 on x86 and 128 of 129 on ARM.
 | PySolFC | 3.7.0 | works | works |
 | RetroArch | 1.22.2 | works | works |
 | Shattered Pixel Dungeon | 4.0.4 | works | works |
+| Space Trader Classic |  | not tested | not tested |
 | SuperTuxKart | 1.4 | works | works |
 | Unciv | 5.0.8 | works | works |
 | Unciv (in parts) | 5.0.8 | works | not tested |
