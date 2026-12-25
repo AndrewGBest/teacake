@@ -580,3 +580,21 @@ name = "Backlog Tracker"
 package = "com.debojitsantra.backlogtracker"
 kind = "tool"
 steps = ["see Setup", "tap 46 63", "gone Name your tracker"]
+
+[[app]]
+name = "Muzei"
+package = "net.nurik.roman.muzei"
+kind = "tool"
+steps = ["wait 12", "see WALLPAPER"]
+
+[[app]]
+name = "Futoshiki"
+package = "com.hexcorp.futoshiki"
+kind = "game"
+steps = ["wait 10", "changes 50 43"]
+
+[[app]]
+name = "Grocy"
+package = "xyz.zedler.patrick.grocy"
+kind = "network"
+steps = ["see Self-hosted", "tap 96 97", "gone Self-hosted"]
