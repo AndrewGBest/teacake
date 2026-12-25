@@ -1,0 +1,183 @@
+From 38157453d39cabf8af8b01f07a67053ed0962936 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 02:56:04 +0000
+Subject: [PATCH] WebView: the interception socket works with long paths;
+ TextView: setting the same text size does nothing; PackageManager throws for
+ unknown packages
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_webkit_WebView.c            | 13 +++++++++++--
+ .../android/content/pm/PackageManager.java      | 17 ++++++++++-------
+ src/api-impl/android/widget/TextView.java       |  8 ++++++--
+ src/webext/atl_webext.c                         | 12 +++++++++++-
+ 4 files changed, 38 insertions(+), 12 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 5729700..ade49b5 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -1,3 +1,5 @@
++#define _GNU_SOURCE
++#include <fcntl.h>
+ #include <math.h>
+ #include <string.h>
+ #include <gio/gunixinputstream.h>
+@@ -538,10 +540,17 @@ static void intercept_setup(WebKitWebContext *web_context)
+ 	g_mkdir_with_parents(dir, 0700);
+ 	intercept_socket_path = g_build_filename(dir, "s", NULL);
+ 	g_unlink(intercept_socket_path);
+-	g_autoptr(GSocketAddress) address = g_unix_socket_address_new(intercept_socket_path);
++	/* a socket's path has room for 107 bytes and GLib cuts a longer one off, which the app's data folder with a long
++	 * package or user name in it reaches: the folder is named by its file descriptor (as in atl_webext.c) */
++	int dir_fd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
++	g_autofree char *short_path = g_strdup_printf("/proc/self/fd/%d/s", dir_fd);
++	g_autoptr(GSocketAddress) address = g_unix_socket_address_new(short_path);
+ 	GSocketService *service = g_threaded_socket_service_new(-1);
+ 	g_autoptr(GError) error = NULL;
+-	if (!g_socket_listener_add_address(G_SOCKET_LISTENER(service), address, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, &error)) {
++	gboolean listening = g_socket_listener_add_address(G_SOCKET_LISTENER(service), address, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, &error);
++	if (dir_fd >= 0)
++		close(dir_fd);
++	if (!listening) {
+ 		g_warning("WebView: no shouldInterceptRequest(): %s", error->message);
+ 		g_object_unref(service);
+ 		return;
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 9d54430..d5d4e7c 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2127,7 +2127,8 @@ public class PackageManager {
+ 	 */
+ 	public int[] getPackageGids(String packageName)
+ 	    throws NameNotFoundException {
+-		return null;
++		getPackageInfo(packageName, 0); // throws when there is no such package
++		return new int[0];
+ 	}
+ 
+ 	/**
+@@ -2145,7 +2146,7 @@ public class PackageManager {
+ 	 */
+ 	public int getPackageUid(String packageName, int userHandle)
+ 	    throws NameNotFoundException {
+-		return ATLLoadedApp.getPrimaryApplication().pkg.applicationInfo.uid;
++		return getApplicationInfo(packageName, 0).uid;
+ 	}
+ 
+ 	/**
+@@ -2202,7 +2203,7 @@ public class PackageManager {
+ 	 */
+ 	public List<PermissionInfo> queryPermissionsByGroup(String group,
+ 	                                                    int flags) throws NameNotFoundException {
+-		return null;
++		return new java.util.ArrayList<>();
+ 	}
+ 
+ 	/**
+@@ -2222,7 +2223,7 @@ public class PackageManager {
+ 	 */
+ 	public PermissionGroupInfo getPermissionGroupInfo(String name,
+ 	                                                  int flags) throws NameNotFoundException {
+-		return null;
++		throw new NameNotFoundException(name);
+ 	}
+ 
+ 	/**
+@@ -3627,7 +3628,7 @@ public class PackageManager {
+ 	 */
+ 	public InstrumentationInfo getInstrumentationInfo(
+ 	    ComponentName className, int flags) throws NameNotFoundException {
+-		return null;
++		throw new NameNotFoundException(className.toShortString());
+ 	}
+ 
+ 	/**
+@@ -3771,7 +3772,7 @@ public class PackageManager {
+ 	public Drawable getApplicationIcon(String packageName) throws NameNotFoundException {
+ 		ATLLoadedApp app = ATLLoadedAppManager.getAppFromPackageName(packageName);
+ 		if (app == null)
+-			return null;
++			throw new NameNotFoundException(packageName);
+ 		return app.default_resources.getDrawable(app.pkg.applicationInfo.icon, app.getDefaultTheme());
+ 	}
+ 
+@@ -3792,6 +3793,7 @@ public class PackageManager {
+ 	 * @see #getActivityLogo(Intent)
+ 	 */
+ 	public Drawable getActivityLogo(ComponentName activityName) throws NameNotFoundException {
++		getActivityInfo(activityName, 0); // throws when there is no such activity
+ 		return null;
+ 	}
+ 
+@@ -3850,6 +3852,7 @@ public class PackageManager {
+ 	 * @see #getApplicationLogo(ApplicationInfo)
+ 	 */
+ 	public Drawable getApplicationLogo(String packageName) throws NameNotFoundException {
++		getPackageInfo(packageName, 0);
+ 		return null;
+ 	}
+ 
+@@ -3927,7 +3930,7 @@ public class PackageManager {
+ 	 * @see #getResourcesForApplication(ApplicationInfo)
+ 	 */
+ 	public Resources getResourcesForActivity(ComponentName activityName) throws NameNotFoundException {
+-		return null;
++		return getResourcesForApplication(activityName.getPackageName());
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index dd2debe..f397a33 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -789,9 +789,13 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		setRawTextSize(TypedValue.applyDimension(unit, size, r.getDisplayMetrics()), shouldRequestLayout);
+ 	}
+ 
+-	/* AOSP skips this when the paint already has the size; here the label's size is independent of the
+-	 * paint's initial one, so it is always passed on */
++	/* as in AOSP nothing happens when the text has the size already (Night Clock sets it in its invalidate()); here
++	 * the widget must have been given it too, since its first size is independent of the paint's */
++	private float nativeTextSize = Float.NaN;
+ 	private void setRawTextSize(float size, boolean shouldRequestLayout) {
++		if (size == nativeTextSize && size == getPaint().getTextSize())
++			return;
++		nativeTextSize = size;
+ 		getPaint().setTextSize(size);
+ 		applyNativeTextSize(size);
+ 		if (getPaint().getLetterSpacing() != 0)
+diff --git a/src/webext/atl_webext.c b/src/webext/atl_webext.c
+index 38b92d4..2280571 100644
+--- a/src/webext/atl_webext.c
++++ b/src/webext/atl_webext.c
+@@ -13,7 +13,10 @@
+  * listener objects (it gets the function that posts a message and returns the one that delivers a reply), then the
+  * scripts, each run as a script of its own. */
+ 
++#define _GNU_SOURCE
++#include <fcntl.h>
+ #include <string.h>
++#include <unistd.h>
+ #include <gio/gio.h>
+ #include <gio/gunixsocketaddress.h>
+ #include <webkit/webkit-web-process-extension.h>
+@@ -196,9 +199,16 @@ static void page_created_cb(WebKitWebProcessExtension *extension, WebKitWebPage
+ G_MODULE_EXPORT void webkit_web_process_extension_initialize_with_user_data(WebKitWebProcessExtension *extension, GVariant *user_data)
+ {
+ 	g_autoptr(GSocketClient) client = g_socket_client_new();
+-	g_autoptr(GSocketAddress) address = g_unix_socket_address_new(g_variant_get_string(user_data, NULL));
++	/* the path can be longer than the 107 bytes a socket's address has room for (see intercept_setup()) */
++	g_autofree char *dir = g_path_get_dirname(g_variant_get_string(user_data, NULL));
++	g_autofree char *name = g_path_get_basename(g_variant_get_string(user_data, NULL));
++	int dir_fd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
++	g_autofree char *short_path = g_strdup_printf("/proc/self/fd/%d/%s", dir_fd, name);
++	g_autoptr(GSocketAddress) address = g_unix_socket_address_new(short_path);
+ 	g_autoptr(GError) error = NULL;
+ 	connection = g_socket_client_connect(client, G_SOCKET_CONNECTABLE(address), NULL, &error);
++	if (dir_fd >= 0)
++		close(dir_fd);
+ 	if (!connection) {
+ 		lost_connection(error);
+ 		return;

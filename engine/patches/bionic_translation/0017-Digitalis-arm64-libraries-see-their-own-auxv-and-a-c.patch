@@ -1,0 +1,212 @@
+From 002e1a54df4ab7599d1e64af86bb7531537faa10 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 02:56:04 +0000
+Subject: [PATCH] Digitalis: arm64 libraries see their own auxv, and a child
+ sharing memory leaves the signal chain alone; __fread_chk, mallinfo, mtx_init
+ as bionic has them
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ libc/libc-abi.c            | 16 +++++++++++
+ libc/libc-chk.c            | 12 ++++++++
+ libc/libc-open-overrides.c | 59 ++++++++++++++++++++++++++++++++++++++
+ libc/libc.c                | 35 +++++++++++++++++++++-
+ 4 files changed, 121 insertions(+), 1 deletion(-)
+
+diff --git a/libc/libc-abi.c b/libc/libc-abi.c
+index 35d6851..2aa554a 100644
+--- a/libc/libc-abi.c
++++ b/libc/libc-abi.c
+@@ -2,6 +2,8 @@
+  * Functions whose constants or structures differ between bionic and glibc: an app passes bionic's (the values here
+  * are those of the NDK's headers), glibc would misread them, or write past the end of a smaller structure.
+  */
++#include <malloc.h>
++#include <threads.h>
+ #include <errno.h>
+ #include <fnmatch.h>
+ #include <ftw.h>
+@@ -782,3 +784,17 @@ int bionic_sigaction64(int signal, const void *action, void *before)
+ 	return bionic_sigaction(signal, action, before);
+ }
+ #endif
++
++#ifdef __GLIBC__
++/* bionic's struct mallinfo has the fields of glibc's as size_t, like glibc's mallinfo2 */
++struct mallinfo2 bionic_mallinfo(void)
++{
++	return mallinfo2();
++}
++
++/* bionic: mtx_plain 1, mtx_recursive 2, mtx_timed 4; glibc: 0, 1, 2 */
++int bionic_mtx_init(mtx_t *mutex, int type)
++{
++	return mtx_init(mutex, (type & 2 ? mtx_recursive : mtx_plain) | (type & 4 ? mtx_timed : mtx_plain));
++}
++#endif
+diff --git a/libc/libc-chk.c b/libc/libc-chk.c
+index 6151643..9ccb2a4 100644
+--- a/libc/libc-chk.c
++++ b/libc/libc-chk.c
+@@ -142,6 +142,18 @@ void bionic___FD_SET_chk(int fd, fd_set *set)
+ 	FD_SET(fd, set);
+ }
+ 
++/* glibc's __fread_chk() has the size of the buffer as its second argument */
++size_t bionic___fread_chk(void *__restrict buf, size_t size, size_t count, FILE *__restrict stream, size_t buf_size)
++{
++	size_t total;
++	if (!__builtin_mul_overflow(size, count, &total) && __builtin_expect(total > buf_size, 0)) {
++		fprintf(stderr, "*** fread write overflow detected ***\n");
++		abort();
++	}
++
++	return fread(buf, size, count, bionic_file_to_glibc_file(stream));
++}
++
+ size_t bionic___fwrite_chk(const void *__restrict buf, size_t size, size_t count, FILE *__restrict stream, size_t buf_size)
+ {
+ 	size_t total;
+diff --git a/libc/libc-open-overrides.c b/libc/libc-open-overrides.c
+index e7cccdf..bc3f15e 100644
+--- a/libc/libc-open-overrides.c
++++ b/libc/libc-open-overrides.c
+@@ -1,10 +1,14 @@
++#define _GNU_SOURCE
+ #include <assert.h>
++#include <elf.h>
+ #include <fcntl.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
++#include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <sys/mman.h>
+ #include <unistd.h>
+ 
+ #define OPEN_NEEDS_MODE(flags) ((flags & O_CREAT) || (flags & O_TMPFILE))
+@@ -89,3 +93,58 @@ FILE *bionic_fopen(char *path, const char *restrict mode)
+ 		free(path);
+ 	return file;
+ }
++
++#ifdef __x86_64__
++/* /proc/self/auxv as a program for arm64 has to see it. Go's runtime takes the processor's features from it, and the
++ * bits of an x86 AT_HWCAP mean others on arm64 (FXSR is DIT, whose register Digitalis does not know: SIGILL). */
++static int open_arm64_auxv(int oflag)
++{
++	/* what Digitalis tells its guest linker: fp asimd aes pmull sha1 sha2 crc32 atomics cpuid */
++	const uint64_t hwcap = 1 << 0 | 1 << 1 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 11;
++	Elf64_auxv_t auxv[64];
++	int host = open("/proc/self/auxv", O_RDONLY | O_CLOEXEC);
++	if (host < 0)
++		return -1;
++	ssize_t size = read(host, auxv, sizeof(auxv));
++	close(host);
++	if (size < 0)
++		return -1;
++	size_t n = 0;
++	for (size_t i = 0; i < size / sizeof(*auxv); i++) {
++		switch (auxv[i].a_type) {
++			case AT_HWCAP2:
++			case AT_PLATFORM:
++			case AT_SYSINFO_EHDR: /* the functions of the kernel, in x86 code */
++				continue;
++			case AT_HWCAP:
++				auxv[i].a_un.a_val = hwcap;
++		}
++		auxv[n++] = auxv[i];
++	}
++	int fd = memfd_create("arm64 auxv", oflag & O_CLOEXEC ? MFD_CLOEXEC : 0);
++	if (fd < 0)
++		return -1;
++	if (write(fd, auxv, n * sizeof(*auxv)) < 0 || lseek(fd, 0, SEEK_SET) < 0) {
++		close(fd);
++		return -1;
++	}
++	return fd;
++}
++#endif
++
++int bionic_openat(int dir, const char *path, int oflag, ...)
++{
++#ifdef __x86_64__
++	/* of the libraries for x86_64 only Digitalis reads it with openat(), for the arm64 ones */
++	if (path && !strcmp(path, "/proc/self/auxv") && (oflag & O_ACCMODE) == O_RDONLY)
++		return open_arm64_auxv(oflag);
++#endif
++	mode_t mode = 0;
++	if (OPEN_NEEDS_MODE(oflag)) {
++		va_list arg;
++		va_start(arg, oflag);
++		mode = va_arg(arg, int);
++		va_end(arg);
++	}
++	return openat(dir, path, oflag, mode);
++}
+diff --git a/libc/libc.c b/libc/libc.c
+index 0f6e55a..a4f0370 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -1,3 +1,5 @@
++#define _GNU_SOURCE
++#include <sched.h>
+ #include "../wrapper/verbose.h"
+ #include <assert.h>
+ #include <dirent.h>
+@@ -10,6 +12,8 @@
+ #include <resolv.h> // res_init
+ #include <setjmp.h>
+ #include <signal.h>
++#include <stdarg.h>
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -275,6 +279,34 @@ int bionic_sigismember(const bionic_sigset_t *set, int sig)
+  * implicit null check becomes a crash. Without ART in the process (no sigchain_sigaction), glibc's sigaction(). */
+ static int (*chained_sigaction)(int, const struct sigaction *, struct sigaction *);
+ 
++/* A child of clone() with the memory of its parent, but signal actions of its own (Go starts programs this way): it
++ * sets all signals to SIG_DFL before it executes the program, which must not reach the table of ART's signal chain,
++ * as the parent would have no handler for SIGSEGV any more. Digitalis calls clone() and sigaction() for the arm64
++ * libraries; those for x86_64 use system calls of their own. */
++static _Atomic int memory_sharing_children;
++static _Atomic pid_t memory_owner;
++
++int bionic_clone(int (*fn)(void *), void *stack, int flags, void *arg, ...)
++{
++	va_list ap;
++	va_start(ap, arg);
++	pid_t *parent_tid = va_arg(ap, pid_t *);
++	void *tls = va_arg(ap, void *);
++	pid_t *child_tid = va_arg(ap, pid_t *);
++	va_end(ap);
++	const bool shares = (flags & CLONE_VM) && !(flags & CLONE_SIGHAND);
++	if (shares) {
++		memory_owner = getpid();
++		memory_sharing_children++;
++	}
++	const int ret = clone(fn, stack, flags, arg, parent_tid, tls, child_tid);
++	const int err = errno;
++	if (shares && (ret < 0 || (flags & CLONE_VFORK))) /* the child has executed its program or ended */
++		memory_sharing_children--;
++	errno = err;
++	return ret;
++}
++
+ int bionic_sigaction(int sig, const struct bionic_sigaction *restrict act, struct bionic_sigaction *restrict oact)
+ {
+ 	verbose("%d, %p, %p", sig, (void *)act, (void *)oact);
+@@ -306,7 +338,8 @@ int bionic_sigaction(int sig, const struct bionic_sigaction *restrict act, struc
+ 		if (!chained_sigaction)
+ 			chained_sigaction = sigaction;
+ 	}
+-	const int ret = chained_sigaction(sig, (act ? &gact : NULL), (oact ? &goact : NULL));
++	const bool in_child = memory_sharing_children && getpid() != memory_owner;
++	const int ret = (in_child ? sigaction : chained_sigaction)(sig, (act ? &gact : NULL), (oact ? &goact : NULL));
+ 
+ 	if (oact) {
+ 		*oact = (struct bionic_sigaction){0};

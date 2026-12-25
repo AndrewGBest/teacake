@@ -562,3 +562,21 @@ name = "Voice Recorder"
 package = "org.fossify.voicerecorder"
 kind = "tool"
 steps = ["see Recorder", "see Player", "try Allow"]
+
+[[app]]
+name = "OpenTTD"
+package = "org.openttd.fdroid"
+kind = "game"
+steps = ["wait 30", "see survey", "tap 41 63", "see New Game"]
+
+[[app]]
+name = "SyncUp"
+package = "com.siddarthkay.syncup"
+kind = "network"
+steps = ["see Recent changes", "see Goroutines", "tap 67 94", "wait 3", "gone Goroutines"]
+
+[[app]]
+name = "Backlog Tracker"
+package = "com.debojitsantra.backlogtracker"
+kind = "tool"
+steps = ["see Setup", "tap 46 63", "gone Name your tracker"]

@@ -1,0 +1,415 @@
+From 12a287297b7eb90718051e1b37a80cf7cf726626 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 03:00:24 +0000
+Subject: [PATCH] Text layouts with the font's padding (setIncludePad), Paint's
+ top and bottom metrics from the font's bounding box
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/graphics/AndroidPaint.h      |  2 +
+ .../graphics/android_graphics_Paint.c         | 59 +++++++++++++--
+ .../widgets/android_widget_TextView.c         | 24 ++-----
+ src/api-impl/android/text/BoringLayout.java   |  1 +
+ src/api-impl/android/text/DynamicLayout.java  |  1 +
+ src/api-impl/android/text/Layout.java         | 71 +++++++++++++++----
+ src/api-impl/android/text/StaticLayout.java   |  8 ++-
+ 7 files changed, 128 insertions(+), 38 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index 7a967c1..362cfc9 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -17,6 +17,8 @@ static inline void color_filter_from_matrix(const float m[20], graphene_matrix_t
+ 	graphene_vec4_init(color_offset, m[4] / 255.f, m[9] / 255.f, m[14] / 255.f, m[19] / 255.f);
+ }
+ 
++void atl_font_padding(PangoFont *font, float *top, float *bottom);
++
+ struct AndroidPaint {
+ 	GdkRGBA color;
+ 	GskStroke *gsk_stroke;
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 7360153..90183b1 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -1,4 +1,6 @@
+ #include <glib.h>
++#include <hb.h>
++#include <math.h>
+ #include <string.h>
+ #include <gsk/gsk.h>
+ #include <gtk/gtk.h>
+@@ -267,6 +269,51 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1text_1align(JNIE
+ 	paint->alignment = align;
+ }
+ 
++/* how far the bounding box of the font (yMax and yMin of the head table, Skia's FontMetrics.top and bottom) goes beyond
++ * its ascent and descent, in pixels */
++void atl_font_padding(PangoFont *font, float *top, float *bottom)
++{
++	/* kept with the font as the two paddings in 1/64 pixels and a bit that says so: threads can ask at the same time */
++	const GQuark quark = g_quark_from_static_string("atl-font-padding");
++	uintptr_t kept = (uintptr_t)g_object_get_qdata(G_OBJECT(font), quark);
++	if (!kept) {
++		float padding[2] = {0, 0};
++		hb_font_t *hb_font = pango_font_get_hb_font(font);
++		hb_blob_t *head = hb_face_reference_table(hb_font_get_face(hb_font), HB_TAG('h', 'e', 'a', 'd'));
++		unsigned int length;
++		const uint8_t *data = (const uint8_t *)hb_blob_get_data(head, &length);
++		hb_font_extents_t extents;
++		if (length >= 44 && hb_font_get_h_extents(hb_font, &extents)) {
++			int units_per_em = data[18] << 8 | data[19];
++			int y_min = (int16_t)(data[38] << 8 | data[39]);
++			int y_max = (int16_t)(data[42] << 8 | data[43]);
++			/* the size the font is laid out at, from the HarfBuzz font like its ascent and descent:
++			 * pango's font description and metrics of a bitmap font (color emoji) are those of its
++			 * strike (109 px for Noto Color Emoji), which made an 18 px flag label 146 px high */
++			int x_scale, y_scale;
++			hb_font_get_scale(hb_font, &x_scale, &y_scale);
++			float size = (float)y_scale / PANGO_SCALE;
++			if (units_per_em) {
++				padding[0] = MAX(0, y_max * size / units_per_em - (float)extents.ascender / PANGO_SCALE);
++				padding[1] = MAX(0, -y_min * size / units_per_em + (float)extents.descender / PANGO_SCALE);
++			}
++		}
++		hb_blob_destroy(head);
++		kept = (uintptr_t)1 << 63 | (uintptr_t)(uint32_t)(padding[0] * 64) << 31 | ((uint32_t)(padding[1] * 64) & 0x7fffffff);
++		g_object_set_qdata(G_OBJECT(font), quark, (gpointer)kept);
++	}
++	*top = (kept >> 31 & 0xffffffff) / 64.f;
++	*bottom = (kept & 0x7fffffff) / 64.f;
++}
++
++static void paint_font_padding(PangoContext *context, struct AndroidPaint *paint, float *top, float *bottom)
++{
++	*top = *bottom = 0;
++	g_autoptr(PangoFont) font = pango_context_load_font(context, paint->font);
++	if (font)
++		atl_font_padding(font, top, bottom);
++}
++
+ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics(JNIEnv *env, jclass clazz, jlong paint_ptr, jobject metrics)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+@@ -276,10 +323,12 @@ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics(
+ 	if (metrics) {
+ 		float ascent = (float)pango_font_metrics_get_ascent(font_metrics) / PANGO_SCALE;
+ 		float descent = (float)pango_font_metrics_get_descent(font_metrics) / PANGO_SCALE;
+-		_SET_FLOAT_FIELD(metrics, "top", -ascent);
++		float top, bottom;
++		paint_font_padding(context, paint, &top, &bottom);
++		_SET_FLOAT_FIELD(metrics, "top", -ascent - top);
+ 		_SET_FLOAT_FIELD(metrics, "ascent", -ascent);
+ 		_SET_FLOAT_FIELD(metrics, "descent", descent);
+-		_SET_FLOAT_FIELD(metrics, "bottom", descent);
++		_SET_FLOAT_FIELD(metrics, "bottom", descent + bottom);
+ 		_SET_FLOAT_FIELD(metrics, "leading", height - ascent - descent);
+ 	}
+ 	pango_font_metrics_unref(font_metrics);
+@@ -295,10 +344,12 @@ JNIEXPORT jint JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics_1i
+ 	if (metrics) {
+ 		int ascent = ceil((float)pango_font_metrics_get_ascent(font_metrics) / PANGO_SCALE);
+ 		int descent = ceil((float)pango_font_metrics_get_descent(font_metrics) / PANGO_SCALE);
+-		_SET_INT_FIELD(metrics, "top", -ascent);
++		float top, bottom;
++		paint_font_padding(context, paint, &top, &bottom);
++		_SET_INT_FIELD(metrics, "top", -ascent - (int)ceilf(top));
+ 		_SET_INT_FIELD(metrics, "ascent", -ascent);
+ 		_SET_INT_FIELD(metrics, "descent", descent);
+-		_SET_INT_FIELD(metrics, "bottom", descent);
++		_SET_INT_FIELD(metrics, "bottom", descent + (int)ceilf(bottom));
+ 		_SET_INT_FIELD(metrics, "leading", height - ascent - descent);
+ 	}
+ 	pango_font_metrics_unref(font_metrics);
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 690c319..22c766a 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -3,6 +3,7 @@
+ 
+ #include "../defines.h"
+ #include "../util.h"
++#include "../graphics/AndroidPaint.h"
+ 
+ #include "AtlEdit.h"
+ #include "WrapperWidget.h"
+@@ -203,25 +204,10 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setFontPadding(JNIEn
+ 	PangoLayoutLine *line = include ? pango_layout_get_line_readonly(gtk_label_get_layout(label), 0) : NULL;
+ 	if (line && line->runs) {
+ 		PangoFont *font = ((PangoGlyphItem *)line->runs->data)->item->analysis.font;
+-		hb_font_t *hb_font = pango_font_get_hb_font(font);
+-		hb_blob_t *head = hb_face_reference_table(hb_font_get_face(hb_font), HB_TAG('h', 'e', 'a', 'd'));
+-		unsigned int length;
+-		const uint8_t *data = (const uint8_t *)hb_blob_get_data(head, &length);
+-		hb_font_extents_t extents;
+-		if (length >= 44 && hb_font_get_h_extents(hb_font, &extents)) {
+-			int units_per_em = data[18] << 8 | data[19];
+-			int y_min = (int16_t)(data[38] << 8 | data[39]);
+-			int y_max = (int16_t)(data[42] << 8 | data[43]);
+-			/* the size the run is laid out at, from the HarfBuzz font like its ascent and descent:
+-			 * pango's font description and metrics of a bitmap font (color emoji) are those of its
+-			 * strike (109 px for Noto Color Emoji), which made an 18 px flag label 146 px high */
+-			int x_scale, y_scale;
+-			hb_font_get_scale(hb_font, &x_scale, &y_scale);
+-			float size = (float)y_scale / PANGO_SCALE;
+-			top = MAX(0, (int)roundf(y_max * size / units_per_em - (float)extents.ascender / PANGO_SCALE));
+-			bottom = MAX(0, (int)roundf(-y_min * size / units_per_em + (float)extents.descender / PANGO_SCALE));
+-		}
+-		hb_blob_destroy(head);
++		float above, below;
++		atl_font_padding(font, &above, &below);
++		top = (int)roundf(above);
++		bottom = (int)roundf(below);
+ 	}
+ 	int padding = top << 16 | bottom;
+ 	if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(label), "font_padding")) == padding)
+diff --git a/src/api-impl/android/text/BoringLayout.java b/src/api-impl/android/text/BoringLayout.java
+index 9d604bb..496bba3 100644
+--- a/src/api-impl/android/text/BoringLayout.java
++++ b/src/api-impl/android/text/BoringLayout.java
+@@ -44,6 +44,7 @@ public class BoringLayout extends Layout implements TextUtils.EllipsizeCallback
+ 	public BoringLayout(CharSequence source, TextPaint paint, int outerwidth, Layout.Alignment align, float spacingMult, float spacingAdd, BoringLayout.Metrics metrics, boolean includePad) {
+ 		super(source, paint, outerwidth, align, spacingMult, spacingAdd);
+ 		mEllipsizedWidth = outerwidth;
++		setIncludePad(includePad);
+ 	}
+ 
+ 	public BoringLayout(CharSequence source, TextPaint paint, int outerWidth, Layout.Alignment align, float spacingMult, float spacingAdd, BoringLayout.Metrics metrics, boolean includePad, TextUtils.TruncateAt ellipsize, int ellipsizedWidth) {
+diff --git a/src/api-impl/android/text/DynamicLayout.java b/src/api-impl/android/text/DynamicLayout.java
+index 8dd8eac..172aa3b 100644
+--- a/src/api-impl/android/text/DynamicLayout.java
++++ b/src/api-impl/android/text/DynamicLayout.java
+@@ -50,6 +50,7 @@ public class DynamicLayout extends Layout {
+ 			setHyphenation(false);
+ 		if (maxLines != Integer.MAX_VALUE)
+ 			setMaxLines(maxLines, ellipsize);
++		setIncludePad(includepad);
+ 
+ 		/* AOSP: the watcher is a span of the base text; a display text that is not the base is a transformed copy
+ 		 * that the caller keeps up to date itself */
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 6daef22..01b1515 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -374,6 +374,7 @@ public class Layout {
+ 	 * paragraph, then the line spacing below every line but the last */
+ 	private void buildLines() {
+ 		Spanned sp = replacementText;
++		float[] pad = includePad ? fontPadding() : null;
+ 		int n = 0;
+ 		for (Para p : paras) {
+ 			p.firstLine = n;
+@@ -403,9 +404,11 @@ public class Layout {
+ 				native_get_line_metrics(p.layout, l, metrics);
+ 				int above = metrics[0];
+ 				int below = metrics[1];
++				fm.ascent = above;
++				fm.descent = below;
++				fm.top = pad != null ? above - (int)Math.ceil(-above * pad[0]) : above;
++				fm.bottom = pad != null ? below + (int)Math.ceil(below * pad[1]) : below;
+ 				if (chooseHt.length > 0) {
+-					fm.ascent = fm.top = above;
+-					fm.descent = fm.bottom = below;
+ 					int start = lineStart(p, l), end = lineEnd(p, l);
+ 					for (int i = 0; i < chooseHt.length; i++) {
+ 						if (chooseHt[i] instanceof LineHeightSpan.WithDensity)
+@@ -416,6 +419,14 @@ public class Layout {
+ 					above = fm.ascent;
+ 					below = fm.descent;
+ 				}
++				if (pad != null && line == 0) {
++					topPadding = fm.top - above;
++					above = fm.top;
++				}
++				if (pad != null && line == Math.min(n, maxLines) - 1) {
++					bottomPadding = fm.bottom - below;
++					below = fm.bottom;
++				}
+ 				int extra = 0;
+ 				if (needMultiply && line != n - 1) {
+ 					double ex = (below - above) * (mult - 1) + add;
+@@ -432,6 +443,35 @@ public class Layout {
+ 		lineTops[n] = v;
+ 	}
+ 
++	/* --- the font padding (setIncludePad()) ---
++	 * StaticLayout.out(): the first line starts at the top of the font's bounding box instead of its ascent, the last
++	 * ends at its bottom instead of the descent. Pango's lines go from ascent to descent; without paragraphs the
++	 * Pango layout lies below topPadding. */
++	private boolean includePad;
++	private int topPadding;    // <= 0, as getTopPadding()
++	private int bottomPadding; // >= 0
++
++	/* the space above the ascent and below the descent of the paint's font, as parts of these */
++	private float[] fontPadding() {
++		Paint.FontMetrics fm = new Paint.FontMetrics();
++		paint.getFontMetrics(fm);
++		return new float[] {fm.ascent < 0 ? Math.max(0, fm.top / fm.ascent - 1) : 0,
++		                    fm.descent > 0 ? Math.max(0, fm.bottom / fm.descent - 1) : 0};
++	}
++
++	/* for the subclasses, when the layout is complete */
++	void setIncludePad(boolean includePad) {
++		this.includePad = includePad;
++		topPadding = bottomPadding = 0;
++		if (paras != null) {
++			buildLines();
++		} else if (includePad && getLineCount() > 0) {
++			float[] pad = fontPadding();
++			topPadding = -(int)Math.ceil(-native_get_line_ascent(layout, 0) * pad[0]);
++			bottomPadding = (int)Math.ceil(native_get_line_descent(layout, getLineCount() - 1) * pad[1]);
++		}
++	}
++
+ 	/* the offsets in the text of the start and the end of line l of the paragraph (the last ends after the line break) */
+ 	private int lineStart(Para p, int l) {
+ 		return p.start + native_get_line_start(p.layout, l);
+@@ -554,6 +594,7 @@ public class Layout {
+ 			setParagraphStyle(spacing_mult, spacing_add, justify, 0, 0);
+ 		else if (spacing_mult != 1 || spacing_add != 0)
+ 			native_set_paragraph_style(layout, spacing_mult, spacing_add, false, 0, 0);
++		setIncludePad(includePad);
+ 		if (oldParas == null) {
+ 			native_free(old);
+ 		} else {
+@@ -684,7 +725,7 @@ public class Layout {
+ 			return lineTops[getLineCount()];
+ 		if (native_get_line_count(layout) > maxLines)
+ 			return getLineBottom(maxLines - 1);
+-		return native_get_height(layout);
++		return native_get_height(layout) - topPadding + bottomPadding;
+ 	}
+ 
+ 	public void draw(Canvas canvas) {
+@@ -702,11 +743,17 @@ public class Layout {
+ 	}
+ 
+ 	private void drawLayout(Canvas canvas) {
++		if (topPadding != 0) {
++			canvas.save();
++			canvas.translate(0, -topPadding);
++		}
+ 		if (canvas instanceof GskCanvas)
+ 			native_draw(layout, ((GskCanvas)canvas).snapshot, paint.paint);
+ 		else
+ 			native_draw_custom_canvas(layout, canvas, paint);
+ 		drawReplacements(canvas);
++		if (topPadding != 0)
++			canvas.restore();
+ 	}
+ 
+ 	public void draw(Canvas canvas, Path selectionHighlight, Paint paint, int selectionOffset) {
+@@ -782,7 +829,7 @@ public class Layout {
+ 			throw new ArrayIndexOutOfBoundsException();
+ 		if (paras != null)
+ 			return lineTops[line + 1] - lineDescents[line];
+-		return native_get_line_baseline(layout, line);
++		return native_get_line_baseline(layout, line) - topPadding;
+ 	}
+ 
+ 	public int getLineAscent(int line) {
+@@ -790,7 +837,7 @@ public class Layout {
+ 			throw new ArrayIndexOutOfBoundsException();
+ 		if (paras != null)
+ 			return lineAscents[line];
+-		return native_get_line_ascent(layout, line);
++		return native_get_line_ascent(layout, line) + (line == 0 ? topPadding : 0);
+ 	}
+ 
+ 	public int getLineDescent(int line) {
+@@ -798,12 +845,12 @@ public class Layout {
+ 			throw new ArrayIndexOutOfBoundsException();
+ 		if (paras != null)
+ 			return lineDescents[line];
+-		return native_get_line_descent(layout, line);
++		return native_get_line_descent(layout, line) + (line == getLineCount() - 1 ? bottomPadding : 0);
+ 	}
+ 
+-	public int getTopPadding() { return -5; }
++	public int getTopPadding() { return topPadding; }
+ 
+-	public int getBottomPadding() { return 5; }
++	public int getBottomPadding() { return bottomPadding; }
+ 
+ 	public boolean isRtlCharAt(int offset) { return false; }
+ 
+@@ -835,7 +882,7 @@ public class Layout {
+ 				line++;
+ 			return line;
+ 		}
+-		return native_get_line_for_vertical(layout, y);
++		return native_get_line_for_vertical(layout, y + topPadding);
+ 	}
+ 
+ 	public int getOffsetForHorizontal(int line, float x) {
+@@ -873,8 +920,8 @@ public class Layout {
+ 		if (paras != null)
+ 			return lineTops[line];
+ 		if (line == getLineCount())
+-			return line > 0 ? native_get_line_bottom(layout, line - 1) : 0;
+-		return native_get_line_top(layout, line);
++			return line > 0 ? getLineBottom(line - 1) : 0;
++		return line == 0 ? native_get_line_top(layout, 0) : native_get_line_top(layout, line) - topPadding;
+ 	}
+ 
+ 	/* AOSP Layout.getLineExtra(): the line spacing added below the line; the base class has none */
+@@ -891,7 +938,7 @@ public class Layout {
+ 			throw new ArrayIndexOutOfBoundsException();
+ 		if (paras != null)
+ 			return lineTops[line + 1];
+-		return native_get_line_bottom(layout, line);
++		return native_get_line_bottom(layout, line) - topPadding + (line == getLineCount() - 1 ? bottomPadding : 0);
+ 	}
+ 
+ 	/* AOSP Layout.getLineBottom(int, boolean) (API 34): getLineTop(line + 1), less getLineExtra(line) without the
+diff --git a/src/api-impl/android/text/StaticLayout.java b/src/api-impl/android/text/StaticLayout.java
+index 52a56ee..c078e29 100644
+--- a/src/api-impl/android/text/StaticLayout.java
++++ b/src/api-impl/android/text/StaticLayout.java
+@@ -10,11 +10,13 @@ public class StaticLayout extends Layout {
+ 	                    TextUtils.TruncateAt ellipsize, int ellipsizedWidth, int maxLines) {
+ 		super(source, bufstart, bufend, paint, outerwidth, align, spacingmult, spacingadd);
+ 		mEllipsizedWidth = ellipsize != null ? ellipsizedWidth : outerwidth;
++		setIncludePad(includepad);
+ 	}
+ 
+ 	public StaticLayout(CharSequence source, TextPaint paint, int outerwidth, Alignment align, float spacingmult, float spacingadd, boolean includepad) {
+ 		super(source, paint, outerwidth, align, spacingmult, spacingadd);
+ 		mEllipsizedWidth = outerwidth;
++		setIncludePad(includepad);
+ 	}
+ 
+ 	public StaticLayout(CharSequence source, int start, int end, TextPaint paint, int outerwidth, Alignment align, float spacingmult, float spacingadd, boolean includepad, TextUtils.TruncateAt ellipsize, int ellipsizedWidth) {
+@@ -22,11 +24,13 @@ public class StaticLayout extends Layout {
+ 		if (ellipsize != null)
+ 			native_set_ellipsize(layout, ellipsize == null ? 0 : ellipsize.ordinal() + 1, ellipsizedWidth);
+ 		mEllipsizedWidth = ellipsize != null ? ellipsizedWidth : outerwidth;
++		setIncludePad(includepad);
+ 	}
+ 
+ 	public StaticLayout(CharSequence source, int start, int end, TextPaint paint, int outerwidth, Alignment align, float spacingmult, float spacingadd, boolean includepad) {
+ 		super(source, start, end, paint, outerwidth, align, spacingmult, spacingadd);
+ 		mEllipsizedWidth = outerwidth;
++		setIncludePad(includepad);
+ 	}
+ 
+ 	public static class Builder {
+@@ -88,9 +92,6 @@ public class StaticLayout extends Layout {
+ 			return this;
+ 		}
+ 
+-		/* AOSP adds the space between the font's top/bottom and its ascent/descent above the first and below
+-		 * the last line; Pango's lines are the logical extents of the font, with that space (the paddings
+-		 * Layout.getTopPadding()/getBottomPadding() answer are fixed), so the value is kept and not applied */
+ 		public Builder setIncludePad(boolean includepad) {
+ 			this.includePad = includepad;
+ 			return this;
+@@ -162,6 +163,7 @@ public class StaticLayout extends Layout {
+ 			if (hyphenationFrequency >= 0)
+ 				layout.setHyphenation(hyphenationFrequency != 0);
+ 			layout.setMaxLines(maxLines, ellipsize);
++			layout.setIncludePad(includePad);
+ 			layout.mUseBoundsForWidth = useBoundsForWidth;
+ 			layout.mFallbackLineSpacing = useLineSpacingFromFallbacks;
+ 			layout.mEllipsizedWidth = ellipsize != null ? ellipsizedWidth : layout.getWidth();

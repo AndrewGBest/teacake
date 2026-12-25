@@ -1,0 +1,946 @@
+From ad73786caac864106a255e96b70279526a8a9b65 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 02:19:49 +0000
+Subject: [PATCH] CompoundButton draws its button drawable like AOSP, with the
+ text, colours and clicks of a TextView
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |   2 -
+ .../widgets/android_widget_CheckBox.c         |  48 ---
+ .../widgets/android_widget_CompoundButton.c   | 114 +----
+ .../widgets/android_widget_RadioButton.c      |  47 --
+ src/api-impl/android/widget/Button.java       |  17 +
+ src/api-impl/android/widget/CheckBox.java     |  22 -
+ .../android/widget/CompoundButton.java        | 401 +++++++++++-------
+ src/api-impl/android/widget/RadioButton.java  |  23 +-
+ src/api-impl/android/widget/RadioGroup.java   |   4 +-
+ src/api-impl/android/widget/TextView.java     |  13 +-
+ 10 files changed, 284 insertions(+), 407 deletions(-)
+ delete mode 100644 src/api-impl-jni/widgets/android_widget_CheckBox.c
+ delete mode 100644 src/api-impl-jni/widgets/android_widget_RadioButton.c
+
+diff --git a/meson.build b/meson.build
+index 4ea6882..ea27506 100644
+--- a/meson.build
++++ b/meson.build
+@@ -343,12 +343,10 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/widgets/android_view_SurfaceView_remote.c',
+                                                                   	'src/api-impl-jni/widgets/android_webkit_WebView.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_Button.c',
+-                                                                  	'src/api-impl-jni/widgets/android_widget_CheckBox.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_CompoundButton.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_DatePicker.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_EditText.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_PopupWindow.c',
+-                                                                  	'src/api-impl-jni/widgets/android_widget_RadioButton.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_ScrollView.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_Spinner.c',
+                                                                   	'src/api-impl-jni/widgets/android_widget_TextView.c',
+diff --git a/src/api-impl-jni/widgets/android_widget_CheckBox.c b/src/api-impl-jni/widgets/android_widget_CheckBox.c
+deleted file mode 100644
+index a7b4161..0000000
+--- a/src/api-impl-jni/widgets/android_widget_CheckBox.c
++++ /dev/null
+@@ -1,48 +0,0 @@
+-#include <gtk/gtk.h>
+-
+-#include "../util.h"
+-#include "WrapperWidget.h"
+-
+-#include "../generated_headers/android_widget_CheckBox.h"
+-#include "jni.h"
+-
+-void compound_button_checked_changed(WrapperWidget *wrapper, gboolean checked); // android_widget_CompoundButton.c
+-static gboolean on_toggled(GtkCheckButton *self, gpointer user_data);
+-
+-JNIEXPORT jlong JNICALL Java_android_widget_CheckBox_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+-{
+-	GtkWidget *wrapper = g_object_ref_sink(wrapper_widget_new());
+-	GtkWidget *button = gtk_check_button_new();
+-	g_signal_connect(button, "toggled", G_CALLBACK(on_toggled), NULL);
+-	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), button);
+-	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+-	return _INTPTR(button);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_CheckBox_native_1setChecked(JNIEnv *env, jobject this, jboolean checked)
+-{
+-	gtk_check_button_set_active(GTK_CHECK_BUTTON(_PTR(_GET_LONG_FIELD(this, "widget"))), checked);
+-}
+-
+-JNIEXPORT jboolean JNICALL Java_android_widget_CheckBox_native_1isChecked(JNIEnv *env, jobject this)
+-{
+-	return gtk_check_button_get_active(GTK_CHECK_BUTTON(_PTR(_GET_LONG_FIELD(this, "widget"))));
+-}
+-
+-static gboolean on_toggled(GtkCheckButton *self, gpointer user_data)
+-{
+-	compound_button_checked_changed(WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(self))), gtk_check_button_get_active(self));
+-	return FALSE;
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_CheckBox_native_1setText(JNIEnv *env, jobject this, jlong widget_ptr, jstring text)
+-{
+-	GtkCheckButton *button = GTK_CHECK_BUTTON(_PTR(widget_ptr));
+-	if (text == NULL) {
+-		gtk_check_button_set_label(button, NULL);
+-		return;
+-	}
+-	const char *text_str = (*env)->GetStringUTFChars(env, text, NULL);
+-	gtk_check_button_set_label(button, text_str);
+-	(*env)->ReleaseStringUTFChars(env, text, text_str);
+-}
+diff --git a/src/api-impl-jni/widgets/android_widget_CompoundButton.c b/src/api-impl-jni/widgets/android_widget_CompoundButton.c
+index 233e108..67e9966 100644
+--- a/src/api-impl-jni/widgets/android_widget_CompoundButton.c
++++ b/src/api-impl-jni/widgets/android_widget_CompoundButton.c
+@@ -1,119 +1,17 @@
+ #include <gtk/gtk.h>
+ 
+-#include "../util.h"
+-#include "WrapperWidget.h"
+-
++#include "../generated_headers/android_view_View.h"
+ #include "../generated_headers/android_widget_CompoundButton.h"
+-#include "jni.h"
++#include "../generated_headers/android_widget_TextView.h"
+ 
+-static gboolean on_state_set(GtkSwitch *self, gboolean state, gpointer user_data);
++/* a CompoundButton is a Button in Java, but has the label of a TextView here */
+ 
+ JNIEXPORT jlong JNICALL Java_android_widget_CompoundButton_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+-	GtkWidget *wrapper = g_object_ref_sink(wrapper_widget_new());
+-	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+-	GtkWidget *label = gtk_label_new("");
+-	gtk_widget_set_hexpand(label, TRUE);
+-	gtk_label_set_xalign(GTK_LABEL(label), 0.f); // the gravity sets the alignment (TextView.setGravity())
+-	gtk_box_append(GTK_BOX(box), label);
+-	GtkWidget *switcher = gtk_switch_new();
+-	g_signal_connect(switcher, "state-set", G_CALLBACK(on_state_set), NULL);
+-	gtk_box_append(GTK_BOX(box), switcher);
+-	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), box);
+-	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+-	return _INTPTR(box);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_CompoundButton_native_1setChecked(JNIEnv *env, jobject this, jboolean checked)
+-{
+-	gtk_switch_set_active(GTK_SWITCH(gtk_widget_get_last_child(_PTR(_GET_LONG_FIELD(this, "widget")))), checked);
+-}
+-
+-JNIEXPORT jboolean JNICALL Java_android_widget_CompoundButton_native_1isChecked(JNIEnv *env, jobject this)
+-{
+-	return gtk_switch_get_active(GTK_SWITCH(gtk_widget_get_last_child(_PTR(_GET_LONG_FIELD(this, "widget")))));
+-}
+-
+-/* the listener is looked up in the view, as the native side holds no reference to it (also for
+- * CheckBox and RadioButton). As AOSP CompoundButton.setChecked(): the drawable state (state_checked)
+- * is refreshed before the listener is called; the checked state lives in the GTK widget, so this is
+- * done when it changed there. */
+-void compound_button_checked_changed(WrapperWidget *wrapper, gboolean checked)
+-{
+-	JNIEnv *env = get_jni_env();
+-	jobject view = (*env)->NewLocalRef(env, wrapper->jobj);
+-	if (!view) // garbage collected
+-		return;
+-	_SET_BOOL_FIELD(view, "mChecked", checked); // CompoundButton.isChecked() off the main thread
+-	J__View__refreshDrawableState(env, view);
+-	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
+-		(*env)->ExceptionClear(env);
+-	}
+-	jobject listener = _GET_OBJ_FIELD(view, "mOnCheckedChangeListener", "Landroid/widget/CompoundButton$OnCheckedChangeListener;");
+-	if (listener) {
+-		J__CompoundButton__OnCheckedChangeListener__onCheckedChanged(env, listener, view, checked);
+-		if ((*env)->ExceptionCheck(env)) {
+-			(*env)->ExceptionDescribe(env);
+-			(*env)->ExceptionClear(env);
+-		}
+-		(*env)->DeleteLocalRef(env, listener);
+-	}
+-	(*env)->DeleteLocalRef(env, view);
+-}
+-
+-static gboolean on_state_set(GtkSwitch *self, gboolean state, gpointer user_data)
+-{
+-	compound_button_checked_changed(WRAPPER_WIDGET(gtk_widget_get_parent(gtk_widget_get_parent(GTK_WIDGET(self)))), state);
+-	return FALSE;
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_CompoundButton_native_1setText(JNIEnv *env, jobject this, jlong widget_ptr, jstring text)
+-{
+-	GtkLabel *label = GTK_LABEL(gtk_widget_get_first_child(_PTR(widget_ptr)));
+-	const char *nativeText = (*env)->GetStringUTFChars(env, text, NULL);
+-	gtk_label_set_text(label, nativeText);
+-	(*env)->ReleaseStringUTFChars(env, text, nativeText);
+-}
+-
+-#define CSS_RGBA(color) ((color) >> 16) & 0xFF, ((color) >> 8) & 0xFF, (color) & 0xFF, (((color) >> 24) & 0xFF) / 255.0
+-
+-/* The switch takes the colors of Android's Material switch from the theme. The slider is a child
+- * node of the switch, which a provider on the switch's own style context does not reach, so the
+- * rules go to the display, once per set of colors, selected by a CSS class. */
+-JNIEXPORT void JNICALL Java_android_widget_CompoundButton_native_1setSwitchColors(JNIEnv *env, jobject this, jlong widget_ptr, jint thumb, jint thumb_checked, jint track, jint track_checked)
+-{
+-	static GHashTable *classes = NULL;
+-	GtkWidget *switcher = gtk_widget_get_last_child(GTK_WIDGET(_PTR(widget_ptr)));
+-	char *css_class = g_strdup_printf("atl-switch-%08x-%08x-%08x-%08x", thumb, thumb_checked, track, track_checked);
+-
+-	if (!classes)
+-		classes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+-	if (!g_hash_table_contains(classes, css_class)) {
+-		GtkCssProvider *css_provider = gtk_css_provider_new();
+-		/* no positional arguments: musl's printf supports at most 9 (NL_ARGMAX) */
+-		char *css = g_strdup_printf(
+-		    "switch.%s { background-color: rgba(%d,%d,%d,%.3f); }\n"
+-		    "switch.%s:checked { background-color: rgba(%d,%d,%d,%.3f); }\n"
+-		    "switch.%s > slider { background-color: rgba(%d,%d,%d,%.3f); }\n"
+-		    "switch.%s:checked > slider { background-color: rgba(%d,%d,%d,%.3f); }\n",
+-		    css_class, CSS_RGBA(track), css_class, CSS_RGBA(track_checked),
+-		    css_class, CSS_RGBA(thumb), css_class, CSS_RGBA(thumb_checked));
+-		gtk_css_provider_load_from_string(css_provider, css);
+-		g_free(css);
+-		gtk_style_context_add_provider_for_display(gtk_widget_get_display(switcher), GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-		g_object_unref(css_provider);
+-		g_hash_table_add(classes, g_strdup(css_class));
+-	}
+-	gtk_widget_add_css_class(switcher, css_class);
+-	g_free(css_class);
++	return Java_android_widget_TextView_native_1constructor(env, this, context, attrs);
+ }
+ 
+-JNIEXPORT jboolean JNICALL Java_android_widget_CompoundButton_native_1hideSwitch(JNIEnv *env, jobject this, jlong widget_ptr)
++JNIEXPORT void JNICALL Java_android_widget_CompoundButton_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+-	GtkWidget *switcher = gtk_widget_get_last_child(GTK_WIDGET(_PTR(widget_ptr)));
+-	if (!GTK_IS_SWITCH(switcher))
+-		return JNI_FALSE;
+-	gtk_widget_set_visible(switcher, FALSE);
+-	return JNI_TRUE;
++	Java_android_view_View_nativeSetOnClickListener(env, this, widget_ptr);
+ }
+diff --git a/src/api-impl-jni/widgets/android_widget_RadioButton.c b/src/api-impl-jni/widgets/android_widget_RadioButton.c
+deleted file mode 100644
+index 7afffcb..0000000
+--- a/src/api-impl-jni/widgets/android_widget_RadioButton.c
++++ /dev/null
+@@ -1,47 +0,0 @@
+-#include <gtk/gtk.h>
+-
+-#include "../util.h"
+-#include "WrapperWidget.h"
+-
+-#include "../generated_headers/android_widget_RadioButton.h"
+-#include "jni.h"
+-
+-void compound_button_checked_changed(WrapperWidget *wrapper, gboolean checked); // android_widget_CompoundButton.c
+-static gboolean on_toggled(GtkCheckButton *self, gpointer user_data);
+-
+-JNIEXPORT jlong JNICALL Java_android_widget_RadioButton_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+-{
+-	GtkWidget *wrapper = g_object_ref_sink(wrapper_widget_new());
+-	GtkWidget *button = gtk_check_button_new();
+-	g_signal_connect(button, "toggled", G_CALLBACK(on_toggled), NULL);
+-	// set group to make it a radio button
+-	gtk_check_button_set_group(GTK_CHECK_BUTTON(button), GTK_CHECK_BUTTON(gtk_check_button_new()));
+-	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), button);
+-	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+-	return _INTPTR(button);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_RadioButton_native_1setChecked(JNIEnv *env, jobject this, jboolean checked)
+-{
+-	gtk_check_button_set_active(GTK_CHECK_BUTTON(_PTR(_GET_LONG_FIELD(this, "widget"))), checked);
+-}
+-
+-JNIEXPORT jboolean JNICALL Java_android_widget_RadioButton_native_1isChecked(JNIEnv *env, jobject this)
+-{
+-	return gtk_check_button_get_active(GTK_CHECK_BUTTON(_PTR(_GET_LONG_FIELD(this, "widget"))));
+-}
+-
+-static gboolean on_toggled(GtkCheckButton *self, gpointer user_data)
+-{
+-	compound_button_checked_changed(WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(self))), gtk_check_button_get_active(self));
+-	return FALSE;
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_RadioButton_native_1setText(JNIEnv *env, jobject this, jlong widget_ptr, jstring text)
+-{
+-	GtkCheckButton *button = GTK_CHECK_BUTTON(_PTR(widget_ptr));
+-	const char *text_str = text ? (*env)->GetStringUTFChars(env, text, NULL) : NULL;
+-	gtk_check_button_set_label(button, text_str);
+-	if (text)
+-		(*env)->ReleaseStringUTFChars(env, text, text_str);
+-}
+diff --git a/src/api-impl/android/widget/Button.java b/src/api-impl/android/widget/Button.java
+index 9d863f4..e3d2cce 100644
+--- a/src/api-impl/android/widget/Button.java
++++ b/src/api-impl/android/widget/Button.java
+@@ -38,6 +38,11 @@ public class Button extends TextView {
+ 			gtk(() -> native_setBackgroundDrawable(widget, 0));
+ 	}
+ 
++	/* CompoundButton has the label of a TextView in place of the GtkButton */
++	private boolean hasGtkButton() {
++		return !(this instanceof CompoundButton);
++	}
++
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 	public native void native_setText(long widget, String text);
+@@ -52,6 +57,8 @@ public class Button extends TextView {
+ 	 * delivers it, so the touch is AOSP's: View.onTouchEvent() presses and clicks */
+ 	@Override
+ 	public boolean onTouchEvent(MotionEvent event) {
++		if (!hasGtkButton())
++			return super.onTouchEvent(event);
+ 		if (event.getActionMasked() == MotionEvent.ACTION_DOWN)
+ 			touchOnGtkPath = native_gtkEventReaches();
+ 		if (!touchOnGtkPath)
+@@ -61,6 +68,10 @@ public class Button extends TextView {
+ 
+ 	@Override
+ 	public void setText(CharSequence text) {
++		if (!hasGtkButton()) {
++			super.setText(text);
++			return;
++		}
+ 		/* AOSP TextView.setText(): a null text is the empty text (icon-only buttons set null) */
+ 		String label = text == null ? "" : text.toString();
+ 		this.label = label;
+@@ -71,6 +82,8 @@ public class Button extends TextView {
+ 
+ 	@Override
+ 	public CharSequence getText() {
++		if (!hasGtkButton())
++			return super.getText();
+ 		return gtkReady() ? native_getText() : label == null ? "" : label;
+ 	}
+ 	private native CharSequence native_getText();
+@@ -79,6 +92,10 @@ public class Button extends TextView {
+ 	 * (in points) follows gtk-xft-dpi, which Android's sp do not */
+ 	@Override
+ 	protected void applyNativeTextSize(float size) {
++		if (!hasGtkButton()) {
++			super.applyNativeTextSize(size);
++			return;
++		}
+ 		gtk(() -> native_setTextSize(widget, size));
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/CheckBox.java b/src/api-impl/android/widget/CheckBox.java
+index dbb5b1b..2fc6a70 100644
+--- a/src/api-impl/android/widget/CheckBox.java
++++ b/src/api-impl/android/widget/CheckBox.java
+@@ -20,26 +20,4 @@ public class CheckBox extends CompoundButton {
+ 	public CheckBox(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+ 		super(context, attrs, defStyleAttr, defStyleRes);
+ 	}
+-
+-	public void setLines(int lines) {}
+-
+-	@Override
+-	protected native long native_constructor(Context context, AttributeSet attrs);
+-
+-	@Override
+-	protected native void native_setChecked(boolean checked);
+-
+-	@Override
+-	protected native boolean native_isChecked();
+-
+-	// following methods are overridden to prevent calling incompatible methods from superclasses
+-	@Override
+-	public void setOnClickListener(final OnClickListener l) {}
+-	@Override
+-	public void setTextColor(int color) {}
+-	@Override
+-	protected void applyNativeTextSize(float size) {}
+-
+-	@Override
+-	public native void native_setText(long widget, String text);
+ }
+diff --git a/src/api-impl/android/widget/CompoundButton.java b/src/api-impl/android/widget/CompoundButton.java
+index b60bae7..381ced5 100644
+--- a/src/api-impl/android/widget/CompoundButton.java
++++ b/src/api-impl/android/widget/CompoundButton.java
+@@ -4,15 +4,32 @@ import android.atl.annotation.Export;
+ import android.content.Context;
+ import android.content.res.ColorStateList;
+ import android.content.res.TypedArray;
+-import android.graphics.Color;
++import android.graphics.Canvas;
+ import android.graphics.PorterDuff;
+ import android.graphics.drawable.Drawable;
++import android.os.Parcel;
++import android.os.Parcelable;
+ import android.util.AttributeSet;
++import android.view.Gravity;
++import android.view.SoundEffectConstants;
+ import com.android.internal.R;
+ 
++/**
++ * A button with two states. As on AOSP the text is that of a TextView, and the button drawable of the style (the box of
++ * a CheckBox, the circle of a RadioButton, whatever the app gives) is drawn beside it in onDraw(); a Switch,
++ * SwitchCompat or Chip draws itself on top of that. No GTK button is involved.
++ */
+ public abstract class CompoundButton extends Button implements Checkable {
+-	Drawable button_drawable = null;
+-	public Drawable mButtonDrawable; // directly accessed by androidx
++	private boolean mChecked;
++	private boolean mBroadcasting;
++
++	private int mButtonResource;
++	private Drawable mButtonDrawable; // read by AndroidX's CompoundButtonCompat
++	private ColorStateList mButtonTintList;
++	private PorterDuff.Mode mButtonTintMode;
++
++	private OnCheckedChangeListener mOnCheckedChangeListener;
++	private OnCheckedChangeListener mOnCheckedChangeWidgetListener;
+ 
+ 	private static final int[] CHECKED_STATE_SET = {R.attr.state_checked};
+ 
+@@ -30,225 +47,293 @@ public abstract class CompoundButton extends Button implements Checkable {
+ 
+ 	public CompoundButton(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+ 		super(context, attrs, defStyleAttr, defStyleRes);
+-		TypedArray typedArray = context.obtainStyledAttributes(
+-		    attrs, R.styleable.CompoundButton, defStyleAttr, defStyleRes);
+-		/* AOSP: the button drawable comes from the style; ToggleButton has none and shows only its text */
+-		final Drawable d = typedArray.getDrawable(R.styleable.CompoundButton_button);
+-		if (d != null) {
++		final TypedArray a = context.obtainStyledAttributes(attrs, R.styleable.CompoundButton, defStyleAttr, defStyleRes);
++		if (a.hasValue(R.styleable.CompoundButton_buttonTintMode))
++			mButtonTintMode = Drawable.parseTintMode(a.getInt(R.styleable.CompoundButton_buttonTintMode, -1), mButtonTintMode);
++		if (a.hasValue(R.styleable.CompoundButton_buttonTint))
++			mButtonTintList = a.getColorStateList(R.styleable.CompoundButton_buttonTint);
++		final Drawable d = a.getDrawable(R.styleable.CompoundButton_button);
++		if (d != null)
+ 			setButtonDrawable(d);
+-		}
+-		if (typedArray.hasValue(R.styleable.CompoundButton_checked)) {
+-			this.setChecked(typedArray.getBoolean(R.styleable.CompoundButton_checked, false));
+-		}
+-		typedArray.recycle();
+-		setSwitchColorsFromTheme(context);
+-		/* AndroidX SwitchCompat/MaterialSwitch and ATL's own Switch draw thumb and track in onDraw() like AOSP's Switch;
+-		 * the GtkSwitch would be drawn under them, so it stays as state holder only. The same without a button
+-		 * drawable (ToggleButton), where AOSP's onDraw() draws none. */
+-		mDrawsItself = (overridesOnDraw(getClass()) || button_drawable == null) && !(this instanceof CheckBox || this instanceof RadioButton);
+-		if (mDrawsItself)
+-			gtk(() -> native_hideSwitch(widget));
+-	}
+-
+-	private boolean mDrawsItself;
+-
+-	private static boolean overridesOnDraw(Class<?> cls) {
+-		for (; cls != null && (cls == Switch.class || !cls.getName().startsWith("android.widget.")); cls = cls.getSuperclass()) {
+-			try {
+-				cls.getDeclaredMethod("onDraw", android.graphics.Canvas.class);
+-				return true;
+-			} catch (NoSuchMethodException e) {
+-			}
+-		}
+-		return false;
++		setChecked(a.getBoolean(R.styleable.CompoundButton_checked, false));
++		a.recycle();
++		applyButtonTint();
+ 	}
+ 
+-	/* hides the GtkSwitch (CheckBox and RadioButton have none) */
+-	private native boolean native_hideSwitch(long widget);
++	@Override
++	protected native long native_constructor(Context context, AttributeSet attrs);
++	@Override
++	protected native void nativeSetOnClickListener(long widget);
+ 
+-	/* AOSP's TextView makes room for the compound paddings, through which SwitchCompat reserves the
+-	 * width of the switch it draws; the native measurement only knows the label */
+ 	@Override
+-	protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+-		super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+-		if (!mDrawsItself)
+-			return;
+-		int extra = getCompoundPaddingLeft() - getPaddingLeft() + getCompoundPaddingRight() - getPaddingRight();
+-		if (extra > 0)
+-			setMeasuredDimension(resolveSizeAndState(getMeasuredWidth() + extra, widthMeasureSpec, 0), getMeasuredHeightAndState());
++	public void toggle() {
++		setChecked(!mChecked);
+ 	}
+ 
+-	/* AOSP: a click toggles the button. The shown GtkSwitch toggles itself; a switch the app
+-	 * draws gets its clicks through onTouchEvent() -> performClick() like on AOSP, which clicks
+-	 * only clickable views (the switch of a SwitchPreference is not: the row toggles it) */
+ 	@Override
+ 	public boolean performClick() {
+-		if (mDrawsItself && isClickable())
+-			toggle();
+-		return super.performClick();
+-	}
+-
+-	/* like Material's switch_thumb_material and switch_track_material: the thumb is
+-	 * colorSwitchThumbNormal (colorControlActivated when checked), the track colorForeground
+-	 * (colorControlActivated) at disabledAlpha */
+-	private void setSwitchColorsFromTheme(Context context) {
+-		/* sorted by id, as obtainStyledAttributes() expects */
+-		TypedArray a = context.obtainStyledAttributes(new int[] {R.attr.colorForeground, R.attr.disabledAlpha,
+-		                                                         R.attr.colorControlActivated, R.attr.colorSwitchThumbNormal});
+-		int foreground = a.getColor(0, 0xff000000);
+-		float alpha = a.getFloat(1, 0.3f);
+-		int activated = a.getColor(2, 0xff009688);
+-		int thumb = a.getColor(3, 0xfff1f1f1);
+-		a.recycle();
+-		gtk(() -> native_setSwitchColors(widget, thumb, activated, withAlpha(foreground, alpha), withAlpha(activated, alpha)));
++		toggle();
++		final boolean handled = super.performClick();
++		if (!handled)
++			playSoundEffect(SoundEffectConstants.CLICK);
++		return handled;
+ 	}
+ 
+-	private static int withAlpha(int color, float alpha) {
+-		return (Math.round(Color.alpha(color) * alpha) << 24) | (color & 0xffffff);
++	@Export
++	@Override
++	public boolean isChecked() {
++		return mChecked;
+ 	}
+ 
+-	private native void native_setSwitchColors(long widget, int thumb, int thumbChecked, int track, int trackChecked);
+-
+-	@Override
+-	protected native long native_constructor(Context context, AttributeSet attrs);
+ 	@Override
+-	public native void native_setText(long widget, String text);
++	public void setChecked(boolean checked) {
++		if (mChecked == checked)
++			return;
++		mChecked = checked;
++		refreshDrawableState();
++
++		// Avoid infinite recursions if setChecked() is called from a listener
++		if (mBroadcasting)
++			return;
++		mBroadcasting = true;
++		if (mOnCheckedChangeListener != null)
++			mOnCheckedChangeListener.onCheckedChanged(this, mChecked);
++		if (mOnCheckedChangeWidgetListener != null)
++			mOnCheckedChangeWidgetListener.onCheckedChanged(this, mChecked);
++		mBroadcasting = false;
++	}
+ 
+ 	public static interface OnCheckedChangeListener {
+ 		@Export
+ 		public void onCheckedChanged(CompoundButton buttonView, boolean isChecked);
+ 	}
+ 
+-	/* kept here as on AOSP; the native side holds no reference to it, a global reference there
+-	 * would keep the listener, and with it usually this view, alive forever */
+-	private OnCheckedChangeListener mOnCheckedChangeListener;
+-
+ 	public void setOnCheckedChangeListener(OnCheckedChangeListener listener) {
+ 		mOnCheckedChangeListener = listener;
+ 	}
+ 
+-	/* the state of the native widget; kept here too for isChecked() off the main thread */
+-	private boolean mChecked;
++	/* for RadioGroup, beside the listener of the app */
++	void setOnCheckedChangeWidgetListener(OnCheckedChangeListener listener) {
++		mOnCheckedChangeWidgetListener = listener;
++	}
+ 
+-	@Override
+-	public void setChecked(boolean checked) {
+-		mChecked = checked;
+-		gtk(() -> native_setChecked(checked));
++	public void setButtonDrawable(int resId) {
++		if (resId != 0 && resId == mButtonResource)
++			return;
++		mButtonResource = resId;
++		setButtonDrawable(resId != 0 ? getContext().getDrawable(resId) : null);
+ 	}
+ 
+-	@Override
+-	public boolean isChecked() {
+-		return gtkReady() ? native_isChecked() : mChecked;
++	public void setButtonDrawable(Drawable drawable) {
++		if (mButtonDrawable == drawable)
++			return;
++		if (mButtonDrawable != null) {
++			mButtonDrawable.setCallback(null);
++			unscheduleDrawable(mButtonDrawable);
++		}
++		mButtonDrawable = drawable;
++		if (drawable != null) {
++			drawable.setCallback(this);
++			drawable.setLayoutDirection(getLayoutDirection());
++			if (drawable.isStateful())
++				drawable.setState(getDrawableState());
++			drawable.setVisible(getVisibility() == VISIBLE, false);
++			setMinHeight(drawable.getIntrinsicHeight());
++			applyButtonTint();
++		}
++		requestLayout();
++		invalidate();
+ 	}
+ 
+-	protected native void native_setChecked(boolean checked);
+-	protected native boolean native_isChecked();
++	public Drawable getButtonDrawable() {
++		return mButtonDrawable;
++	}
+ 
+-	@Override
+-	/* Copyright (C) 2007 The Android Open Source Project */
+-	protected int[] onCreateDrawableState(int extraSpace) {
+-		final int[] drawableState = super.onCreateDrawableState(extraSpace + 1);
+-		if (isChecked()) {
+-			mergeDrawableStates(drawableState, CHECKED_STATE_SET);
+-		}
+-		return drawableState;
++	public void setButtonTintList(ColorStateList list) {
++		mButtonTintList = list;
++		applyButtonTint();
+ 	}
+ 
+-	@Override
+-	/* Copyright (C) 2007 The Android Open Source Project */
+-	protected void drawableStateChanged() {
+-		super.drawableStateChanged();
++	public ColorStateList getButtonTintList() {
++		return mButtonTintList;
++	}
+ 
+-		final Drawable buttonDrawable = button_drawable;
+-		if (buttonDrawable != null && buttonDrawable.isStateful()
+-		    && buttonDrawable.setState(getDrawableState())) {
+-			invalidateDrawable(buttonDrawable);
+-		}
++	public void setButtonTintMode(PorterDuff.Mode tintMode) {
++		mButtonTintMode = tintMode;
++		applyButtonTint();
+ 	}
+ 
+-	public void toggle() {
+-		setChecked(!isChecked());
++	public PorterDuff.Mode getButtonTintMode() {
++		return mButtonTintMode;
++	}
++
++	private void applyButtonTint() {
++		if (mButtonDrawable != null && (mButtonTintList != null || mButtonTintMode != null)) {
++			mButtonDrawable = mButtonDrawable.mutate();
++			if (mButtonTintList != null)
++				mButtonDrawable.setTintList(mButtonTintList);
++			if (mButtonTintMode != null)
++				mButtonDrawable.setTintMode(mButtonTintMode);
++			if (mButtonDrawable.isStateful())
++				mButtonDrawable.setState(getDrawableState());
++		}
+ 	}
+ 
+-	// following methods are overridden to prevent calling incompatible methods from superclasses
+ 	@Override
+-	public void setOnClickListener(final OnClickListener l) {}
++	public int getCompoundPaddingLeft() {
++		int padding = super.getCompoundPaddingLeft();
++		if (!isLayoutRtl() && mButtonDrawable != null)
++			padding += mButtonDrawable.getIntrinsicWidth();
++		return padding;
++	}
++
+ 	@Override
+-	public void setTextColor(int color) {}
++	public int getCompoundPaddingRight() {
++		int padding = super.getCompoundPaddingRight();
++		if (isLayoutRtl() && mButtonDrawable != null)
++			padding += mButtonDrawable.getIntrinsicWidth();
++		return padding;
++	}
++
++	/* ATL: the room that AOSP's TextView leaves for what is drawn beside the text (the overridden compound paddings: the
++	 * button drawable, the switch of SwitchCompat), as padding of the native label */
++	private int mNativeExtraLeft;
++	private int mNativeExtraRight;
++
+ 	@Override
+-	protected void applyNativeTextSize(float size) {}
+-	/* the text as set, like AOSP's TextView.mText; no initializer, as Button's constructor sets the
+-	 * text from the attributes before the fields of this class are initialized */
+-	private CharSequence mText;
++	public void native_setPadding(long widget, int left, int top, int right, int bottom) {
++		super.native_setPadding(widget, left + mNativeExtraLeft, top, right + mNativeExtraRight, bottom);
++	}
+ 
+ 	@Override
+-	public void setText(CharSequence text) {
+-		mText = text == null ? "" : text;
+-		gtk(() -> native_setText(widget, mText.toString()));
++	protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++		final int left = getCompoundPaddingLeft() - getDrawablesPaddingLeft();
++		final int right = getCompoundPaddingRight() - getDrawablesPaddingRight();
++		if (left != mNativeExtraLeft || right != mNativeExtraRight) {
++			mNativeExtraLeft = left;
++			mNativeExtraRight = right;
++			gtk(() -> native_setPadding(widget, getPaddingLeft(), getPaddingTop(), getPaddingRight(), getPaddingBottom()));
++		}
++		super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+ 	}
+ 
+ 	@Override
+-	public CharSequence getText() {
+-		return mText == null ? "" : mText;
++	public void onDraw(Canvas canvas) {
++		final Drawable buttonDrawable = mButtonDrawable;
++		if (buttonDrawable != null) {
++			final int verticalGravity = getGravity() & Gravity.VERTICAL_GRAVITY_MASK;
++			final int drawableHeight = buttonDrawable.getIntrinsicHeight();
++			final int drawableWidth = buttonDrawable.getIntrinsicWidth();
++			final int top;
++			switch (verticalGravity) {
++				case Gravity.BOTTOM:
++					top = getHeight() - drawableHeight;
++					break;
++				case Gravity.CENTER_VERTICAL:
++					top = (getHeight() - drawableHeight) / 2;
++					break;
++				default:
++					top = 0;
++			}
++			final int left = isLayoutRtl() ? getWidth() - drawableWidth : 0;
++			final int right = isLayoutRtl() ? getWidth() : drawableWidth;
++			buttonDrawable.setBounds(left, top, right, top + drawableHeight);
++			final Drawable background = getBackground();
++			if (background != null)
++				background.setHotspotBounds(left, top, right, top + drawableHeight);
++		}
++		super.onDraw(canvas);
++		if (buttonDrawable != null) {
++			final int scrollX = getScrollX();
++			final int scrollY = getScrollY();
++			if (scrollX == 0 && scrollY == 0) {
++				buttonDrawable.draw(canvas);
++			} else {
++				canvas.translate(scrollX, scrollY);
++				buttonDrawable.draw(canvas);
++				canvas.translate(-scrollX, -scrollY);
++			}
++		}
+ 	}
+ 
+-	/* AOSP CompoundButton.setButtonTintList()/setButtonTintMode(): the tint of the button drawable, kept and applied to it */
+-	private ColorStateList mButtonTintList;
+-	private PorterDuff.Mode mButtonTintMode;
++	@Override
++	protected int[] onCreateDrawableState(int extraSpace) {
++		final int[] drawableState = super.onCreateDrawableState(extraSpace + 1);
++		if (isChecked())
++			mergeDrawableStates(drawableState, CHECKED_STATE_SET);
++		return drawableState;
++	}
+ 
+-	public void setButtonTintList(ColorStateList list) {
+-		mButtonTintList = list;
+-		applyButtonTint();
++	@Override
++	protected void drawableStateChanged() {
++		super.drawableStateChanged();
++		final Drawable buttonDrawable = mButtonDrawable;
++		if (buttonDrawable != null && buttonDrawable.isStateful() && buttonDrawable.setState(getDrawableState()))
++			invalidateDrawable(buttonDrawable);
+ 	}
+ 
+-	public void setButtonTintMode(PorterDuff.Mode tintMode) {
+-		mButtonTintMode = tintMode;
+-		applyButtonTint();
++	@Override
++	public void drawableHotspotChanged(float x, float y) {
++		super.drawableHotspotChanged(x, y);
++		if (mButtonDrawable != null)
++			mButtonDrawable.setHotspot(x, y);
+ 	}
+ 
+-	private void applyButtonTint() {
+-		if (button_drawable != null && (mButtonTintList != null || mButtonTintMode != null)) {
+-			button_drawable = button_drawable.mutate();
+-			if (mButtonTintList != null)
+-				button_drawable.setTintList(mButtonTintList);
+-			if (mButtonTintMode != null)
+-				button_drawable.setTintMode(mButtonTintMode);
+-		}
++	@Override
++	protected boolean verifyDrawable(Drawable who) {
++		return super.verifyDrawable(who) || who == mButtonDrawable;
+ 	}
+ 
+-	public void setButtonDrawable(Drawable drawable) {
+-		button_drawable = drawable;
+-		applyButtonTint();
++	@Override
++	public void jumpDrawablesToCurrentState() {
++		super.jumpDrawablesToCurrentState();
++		if (mButtonDrawable != null)
++			mButtonDrawable.jumpToCurrentState();
+ 	}
+ 
+-	/* AOSP CompoundButton.setButtonDrawable(int): resource 0 clears the drawable; the same resource is not reloaded */
+-	private int mButtonResource;
++	static class SavedState extends BaseSavedState {
++		boolean checked;
+ 
+-	public void setButtonDrawable(int resId) {
+-		final int resource = resId != 0 ? resId : 0;
+-		if (resource != 0 && resource == mButtonResource) {
+-			return;
++		SavedState(Parcelable superState) {
++			super(superState);
+ 		}
+-		mButtonResource = resource;
+-		Drawable d = null;
+-		if (mButtonResource != 0) {
+-			d = getContext().getDrawable(mButtonResource);
++
++		private SavedState(Parcel in) {
++			super(in);
++			checked = in.readInt() != 0;
+ 		}
+-		setButtonDrawable(d);
+-	}
+ 
+-	public Drawable getButtonDrawable() {
+-		return button_drawable;
+-	}
++		@Override
++		public void writeToParcel(Parcel out, int flags) {
++			super.writeToParcel(out, flags);
++			out.writeInt(checked ? 1 : 0);
++		}
+ 
+-	public ColorStateList getButtonTintList() {
+-		return mButtonTintList;
++		public static final Parcelable.Creator<SavedState> CREATOR = new Parcelable.Creator<SavedState>() {
++			@Override
++			public SavedState createFromParcel(Parcel in) {
++				return new SavedState(in);
++			}
++
++			@Override
++			public SavedState[] newArray(int size) {
++				return new SavedState[size];
++			}
++		};
+ 	}
+ 
+ 	@Override
+-	public void setCompoundDrawables(Drawable left, Drawable top, Drawable right, Drawable bottom) {}
++	public Parcelable onSaveInstanceState() {
++		final SavedState ss = new SavedState(super.onSaveInstanceState());
++		ss.checked = isChecked();
++		return ss;
++	}
+ 
+-	public PorterDuff.Mode getButtonTintMode() {
+-		return mButtonTintMode;
++	@Override
++	public void onRestoreInstanceState(Parcelable state) {
++		final SavedState ss = (SavedState)state;
++		super.onRestoreInstanceState(ss.getSuperState());
++		setChecked(ss.checked);
++		requestLayout();
+ 	}
+ }
+diff --git a/src/api-impl/android/widget/RadioButton.java b/src/api-impl/android/widget/RadioButton.java
+index 5af8e94..3dd8777 100644
+--- a/src/api-impl/android/widget/RadioButton.java
++++ b/src/api-impl/android/widget/RadioButton.java
+@@ -21,23 +21,10 @@ public class RadioButton extends CompoundButton {
+ 		super(context, attrs, defStyleAttr, defStyleRes);
+ 	}
+ 
++	/** A checked radio button stays checked (AOSP). */
+ 	@Override
+-	protected native long native_constructor(Context context, AttributeSet attrs);
+-
+-	@Override
+-	protected native void native_setChecked(boolean checked);
+-
+-	@Override
+-	protected native boolean native_isChecked();
+-
+-	@Override
+-	public native void native_setText(long widget, String text);
+-
+-	// following methods are overridden to prevent calling incompatible methods from superclasses
+-	@Override
+-	public void setOnClickListener(final OnClickListener l) {}
+-	@Override
+-	public void setTextColor(int color) {}
+-	@Override
+-	protected void applyNativeTextSize(float size) {}
++	public void toggle() {
++		if (!isChecked())
++			super.toggle();
++	}
+ }
+diff --git a/src/api-impl/android/widget/RadioGroup.java b/src/api-impl/android/widget/RadioGroup.java
+index b772fd7..c056b62 100644
+--- a/src/api-impl/android/widget/RadioGroup.java
++++ b/src/api-impl/android/widget/RadioGroup.java
+@@ -370,7 +370,7 @@ public class RadioGroup extends LinearLayout {
+ 					id = View.generateViewId();
+ 					child.setId(id);
+ 				}
+-				((RadioButton)child).setOnCheckedChangeListener(mChildOnCheckedChangeListener);
++				((RadioButton)child).setOnCheckedChangeWidgetListener(mChildOnCheckedChangeListener);
+ 			}
+ 
+ 			if (mOnHierarchyChangeListener != null) {
+@@ -384,7 +384,7 @@ public class RadioGroup extends LinearLayout {
+ 		@Override
+ 		public void onChildViewRemoved(View parent, View child) {
+ 			if (parent == RadioGroup.this && child instanceof RadioButton) {
+-				((RadioButton)child).setOnCheckedChangeListener(null);
++				((RadioButton)child).setOnCheckedChangeWidgetListener(null);
+ 			}
+ 
+ 			if (mOnHierarchyChangeListener != null) {
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 0a040f4..dd2debe 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -2926,7 +2926,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		}
+ 	}
+ 
+-	public int getCompoundPaddingLeft() {
++	/* the compound paddings without what a subclass adds, which the native label knows */
++	final int getDrawablesPaddingLeft() {
+ 		final Drawables dr = mDrawables;
+ 		if (dr == null || dr.mShowing[Drawables.LEFT] == null) {
+ 			return getPaddingLeft();
+@@ -2935,7 +2936,11 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		}
+ 	}
+ 
+-	public int getCompoundPaddingRight() {
++	public int getCompoundPaddingLeft() {
++		return getDrawablesPaddingLeft();
++	}
++
++	final int getDrawablesPaddingRight() {
+ 		final Drawables dr = mDrawables;
+ 		if (dr == null || dr.mShowing[Drawables.RIGHT] == null) {
+ 			return getPaddingRight();
+@@ -2944,6 +2949,10 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		}
+ 	}
+ 
++	public int getCompoundPaddingRight() {
++		return getDrawablesPaddingRight();
++	}
++
+ 	public int getTotalPaddingLeft() {
+ 		return getCompoundPaddingLeft();
+ 	}
