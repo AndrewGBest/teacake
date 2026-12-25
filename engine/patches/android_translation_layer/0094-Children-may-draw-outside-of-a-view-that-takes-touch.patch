@@ -1,0 +1,226 @@
+From 04d79bb36f66102e727b05b8dcc71ec0af531054 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 12:58:52 +0000
+Subject: [PATCH] Children may draw outside of a view that takes touches; the
+ NDK's asset manager locks; a dismissed dialog is not measured; contacts of a
+ work profile
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/android_content_res_AssetManager.c | 13 ++++++-------
+ src/api-impl-jni/views/android_view_View.c          |  2 +-
+ src/api-impl-jni/views/android_view_ViewGroup.c     |  5 +++++
+ src/api-impl-jni/widgets/WrapperWidget.c            |  8 ++++++++
+ src/api-impl-jni/widgets/WrapperWidget.h            |  1 +
+ src/api-impl-jni/widgets/android_webkit_WebView.c   |  2 ++
+ src/api-impl/android/app/Dialog.java                |  2 ++
+ src/api-impl/android/atl/ATLContactsProvider.java   |  7 ++++++-
+ src/api-impl/android/view/Window.java               |  7 +++++++
+ src/libandroid/asset_manager.c                      |  6 ++++++
+ 10 files changed, 44 insertions(+), 9 deletions(-)
+
+diff --git a/src/api-impl-jni/android_content_res_AssetManager.c b/src/api-impl-jni/android_content_res_AssetManager.c
+index 31407ca..56ca220 100644
+--- a/src/api-impl-jni/android_content_res_AssetManager.c
++++ b/src/api-impl-jni/android_content_res_AssetManager.c
+@@ -769,24 +769,23 @@ JNIEXPORT jobjectArray JNICALL Java_android_content_res_AssetManager_list(JNIEnv
+ 	AM_SCOPEDLOCK(asset_manager)
+ 
+ 	struct AssetDir *asset_dir = AssetManager_openDir(asset_manager, path);
+-	(*env)->ReleaseStringUTFChars(env, path_jstr, path);
+-	if (!asset_dir) {
++	if (!asset_dir)
+ 		(*env)->ThrowNew(env, _CACHED_CLASS(FileNotFoundException), path);
++	(*env)->ReleaseStringUTFChars(env, path_jstr, path);
++	if (!asset_dir)
+ 		return NULL;
+-	}
+ 
+ 	const size_t file_count = AssetDir_getFileCount(asset_dir);
+ 
+ 	jobjectArray array = (*env)->NewObjectArray(env, file_count, _CACHED_CLASS(String), NULL);
+-	if (!array)
+-		return NULL;
+ 
+-	for (size_t i = 0; i < file_count; i++) {
++	for (size_t i = 0; array && i < file_count; i++) {
+ 		const char *asset = AssetDir_getFileName(asset_dir, i);
+ 		jstring asset_jstr = (*env)->NewStringUTF(env, asset);
+-		(*env)->SetObjectArrayElement(env, array, i, (*env)->NewStringUTF(env, asset));
++		(*env)->SetObjectArrayElement(env, array, i, asset_jstr);
+ 		(*env)->DeleteLocalRef(env, asset_jstr);
+ 	}
++	AssetDir_delete(asset_dir);
+ 
+ 	return array;
+ }
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index bcb3d61..33ae97c 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -879,7 +879,7 @@ void _setOnTouchListener(JNIEnv *env, jobject this, GtkWidget *widget)
+ 		gtk_widget_size_allocate(GTK_WIDGET(wrapper), &(GtkAllocation){.x = 0, .y = 0, .width = wrapper->real_width, .height = wrapper->real_height}, 0);
+ 
+ 	wrapper->needs_allocation = true;
+-	gtk_widget_set_overflow(GTK_WIDGET(wrapper), GTK_OVERFLOW_HIDDEN);
++	wrapper_widget_update_overflow(GTK_WIDGET(wrapper));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_nativeSetOnTouchListener(JNIEnv *env, jobject this, jlong widget_ptr)
+diff --git a/src/api-impl-jni/views/android_view_ViewGroup.c b/src/api-impl-jni/views/android_view_ViewGroup.c
+index a2bba46..285dd8e 100644
+--- a/src/api-impl-jni/views/android_view_ViewGroup.c
++++ b/src/api-impl-jni/views/android_view_ViewGroup.c
+@@ -44,6 +44,7 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1addView(JNIEnv *env,
+ 	if (gtk_widget_get_parent(child_wrapper) == parent && gtk_widget_get_next_sibling(child_wrapper) == iter)
+ 		return;
+ 	gtk_widget_insert_before(child_wrapper, parent, iter);
++	wrapper_widget_update_overflow(child_wrapper);
+ 	/* GTK only adds the parent's INSENSITIVE state on reparenting, it never clears it. A view moved
+ 	 * out of an insensitive (INVISIBLE) container would stay untouchable, so recompute the state. */
+ 	if (gtk_widget_get_sensitive(child_wrapper) && gtk_widget_is_sensitive(parent) && !gtk_widget_is_sensitive(child_wrapper)) {
+@@ -108,5 +109,9 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1setClipChildren(JNIEn
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
+ 	wrapper->clip_children = clip_children;
++	for (GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(_PTR(widget_ptr))); child; child = gtk_widget_get_next_sibling(child)) {
++		if (WRAPPER_IS_WIDGET(child))
++			wrapper_widget_update_overflow(child);
++	}
+ 	gtk_widget_queue_draw(GTK_WIDGET(wrapper));
+ }
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 53d0e7d..d665e50 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -407,6 +407,14 @@ static gboolean parent_clips_children(GtkWidget *wrapper)
+ 	return !parent || !WRAPPER_IS_WIDGET(parent) || WRAPPER_WIDGET(parent)->clip_children;
+ }
+ 
++/* A view that takes touches gets them inside its bounds only, which is what GTK's hidden overflow does for its children
++ * too. It also cuts what they draw, so it is off where the view may draw outside of its bounds (React Native's
++ * headings that stick out of their card). */
++void wrapper_widget_update_overflow(GtkWidget *wrapper)
++{
++	gtk_widget_set_overflow(wrapper, WRAPPER_WIDGET(wrapper)->needs_allocation && parent_clips_children(wrapper) ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
++}
++
+ /* android.view.animation.Transformation.TYPE_ALPHA and TYPE_MATRIX */
+ #define TRANSFORMATION_TYPE_ALPHA 0x1
+ #define TRANSFORMATION_TYPE_MATRIX 0x2
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 1a44418..6bde6bb 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -88,6 +88,7 @@ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintab
+ gboolean wrapper_widget_lets_pointer_through(WrapperWidget *wrapper);
+ void wrapper_widget_set_shadow(WrapperWidget *wrapper, graphene_rect_t *rect, float radius, GskPath *path, float z, float alpha);
+ void wrapper_widget_set_outline_clip(WrapperWidget *wrapper, gboolean enabled, graphene_rect_t *rect, float radius, GskPath *path);
++void wrapper_widget_update_overflow(GtkWidget *wrapper);
+ void wrapper_widget_snapshot_shadow(GtkWidget *parent, GtkWidget *child, GdkSnapshot *snapshot);
+ void atl_snapshot_shadow(GdkSnapshot *snapshot, const graphene_rect_t *rect, float radius, GskPath *path, float z, const GdkRGBA *ambient_color,
+                          const GdkRGBA *spot_color, float light_x, float light_y, float light_z, float light_radius, gboolean transparent);
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index b7762f6..ee9555c 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -81,7 +81,9 @@ static void asset_uri_scheme_request_cb(WebKitURISchemeRequest *request, gpointe
+ 	jobject asset_manager_obj = J__WebView__internalGetAssetManager(env, this);
+ 	(*env)->DeleteLocalRef(env, this);
+ 	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(asset_manager_obj, "mObject"));
++	AssetManager_lock(asset_manager);
+ 	struct Asset *asset = AssetManager_openNonAsset(asset_manager, path, ACCESS_STREAMING);
++	AssetManager_unlock(asset_manager);
+ 	if (asset == NULL) {
+ 		// like the Android WebView: a missing asset is a failed load, not a crash
+ 		android_log_printf(ANDROID_LOG_WARN, "WebView", "asset not found: %s\n", path);
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index df9ce04..31633c2 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -301,6 +301,7 @@ public class Dialog implements Window.Callback, DialogInterface, KeyEvent.Callba
+ 		android.atl.ATLViewDump.removeRoot(this); // debugging aid (atl-doctor)
+ 		android.atl.ATLViewDump.addRoot(this);
+ 		System.out.println("showing the Dialog " + this);
++		window.leaving = false;
+ 		Runnable action = new Runnable() {
+ 			@Override
+ 			public void run() {
+@@ -520,6 +521,7 @@ public class Dialog implements Window.Callback, DialogInterface, KeyEvent.Callba
+ 			mDismissOverride.run();
+ 			return;
+ 		}
++		window.leaving = shown;
+ 		new Handler(Looper.getMainLooper()).postDelayed(mDismissAction, 10);
+ 	}
+ 
+diff --git a/src/api-impl/android/atl/ATLContactsProvider.java b/src/api-impl/android/atl/ATLContactsProvider.java
+index 6fa5cb8..6066f36 100644
+--- a/src/api-impl/android/atl/ATLContactsProvider.java
++++ b/src/api-impl/android/atl/ATLContactsProvider.java
+@@ -55,7 +55,12 @@ public class ATLContactsProvider extends ATLPersonalProvider {
+ 			{"groups", GROUPS}, {"groups/#", GROUPS_ID}, {"groups_summary", GROUPS_SUMMARY}, {"aggregation_exceptions", AGGREGATION}, {"settings", SETTINGS},
+ 			{"syncstate", SYNCSTATE}, {"syncstate/#", SYNCSTATE_ID}, {"directories", DIRECTORIES}, {"directories/#", DIRECTORIES}, {"provider_status", PROVIDER_STATUS},
+ 			{"deleted_contacts", DELETED_CONTACTS}, {"profile", EMPTY}, {"profile/*", EMPTY}, {"profile/*/*", EMPTY}, {"profile/*/*/*", EMPTY},
+-			{"status_updates", EMPTY}, {"stream_items", EMPTY}, {"stream_items/*", EMPTY}
++			{"status_updates", EMPTY}, {"stream_items", EMPTY}, {"stream_items/*", EMPTY},
++			/* the same with the contacts of a work profile, which there is none of */
++			{"contacts/enterprise", CONTACTS}, {"contacts/filter_enterprise", CONTACTS}, {"contacts/filter_enterprise/*", CONTACTS_FILTER}, {"data_enterprise/phones", PHONES},
++			{"data/phones/filter_enterprise", PHONES}, {"data/phones/filter_enterprise/*", PHONES_FILTER}, {"data/callables/filter_enterprise", PHONES},
++			{"data/callables/filter_enterprise/*", PHONES_FILTER}, {"data/emails/filter_enterprise", EMAILS}, {"data/emails/filter_enterprise/*", EMAILS_FILTER},
++			{"data/emails/lookup_enterprise/*", EMAILS_LOOKUP}, {"phone_lookup_enterprise/*", PHONE_LOOKUP}, {"directories_enterprise", DIRECTORIES}, {"directories_enterprise/#", DIRECTORIES}
+ 		};
+ 		for (Object[] uri : uris)
+ 			MATCHER.addURI(ContactsContract.AUTHORITY, (String)uri[0], (Integer)uri[1]);
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 6e092bc..841d4d4 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -142,6 +142,9 @@ public class Window {
+ 
+ 	public long native_window;
+ 	private ViewGroup decorView;
++	/* a dismissed dialog whose window is still on its way out: AOSP detaches the views at once and animates only the
++	 * window's picture, so nothing is measured any more (Compose would compose the dialog's content again) */
++	public boolean leaving;
+ 
+ 	private Window.Callback callback;
+ 	private Context context;
+@@ -208,6 +211,10 @@ public class Window {
+ 			 * frame ViewRootImpl measures a dialog in. */
+ 			@Override
+ 			protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++				if (leaving) {
++					setMeasuredDimension(getMeasuredWidth(), getMeasuredHeight());
++					return;
++				}
+ 				final Resources res = getContext().getResources();
+ 				final DisplayMetrics metrics = res.getDisplayMetrics();
+ 				final Rect frame = new Rect();
+diff --git a/src/libandroid/asset_manager.c b/src/libandroid/asset_manager.c
+index c9451f7..d9c51b2 100644
+--- a/src/libandroid/asset_manager.c
++++ b/src/libandroid/asset_manager.c
+@@ -37,7 +37,11 @@ struct Asset *AAssetManager_open(struct AssetManager *asset_manager, const char
+ 	sprintf(path, "%s%s", ASSET_DIR, file_name);
+ 
+ 	android_log_printf(ANDROID_LOG_VERBOSE, "[" __FILE__ "]", "AAssetManager_open called for %s\n", file_name);
++	/* AOSP's asset_manager.cpp locks too: a game loads its data on a thread of its own, while the main thread reads
++	 * resources from the same object */
++	AssetManager_lock(asset_manager);
+ 	struct Asset *asset = AssetManager_openNonAsset(asset_manager, path, mode);
++	AssetManager_unlock(asset_manager);
+ 
+ 	free(path);
+ 
+@@ -98,7 +102,9 @@ struct AAssetDir *AAssetManager_openDir(struct AssetManager *asset_manager, cons
+ 	char *dirpath = malloc(strlen(ASSET_DIR) + strlen(dirname) + 1);
+ 	sprintf(dirpath, "%s%s", ASSET_DIR, dirname);
+ 
++	AssetManager_lock(asset_manager);
+ 	struct AssetDir *asset_dir = AssetManager_openDir(asset_manager, dirname);
++	AssetManager_unlock(asset_manager);
+ 
+ 	struct AAssetDir *dir = malloc(sizeof(struct AAssetDir));
+ 	dir->asset_dir = asset_dir;

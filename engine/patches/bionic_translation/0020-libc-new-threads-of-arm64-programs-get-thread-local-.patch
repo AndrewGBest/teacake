@@ -1,0 +1,86 @@
+From ce9a7e139e180227b58680226d48b91f2204fa30 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 12:58:53 +0000
+Subject: [PATCH] libc: new threads of arm64 programs get thread-local data of
+ their own
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ libc/libc.c | 49 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/libc/libc.c b/libc/libc.c
+index 396b68c..adf042b 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -26,6 +26,7 @@
+ 
+ #include <sys/stat.h>
+ #include <sys/syscall.h>
++#include <linux/futex.h>
+ #include <sys/time.h>
+ #include <sys/types.h>
+ #include <sys/user.h> // PAGE_SIZE, PAGE_SHIFT
+@@ -288,6 +289,52 @@ static int (*chained_sigaction)(int, const struct sigaction *, struct sigaction
+ static _Atomic int memory_sharing_children;
+ static _Atomic pid_t memory_owner;
+ 
++/* Digitalis runs a new thread of an arm64 program with clone(), and leaves the thread-local data of its parent to it. The
++ * C library cannot stand that: two threads then use one malloc() cache, and programs in Go, which are all threads,
++ * soon end with "double free detected". So such a thread is made with pthread_create() and gets data of its own. */
++struct cloned_thread {
++	int (*fn)(void *);
++	void *arg;
++	int flags;
++	pid_t *parent_tid, *child_tid;
++	_Atomic pid_t tid;
++};
++
++static void *run_cloned_thread(void *data)
++{
++	struct cloned_thread *shared = data, thread = *shared;
++	const pid_t tid = syscall(SYS_gettid);
++	if (thread.flags & CLONE_PARENT_SETTID)
++		*thread.parent_tid = tid;
++	if (thread.flags & CLONE_CHILD_SETTID)
++		*thread.child_tid = tid;
++	if (thread.flags & CLONE_CHILD_CLEARTID)
++		syscall(SYS_set_tid_address, thread.child_tid);
++	shared->tid = tid; /* from here on the parent goes on, and *shared is gone */
++	syscall(SYS_futex, &shared->tid, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
++	syscall(SYS_exit, thread.fn(thread.arg)); /* only this thread */
++	return NULL;
++}
++
++static int clone_thread(int (*fn)(void *), int flags, void *arg, pid_t *parent_tid, pid_t *child_tid)
++{
++	struct cloned_thread thread = {fn, arg, flags, parent_tid, child_tid, 0};
++	pthread_t id;
++	pthread_attr_t attr;
++	pthread_attr_init(&attr);
++	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++	pthread_attr_setstacksize(&attr, 1024 * 1024);
++	const int err = pthread_create(&id, &attr, run_cloned_thread, &thread);
++	pthread_attr_destroy(&attr);
++	if (err) {
++		errno = err;
++		return -1;
++	}
++	while (!thread.tid)
++		syscall(SYS_futex, &thread.tid, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
++	return thread.tid;
++}
++
+ int bionic_clone(int (*fn)(void *), void *stack, int flags, void *arg, ...)
+ {
+ 	va_list ap;
+@@ -296,6 +343,8 @@ int bionic_clone(int (*fn)(void *), void *stack, int flags, void *arg, ...)
+ 	void *tls = va_arg(ap, void *);
+ 	pid_t *child_tid = va_arg(ap, pid_t *);
+ 	va_end(ap);
++	if ((flags & CLONE_VM) && (flags & CLONE_THREAD) && !(flags & CLONE_SETTLS))
++		return clone_thread(fn, flags, arg, parent_tid, child_tid);
+ 	const bool shares = (flags & CLONE_VM) && !(flags & CLONE_SIGHAND);
+ 	if (shares) {
+ 		memory_owner = getpid();
