@@ -1,0 +1,340 @@
+From 9b2ca0b8331feb5453e3ec98393de88a5731e89f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Thu, 24 Dec 2026 21:34:02 +0000
+Subject: [PATCH] Answer folder requests for the app's own storage and show
+ second dialogs
+
+An app asking for a folder of the shared storage it already has gets it at
+once. A dialog opened while another closes stayed invisible. All-files access
+is reported only for apps that declare it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/Activity.java        |   3 +
+ src/api-impl/android/app/Dialog.java          |   8 +-
+ src/api-impl/android/app/DocumentsPicker.java |  20 +++
+ .../atl/ATLExternalStorageProvider.java       | 140 ++++++++++++++++++
+ .../android/content/ContentProvider.java      |   2 +
+ .../android/content/pm/PackageManager.java    |  18 ++-
+ src/api-impl/android/os/Environment.java      |  18 ++-
+ src/api-impl/meson.build                      |   1 +
+ 8 files changed, 194 insertions(+), 16 deletions(-)
+ create mode 100644 src/api-impl/android/atl/ATLExternalStorageProvider.java
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 101ee95..fbf49f9 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -780,6 +780,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		} else if (MediaStore.ACTION_PICK_IMAGES.equals(intent.getAction())
+ 		           || (Intent.ACTION_GET_CONTENT.equals(intent.getAction()) && PhotoPicker.handlesGetContent(intent))) {
+ 			startPhotoPicker(intent, requestCode);
++		} else if (DocumentsPicker.ownFolder(intent) != null) {
++			Intent data = DocumentsPicker.ownFolder(intent);
++			new android.os.Handler().post(() -> dispatchActivityResult(null, requestCode, RESULT_OK, data, "fileChooserResult"));
+ 		} else if (DocumentsPicker.ACTIONS.contains(intent.getAction())) {
+ 			/* on Android, DocumentsUI answers them; ATL shows the file dialog */
+ 			fileChooserRequests.put(requestCode, intent);
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index fecffe1..cc0407d 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -630,8 +630,12 @@ public class Dialog implements Window.Callback, DialogInterface, KeyEvent.Callba
+ 
+ 			@Override
+ 			public void onAnimationEnd(Animation animation) {
+-				if (!shown && !showPending)
+-					closeWindow();
++				/* called while the window draws: removing it now would end the drawing of the app's window, and a
++				 * dialog shown above this one would stay invisible */
++				new Handler(Looper.getMainLooper()).post(() -> {
++					if (!shown && !showPending)
++						closeWindow();
++				});
+ 			}
+ 		});
+ 		decor.startAnimation(animation);
+diff --git a/src/api-impl/android/app/DocumentsPicker.java b/src/api-impl/android/app/DocumentsPicker.java
+index 8b00648..e2a0a3b 100644
+--- a/src/api-impl/android/app/DocumentsPicker.java
++++ b/src/api-impl/android/app/DocumentsPicker.java
+@@ -1,5 +1,6 @@
+ package android.app;
+ 
++import android.atl.ATLExternalStorageProvider;
+ import android.atl.ATLRawDocumentsProvider;
+ import android.content.ClipData;
+ import android.content.Intent;
+@@ -85,6 +86,22 @@ class DocumentsPicker {
+ 		return file.isDirectory() ? file.getPath() : file.getParent();
+ 	}
+ 
++	/* OPEN_DOCUMENT_TREE that starts in a folder of the app's shared storage: since Android 11 an app that knows the
++	 * path of a folder has to have the user confirm it there. In ATL that storage is the app's own, and the desktop's
++	 * dialog shows other folders, so the app gets its folder; null for all other requests */
++	static Intent ownFolder(Intent request) {
++		if (!Intent.ACTION_OPEN_DOCUMENT_TREE.equals(request.getAction()))
++			return null;
++		File folder = ATLExternalStorageProvider.folderOf((Uri)request.getParcelableExtra(DocumentsContract.EXTRA_INITIAL_URI));
++		if (folder == null)
++			return null;
++		try {
++			return result(request, new Uri[] {ATLExternalStorageProvider.treeUri(folder)});
++		} catch (FileNotFoundException e) {
++			return null;
++		}
++	}
++
+ 	/* the document of a file the dialog chose; for CREATE_DOCUMENT a new file is created like the provider's
+ 	 * createDocument() (an existing one the user chose to replace stays as it is, ActionHandler.saveDocument()) */
+ 	private static Uri documentFor(Intent request, File file) throws IOException {
+@@ -107,7 +124,10 @@ class DocumentsPicker {
+ 				return null;
+ 			}
+ 		}
++		return result(request, uris);
++	}
+ 
++	private static Intent result(Intent request, Uri[] uris) {
+ 		final Intent intent = new Intent();
+ 		if (uris.length == 1) {
+ 			intent.setData(uris[0]);
+diff --git a/src/api-impl/android/atl/ATLExternalStorageProvider.java b/src/api-impl/android/atl/ATLExternalStorageProvider.java
+new file mode 100644
+index 0000000..b975190
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLExternalStorageProvider.java
+@@ -0,0 +1,140 @@
++package android.atl;
++
++import android.content.Context;
++import android.content.pm.ProviderInfo;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.net.Uri;
++import android.os.Environment;
++import android.provider.DocumentsContract;
++import android.provider.DocumentsContract.Document;
++import android.provider.DocumentsContract.Root;
++import com.android.internal.content.storage.FileSystemProvider;
++import java.io.File;
++import java.io.FileNotFoundException;
++
++/* AOSP's ExternalStorageProvider (frameworks/base/packages/ExternalStorageProvider) with its primary root: the
++ * documents of the app's shared storage, "primary:Music/song.mp3". Apps build their URIs themselves to get at a
++ * folder they know the path of. */
++public class ATLExternalStorageProvider extends FileSystemProvider {
++	public static final String AUTHORITY = DocumentsContract.EXTERNAL_STORAGE_PROVIDER_AUTHORITY;
++
++	private static final String PRIMARY = DocumentsContract.EXTERNAL_STORAGE_PRIMARY_EMULATED_ROOT_ID;
++	private static final String PREFIX = PRIMARY + ":";
++
++	private static final String[] DEFAULT_ROOT_PROJECTION = new String[] {
++	    Root.COLUMN_ROOT_ID, Root.COLUMN_FLAGS, Root.COLUMN_ICON, Root.COLUMN_TITLE,
++	    Root.COLUMN_DOCUMENT_ID, Root.COLUMN_AVAILABLE_BYTES, Root.COLUMN_QUERY_ARGS};
++
++	private static final String[] DEFAULT_DOCUMENT_PROJECTION = new String[] {
++	    Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE, Document.COLUMN_DISPLAY_NAME,
++	    Document.COLUMN_LAST_MODIFIED, Document.COLUMN_FLAGS, Document.COLUMN_SIZE,
++	};
++
++	public static ProviderInfo providerInfo() {
++		ProviderInfo info = new ProviderInfo();
++		info.authority = AUTHORITY;
++		info.packageName = "com.android.externalstorage";
++		info.name = "com.android.externalstorage.ExternalStorageProvider";
++		info.exported = true;
++		info.grantUriPermissions = true;
++		info.readPermission = android.Manifest.permission.MANAGE_DOCUMENTS;
++		info.writePermission = android.Manifest.permission.MANAGE_DOCUMENTS;
++		return info;
++	}
++
++	public static ATLExternalStorageProvider create(Context context) {
++		ATLExternalStorageProvider provider = new ATLExternalStorageProvider();
++		provider.attachInfo(context, providerInfo());
++		provider.onCreate();
++		return provider;
++	}
++
++	/* the folder of a tree or document that the app named itself, null when there is none (or it is the whole storage,
++	 * which Android 11 no longer hands out either) */
++	public static File folderOf(Uri uri) {
++		if (uri == null || !AUTHORITY.equals(uri.getAuthority()))
++			return null;
++		String docId;
++		try {
++			docId = DocumentsContract.isTreeUri(uri) && uri.getPathSegments().size() < 4
++			    ? DocumentsContract.getTreeDocumentId(uri) : DocumentsContract.getDocumentId(uri);
++		} catch (IllegalArgumentException e) {
++			return null;
++		}
++		if (!docId.startsWith(PREFIX) || docId.length() == PREFIX.length())
++			return null;
++		try {
++			File file = fileFor(docId);
++			return file.isDirectory() ? file : null;
++		} catch (FileNotFoundException e) {
++			return null;
++		}
++	}
++
++	public static Uri treeUri(File dir) throws FileNotFoundException {
++		return DocumentsContract.buildTreeDocumentUri(AUTHORITY, docIdFor(dir));
++	}
++
++	private static File root() {
++		return Environment.getExternalStorageDirectory();
++	}
++
++	private static File fileFor(String docId) throws FileNotFoundException {
++		if (docId == null || !docId.startsWith(PREFIX))
++			throw new FileNotFoundException("No root for " + docId);
++		String path = docId.substring(PREFIX.length());
++		if (("/" + path + "/").contains("/../"))
++			throw new FileNotFoundException("Invalid document " + docId);
++		return new File(root(), path);
++	}
++
++	private static String docIdFor(File file) throws FileNotFoundException {
++		String path = file.getAbsolutePath();
++		String root = root().getAbsolutePath();
++		if (path.equals(root))
++			return PREFIX;
++		if (path.startsWith(root + "/"))
++			return PREFIX + path.substring(root.length() + 1);
++		throw new FileNotFoundException("Failed to find root that contains " + path);
++	}
++
++	@Override
++	public boolean onCreate() {
++		super.onCreate(DEFAULT_DOCUMENT_PROJECTION);
++		return true;
++	}
++
++	@Override
++	public Cursor queryRoots(String[] projection) throws FileNotFoundException {
++		MatrixCursor result = new MatrixCursor(projection != null ? projection : DEFAULT_ROOT_PROJECTION);
++		result.newRow()
++		    .add(Root.COLUMN_ROOT_ID, PRIMARY)
++		    .add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE | Root.FLAG_LOCAL_ONLY | Root.FLAG_SUPPORTS_IS_CHILD)
++		    .add(Root.COLUMN_TITLE, android.os.Build.MODEL)
++		    .add(Root.COLUMN_DOCUMENT_ID, PREFIX)
++		    .add(Root.COLUMN_AVAILABLE_BYTES, root().getUsableSpace());
++		return result;
++	}
++
++	@Override
++	public DocumentsContract.Path findDocumentPath(String parentDocId, String docId) throws FileNotFoundException {
++		File parent = parentDocId == null ? root() : fileFor(parentDocId);
++		return new DocumentsContract.Path(parentDocId == null ? PRIMARY : null, findDocumentPath(parent, fileFor(docId)));
++	}
++
++	@Override
++	protected File getFileForDocId(String docId, boolean visible) throws FileNotFoundException {
++		return fileFor(docId);
++	}
++
++	@Override
++	protected String getDocIdForFile(File file) throws FileNotFoundException {
++		return docIdFor(file);
++	}
++
++	@Override
++	protected Uri buildNotificationUri(String docId) {
++		return DocumentsContract.buildChildDocumentsUri(AUTHORITY, docId);
++	}
++}
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index e5117d0..c765327 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -3,6 +3,7 @@ package android.content;
+ import android.atl.ATLLoadedApp;
+ import android.atl.ATLLoadedAppManager;
+ import android.atl.ATLMediaContentProvider;
++import android.atl.ATLExternalStorageProvider;
+ import android.atl.ATLRawDocumentsProvider;
+ import android.atl.ATLProcess;
+ import android.atl.ATLProvider;
+@@ -54,6 +55,7 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
+ 	static void createContentProviders() {
+ 		atl_providers.put("media", new ATLProvider(new ATLMediaContentProvider()));
+ 		atl_providers.put(ATLRawDocumentsProvider.AUTHORITY, new ATLProvider(ATLRawDocumentsProvider.create(ATLLoadedApp.getPrimaryApplication().getApplication())));
++		atl_providers.put(ATLExternalStorageProvider.AUTHORITY, new ATLProvider(ATLExternalStorageProvider.create(ATLLoadedApp.getPrimaryApplication().getApplication())));
+ 		/* the SMS/MMS providers of AOSP's com.android.providers.telephony, created with the other built-in ones (ATLProvider
+ 		 * does not create a given instance lazily); their onCreate() only creates the database helper, the database
+ 		 * file is opened on first use */
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 6b765eb..9d54430 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -3512,15 +3512,19 @@ public class PackageManager {
+ 	 */
+ 	public List<ResolveInfo> queryIntentContentProvidersAsUser(
+ 	    Intent intent, int flags, int userId) {
+-		/* AOSP: ParceledListSlice.getList(), unparceled into an ArrayList. The system's documents provider that ATL
+-		 * has (DownloadProvider's, ATLRawDocumentsProvider) declares DocumentsContract.PROVIDER_INTERFACE; the intent
++		/* AOSP: ParceledListSlice.getList(), unparceled into an ArrayList. The system's documents providers that ATL
++		 * has (ATLRawDocumentsProvider, ATLExternalStorageProvider) declare DocumentsContract.PROVIDER_INTERFACE; the intent
+ 		 * filters of an app's providers are not parsed here */
+ 		ArrayList<ResolveInfo> list = new ArrayList<ResolveInfo>();
+-		if (android.provider.DocumentsContract.PROVIDER_INTERFACE.equals(intent.getAction())
+-		    && (intent.getPackage() == null || "com.android.providers.downloads".equals(intent.getPackage()))) {
+-			ResolveInfo ri = new ResolveInfo();
+-			ri.providerInfo = android.atl.ATLRawDocumentsProvider.providerInfo();
+-			list.add(ri);
++		if (android.provider.DocumentsContract.PROVIDER_INTERFACE.equals(intent.getAction())) {
++			for (ProviderInfo info : new ProviderInfo[] {android.atl.ATLRawDocumentsProvider.providerInfo(),
++			                                             android.atl.ATLExternalStorageProvider.providerInfo()}) {
++				if (intent.getPackage() != null && !info.packageName.equals(intent.getPackage()))
++					continue;
++				ResolveInfo ri = new ResolveInfo();
++				ri.providerInfo = info;
++				list.add(ri);
++			}
+ 		}
+ 		return list;
+ 	}
+diff --git a/src/api-impl/android/os/Environment.java b/src/api-impl/android/os/Environment.java
+index 9db81ed..01983ed 100644
+--- a/src/api-impl/android/os/Environment.java
++++ b/src/api-impl/android/os/Environment.java
+@@ -853,13 +853,17 @@ public class Environment {
+ 		return Environment.MEDIA_UNKNOWN;
+ 	}
+ 
+-	/*
+-	 * Some applications (i.e. file managers) want to be sure they have a
+-	 * permission to access external storage. ATL doesn't really restrict
+-	 * file access of the apps at this time so we always report true here.
+-	 */
+-	public static boolean isExternalStorageManager() { return true; }
+-	public static boolean isExternalStorageManager(File path) { return true; }
++	/* As on Android, only an app whose manifest names the permission can be one (a file manager); it has it without
++	 * the settings page. The others then ask for the folders they need (ACTION_OPEN_DOCUMENT_TREE). */
++	public static boolean isExternalStorageManager() {
++		final String permission = android.Manifest.permission.MANAGE_EXTERNAL_STORAGE;
++		return android.atl.ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions.contains(permission)
++		    && !android.content.pm.PackageManager.deniedByUser(permission);
++	}
++
++	public static boolean isExternalStorageManager(File path) {
++		return isExternalStorageManager();
++	}
+ 
+ 	public static boolean isExternalStorageEmulated(File path) { return false; }
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 3cf64bb..147f207 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -444,6 +444,7 @@ srcs = [
+ 	'android/atl/ATLProcess.java',
+ 	'android/atl/ScreenLock.java',
+ 	'android/atl/ATLProvider.java',
++	'android/atl/ATLExternalStorageProvider.java',
+ 	'android/atl/ATLRawDocumentsProvider.java',
+ 	'android/atl/ATLSecrets.java',
+ 	'android/atl/MicrophonePermission.java',

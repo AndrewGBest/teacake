@@ -1,0 +1,99 @@
+From cca04763535d61c3b18280277c4600576b76b681 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 00:22:06 +0000
+Subject: [PATCH] Tell ATL the app's folder in Downloads
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/confine.py | 27 +++++++++++++++++----------
+ 1 file changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/src/apk_starter/confine.py b/src/apk_starter/confine.py
+index 28c5454..12f691d 100644
+--- a/src/apk_starter/confine.py
++++ b/src/apk_starter/confine.py
+@@ -9,7 +9,8 @@ An app can use:
+ - its data folder and XDG folders of its own; ART's code and the installed APKs read only, as on Android;
+ - microG's data (Play Services run in the app's own process) and the keyring of ATL's accounts;
+ - the user's Pictures, Videos, Music and Documents (read only) and Downloads, if its manifest names the permission for
+-  them and it is not switched off in the window. Without it, it gets a folder of its own in Downloads;
++  them and it is not switched off in the window. Without it, it gets a folder of its own in Downloads, where also goes
++  what an app saves in Music, Pictures, ... (ATL's saved_files.c);
+ - the internet, if its manifest asks for android.permission.INTERNET.
+ 
+ Install, uninstall and starting another app go over a socket to the Starter, which stays outside (isolation.py).
+@@ -119,6 +120,11 @@ def _filter(internet: bool) -> bytes:
+     return b"".join(struct.pack("HBBI", *line) for line in program)
+ 
+ 
++def app_folder(info: ApkInfo) -> str:
++    """The name of the app's folder in Downloads."""
++    return (re.sub(r"[/\x00-\x1f\"$`\\]", "", info.label).strip(" .") or info.package)[:80]
++
++
+ class Confined(isolation.Sandbox):
+     """For one start of an app: its folders, the socket to the Starter, and apply() for the new process."""
+ 
+@@ -129,7 +135,7 @@ class Confined(isolation.Sandbox):
+         self.info, self.denied, self.files = info, tuple(denied), tuple(files)
+         # the process IDs of two Flatpak instances are often the same
+         self.relay = self.sockets / f"{secrets.token_hex(8)}.relay"
+-        self.downloads: Path | None = None
++        self.saved: Path | None = None          # the app's folder in Downloads
+         self.apply: Callable[[], None] | None = None
+ 
+     def open(self) -> None:
+@@ -153,14 +159,11 @@ class Confined(isolation.Sandbox):
+         home = Path(self.env.get("HOME", "/"))
+         return isolation.user_dirs(Path(self.env.get("XDG_CONFIG_HOME") or home / ".config"), home)
+ 
+-    def _own_downloads(self, folder: Path) -> Path:
+-        name = re.sub(r"[/\x00-\x1f\"$`\\]", "", self.info.label).strip(" .") or self.pkg
+-        own = folder / name[:80]
++    def _own_downloads(self, own: Path) -> None:
+         own.mkdir(exist_ok=True)
+         config = self.home / "config/user-dirs.dirs"           # where ATL and GLib look for the folder
+         lines = [l for l in config.read_text(encoding="utf-8").splitlines() if "XDG_DOWNLOAD_DIR" not in l]
+         config.write_text("\n".join([*lines, f'XDG_DOWNLOAD_DIR="{own}"', ""]), encoding="utf-8")
+-        return own
+ 
+     def _rules(self) -> list[tuple[Path, int]]:
+         rw, ro, _rw_try, _ro_try = self.exposed()
+@@ -178,12 +181,14 @@ class Confined(isolation.Sandbox):
+         for name, folder in self._user_dirs().items():
+             if name not in MEDIA or not folder.is_dir():
+                 continue
++            if name == "DOWNLOAD":
++                self.saved = folder / app_folder(self.info)
+             if has(self.info, self.denied, MEDIA[name]):
+                 rules.append((folder, ALL if name == "DOWNLOAD" else READ))
+             elif name == "DOWNLOAD":
+                 try:
+-                    self.downloads = self._own_downloads(folder)
+-                    rules.append((self.downloads, ALL))
++                    self._own_downloads(self.saved)
++                    rules.append((self.saved, ALL))
+                 except (OSError, UnicodeError) as e:
+                     print(f"apk-starter: no folder in Downloads for {self.pkg}: {e}", file=sys.stderr)
+         return rules
+@@ -208,6 +213,8 @@ class Confined(isolation.Sandbox):
+ 
+     def child_env(self, env: Mapping[str, str]) -> dict[str, str]:
+         kept = {k: env[k] for k in isolation.NOT_INHERITED if k in env and k != isolation.RELAY_ENV}
++        if self.saved is not None:
++            kept["ATL_SAVE_DIR"] = str(self.saved)
+         return {**super().child_env(env), **kept}
+ 
+     def close(self) -> None:
+@@ -215,8 +222,8 @@ class Confined(isolation.Sandbox):
+         if self.apply is not None:
+             os.close(self._ruleset_fd)
+             self.apply = None
+-        if self.downloads is not None:
++        if self.saved is not None:
+             try:
+-                self.downloads.rmdir()                          # nothing was saved there
++                self.saved.rmdir()                              # nothing was saved there
+             except OSError:
+                 pass

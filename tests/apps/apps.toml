@@ -66,7 +66,7 @@ steps = ["tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "try O
 name = "Material Files"
 package = "me.zhanghai.android.files"
 kind = "tool"
-steps = ["see shared_prefs", "tap 95 93", "tap Folder|Directory", "tap 50 52", "type Testfolder", "key Return", "see Testfolder"]
+steps = ["see Documents", "tap Documents", "wait 2", "tap 95 93", "tap Folder|Directory", "wait 1", "tap 50 52", "type Testfolder", "key Return", "see Testfolder"]
 
 [[app]]
 name = "Amaze"
@@ -556,3 +556,9 @@ name = "FreeCell"
 package = "org.lufebe16.freecell"
 kind = "game"
 steps = ["wait 30", "changes 96 13"]
+
+[[app]]
+name = "Voice Recorder"
+package = "org.fossify.voicerecorder"
+kind = "tool"
+steps = ["see Recorder", "see Player", "try Allow"]

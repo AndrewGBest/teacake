@@ -1,0 +1,1049 @@
+From 87d1440c8c3e139bd41908dacec956ea48bf04bb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 00:22:06 +0000
+Subject: [PATCH] What an app saves goes where the user finds it, and frames
+ are not lost
+
+Files that an app makes in Music, Pictures, Movies, Documents or DCIM go to a
+folder of the app's own in Downloads (saved_files.c); the user's files there
+stay for reading. Real paths of the shared storage are Android's own, so a
+FileProvider can share them and galleries don't take them for hidden.
+
+An app that draws only when something changes lost its picture when GTK still
+had all buffers of its surface: up to three more are made then.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |   6 +
+ .../android_atl_ATLMediaContentProvider.c     |  18 +-
+ .../atl/ATLExternalStorageProvider.java       |  12 +
+ .../android/atl/ATLMediaContentProvider.java  |  38 +-
+ src/api-impl/android/content/Context.java     |   5 +-
+ src/api-impl/android/os/Environment.java      |  25 +-
+ src/libandroid/egl.c                          |  33 +-
+ src/main-executable/main.c                    |  34 +-
+ src/main-executable/saved_files.c             | 544 ++++++++++++++++++
+ src/main-executable/saved_files.h             |   9 +
+ tests/saved_files_test.c                      |   9 +
+ tests/saved_files_test.py                     |  72 +++
+ 12 files changed, 733 insertions(+), 72 deletions(-)
+ create mode 100644 src/main-executable/saved_files.c
+ create mode 100644 src/main-executable/saved_files.h
+ create mode 100644 tests/saved_files_test.c
+ create mode 100644 tests/saved_files_test.py
+
+diff --git a/meson.build b/meson.build
+index 782a296..4ad1dbc 100644
+--- a/meson.build
++++ b/meson.build
+@@ -416,6 +416,7 @@ executable('android-translation-layer', [
+                                         	'src/main-executable/bridge_environ.c',
+                                         	'src/main-executable/libc_bio_path_overrides.c',
+                                         	'src/main-executable/navigation_bar.c',
++                                        	'src/main-executable/saved_files.c',
+                                         	'src/main-executable/system_theme.c',
+                                         	'src/main-executable/zygote.c',
+                                         	'src/main-executable/apk_abi.c',
+@@ -444,3 +445,8 @@ executable('android-translation-layer', [
+ # PackageManager's ABI choice (src/main-executable/apk_abi.c) on APKs made by the test
+ apk_abi_test = executable('apk_abi_test', ['tests/apk_abi_test.c', 'src/main-executable/apk_abi.c'])
+ test('apk_abi', find_program('python3'), args: [meson.current_source_dir() / 'tests/apk_abi_test.py', apk_abi_test])
++
++# the app's folders in the shared storage (src/main-executable/saved_files.c)
++saved_files_test = shared_library('saved_files_test', ['tests/saved_files_test.c', 'src/main-executable/saved_files.c'],
++                                  dependencies: dependency('glib-2.0'), build_by_default: false)
++test('saved_files', find_program('python3'), args: [meson.current_source_dir() / 'tests/saved_files_test.py', saved_files_test])
+diff --git a/src/api-impl-jni/content/android_atl_ATLMediaContentProvider.c b/src/api-impl-jni/content/android_atl_ATLMediaContentProvider.c
+index 521f408..264b9b0 100644
+--- a/src/api-impl-jni/content/android_atl_ATLMediaContentProvider.c
++++ b/src/api-impl-jni/content/android_atl_ATLMediaContentProvider.c
+@@ -1,20 +1,10 @@
+-#include <glib.h>
+-#include <string.h>
+-
+ #include "../defines.h"
+ #include "../util.h"
++#include "../../main-executable/saved_files.h"
+ #include "../generated_headers/android_atl_ATLMediaContentProvider.h"
+ 
+-/* the user's folders for Pictures, Music, Movies and Download (in this order), as main.c's link_media_dirs()
+- * takes them: null when unset or the home directory */
+-JNIEXPORT jobjectArray JNICALL Java_android_atl_ATLMediaContentProvider_native_1user_1dirs(JNIEnv *env, jclass class)
++/* files that the user added to the folders since the app was started */
++JNIEXPORT void JNICALL Java_android_atl_ATLMediaContentProvider_native_1update_1links(JNIEnv *env, jclass class)
+ {
+-	static const GUserDirectory dirs[] = {G_USER_DIRECTORY_PICTURES, G_USER_DIRECTORY_MUSIC, G_USER_DIRECTORY_VIDEOS, G_USER_DIRECTORY_DOWNLOAD};
+-	jobjectArray array = (*env)->NewObjectArray(env, G_N_ELEMENTS(dirs), (*env)->FindClass(env, "java/lang/String"), NULL);
+-	for (size_t i = 0; i < G_N_ELEMENTS(dirs); i++) {
+-		const char *dir = g_get_user_special_dir(dirs[i]);
+-		if (dir && strcmp(dir, g_get_home_dir()))
+-			(*env)->SetObjectArrayElement(env, array, i, _JSTRING(dir));
+-	}
+-	return array;
++	saved_files_update(get_app_data_dir());
+ }
+diff --git a/src/api-impl/android/atl/ATLExternalStorageProvider.java b/src/api-impl/android/atl/ATLExternalStorageProvider.java
+index b975190..945a5de 100644
+--- a/src/api-impl/android/atl/ATLExternalStorageProvider.java
++++ b/src/api-impl/android/atl/ATLExternalStorageProvider.java
+@@ -123,6 +123,18 @@ public class ATLExternalStorageProvider extends FileSystemProvider {
+ 		return new DocumentsContract.Path(parentDocId == null ? PRIMARY : null, findDocumentPath(parent, fileFor(docId)));
+ 	}
+ 
++	/* by name, not by where links lead: what is in Music/, Pictures/, ... is linked there (saved_files.c), and fileFor()
++	 * lets no "../" through */
++	@Override
++	public boolean isChildDocument(String parentDocId, String docId) {
++		try {
++			String parent = docIdFor(fileFor(parentDocId));
++			return docIdFor(fileFor(docId)).startsWith(parent.equals(PREFIX) ? parent : parent + "/");
++		} catch (FileNotFoundException e) {
++			throw new IllegalArgumentException("Failed to determine if " + docId + " is child of " + parentDocId + ": " + e);
++		}
++	}
++
+ 	@Override
+ 	protected File getFileForDocId(String docId, boolean visible) throws FileNotFoundException {
+ 		return fileFor(docId);
+diff --git a/src/api-impl/android/atl/ATLMediaContentProvider.java b/src/api-impl/android/atl/ATLMediaContentProvider.java
+index 10d01db..c6de334 100644
+--- a/src/api-impl/android/atl/ATLMediaContentProvider.java
++++ b/src/api-impl/android/atl/ATLMediaContentProvider.java
+@@ -60,8 +60,6 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 		return true;
+ 	}
+ 
+-	/* the user's folders (native_user_dirs()) and their directory in the shared storage */
+-	private static final String[] USER_DIR_NAMES = {"Pictures", "Music", "Movies", "Download"};
+ 	/* Environment.STANDARD_DIRECTORIES */
+ 	private static final String[] STANDARD_DIRECTORIES = {"Music", "Podcasts", "Ringtones", "Alarms", "Notifications", "Pictures",
+ 	                                                      "Movies", "Download", "DCIM", "Documents", "Audiobooks", "Recordings"};
+@@ -275,27 +273,13 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 		           + " GROUP BY genre_id");
+ 	}
+ 
+-	/* the directories of the shared storage and their relative path: the user's folders, then the standard
+-	 * directories of the external storage that are not links to them */
++	/* the standard directories of the external storage and their relative path. They hold the user's files as well:
++	 * Download is a link to the user's folder, the others hold links to what is in it (saved_files.c) */
+ 	private static List<String[]> getRoots() {
++		native_update_links();
+ 		List<String[]> roots = new ArrayList<>();
+ 		Set<String> seen = new HashSet<>();
+ 		File external = Environment.getExternalStorageDirectory();
+-		String[] userDirs = native_user_dirs();
+-		for (int i = 0; i < userDirs.length; i++) {
+-			if (userDirs[i] == null)
+-				continue;
+-			/* as the app sees it: through the link in the external storage (main.c's link_media_dirs()) if there
+-			 * is one, so the paths are those of the app's own file listing */
+-			File dir = new File(userDirs[i]);
+-			File link = new File(external, USER_DIR_NAMES[i]);
+-			try {
+-				if (link.getCanonicalPath().equals(dir.getCanonicalPath()))
+-					dir = link;
+-			} catch (IOException e) {
+-			}
+-			addRoot(roots, seen, dir, USER_DIR_NAMES[i] + "/");
+-		}
+ 		for (String name : STANDARD_DIRECTORIES)
+ 			addRoot(roots, seen, new File(external, name), name + "/");
+ 		return roots;
+@@ -1029,8 +1013,8 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 	}
+ 
+ 	/* MediaProvider.insertFile() for a new item: the file is created in the standard directory of ATL's external
+-	 * storage, Download/ is the user's Download folder where main.c's link_media_dirs() linked it; the other
+-	 * links to the user's folders (Music, Movies) are not written to (null, as a provider that fails) */
++	 * storage, from where it goes to the app's folder in the user's Download folder (saved_files.c). A folder of the
++	 * user's in Music, Pictures, ... is not written to: the file is put beside it */
+ 	@Override
+ 	public Uri insert(Uri uri, ContentValues initialValues) {
+ 		final int match = MATCHER.match(uri);
+@@ -1085,10 +1069,12 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 		File dir = new File(external, relativePath);
+ 		File file;
+ 		try {
+-			String base = external.getCanonicalPath() + "/";
+-			String download = new File(external, "Download").getCanonicalPath() + "/";
+-			String target = dir.getCanonicalPath() + "/";
+-			if (!(target.startsWith(base) || relativePath.startsWith("Download/") && target.startsWith(download)) || relativePath.contains("../")) {
++			/* one of the user's folders, e.g. Pictures/Screenshots */
++			if (dir.exists() && !dir.canWrite())
++				relativePath = relativePath.substring(0, relativePath.indexOf('/') + 1);
++			dir = new File(external, relativePath);
++			/* where the links to the user's folders lead is not seen here: saved_files.c, realpath() */
++			if (!(dir.getCanonicalPath() + "/").startsWith(external.getCanonicalPath() + "/") || relativePath.contains("../")) {
+ 				Log.w(TAG, "insert " + uri + ": " + relativePath + " is not in the app's storage, not written");
+ 				return null;
+ 			}
+@@ -1175,5 +1161,5 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 		return count;
+ 	}
+ 
+-	private static native String[] native_user_dirs();
++	private static native void native_update_links();
+ }
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 6c83c3c..7946748 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -243,7 +243,7 @@ public abstract class Context {
+ 		ATLLoadedApp primary_application = ATLLoadedApp.getPrimaryApplication();
+ 
+ 		ApplicationInfo application_info = primary_application.pkg.applicationInfo;
+-		application_info.dataDir = Environment.getExternalStorageDirectory().getAbsolutePath();
++		application_info.dataDir = Environment.getAppDataDirectory().getAbsolutePath();
+ 		application_info.deviceProtectedDataDir = application_info.dataDir + "/user_de";
+ 		application_info.nativeLibraryDir = android.atl.ATLPaths.app_lib_dir.getPath();
+ 		// like ActivityThread.handleBindApplication
+@@ -544,7 +544,8 @@ public abstract class Context {
+ 	/* the external directories are in the data directory, too; device-protected contexts have the same ones */
+ 	private File getSharedDataDirFile() {
+ 		ApplicationInfo info = getApplicationInfo();
+-		return info != null && info.dataDir != null ? new File(info.dataDir) : android.os.Environment.getExternalStorageDirectory();
++		return info != null && info.dataDir != null && !info.dataDir.equals(Environment.getAppDataDirectory().getAbsolutePath())
++		    ? new File(info.dataDir) : Environment.getExternalStorageDirectory();
+ 	}
+ 
+ 	public File getDataDir() {
+diff --git a/src/api-impl/android/os/Environment.java b/src/api-impl/android/os/Environment.java
+index 01983ed..4f908b9 100644
+--- a/src/api-impl/android/os/Environment.java
++++ b/src/api-impl/android/os/Environment.java
+@@ -282,7 +282,7 @@ public class Environment {
+ 	 * Return the user data directory.
+ 	 */
+ 	public static File getDataDirectory() {
+-		return getExternalStorageDirectory();
++		return getAppDataDirectory();
+ 	}
+ 
+ 	/**
+@@ -343,10 +343,29 @@ public class Environment {
+ 	 * @see #isExternalStorageRemovable()
+ 	 */
+ 	public static File getExternalStorageDirectory() {
+-		if (app_data_dir_file == null) {
+-			app_data_dir_file = new File(native_get_app_data_dir());
++		if (external_storage_dir_file == null) {
++			/* Android's own path if the launcher made it (a link to the app's data directory): apps compare paths
++			 * with it, and take a folder for hidden if there is a name with a dot at its start above it */
++			File emulated = new File("/storage/emulated/0");
++			File dir = getAppDataDirectory();
++			try {
++				if (emulated.getCanonicalPath().equals(dir.getCanonicalPath()))
++					dir = emulated;
++			} catch (java.io.IOException e) {
++			}
++			external_storage_dir_file = dir;
+ 		}
+ 
++		return external_storage_dir_file;
++	}
++
++	private static File external_storage_dir_file;
++
++	/** ATL: the app's data directory, which its external storage is in as well.
++	 * @hide */
++	public static File getAppDataDirectory() {
++		if (app_data_dir_file == null)
++			app_data_dir_file = new File(native_get_app_data_dir());
+ 		return app_data_dir_file;
+ 	}
+ 
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index fbcfbbe..8552d7f 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -468,7 +468,8 @@ EGLSurface bionic_eglCreatePbufferSurface(EGLDisplay display, EGLConfig config,
+ 	}
+ }
+ 
+-#define NUM_BUFFERS 3
++#define NUM_BUFFERS 6     /* at most */
++#define INITIAL_BUFFERS 3 /* the others are made when none comes back in time: take_buffer() */
+ #define CONSUMER_SLOTS 4
+ 
+ struct _ATLSurface {
+@@ -1054,6 +1055,27 @@ static EGLBoolean consumer_swap_buffers(ATLSurface *atl_surface)
+ 	return EGL_TRUE;
+ }
+ 
++/* A buffer to draw the next frame into, NULL if there is none. The buffers come back when GTK lets go of their textures,
++ * on the main thread, and it can keep more of them than the one on screen: the last frame, what a parent has recorded.
++ * An app that draws only when something changes would then draw into nothing and never show what changed (Tux Paint). So
++ * there are more buffers when needed. Only wait for a while: the main thread may be waiting for this one (GeckoView
++ * pausing its compositor). */
++static struct atl_surface_buffer *take_buffer(ATLSurface *atl_surface)
++{
++	struct atl_surface_buffer *buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 50000); // 50ms
++	for (int i = INITIAL_BUFFERS; i < NUM_BUFFERS && !buffer; i++) {
++		if (atl_surface->buffers[i].gl_framebuffer)
++			continue;
++		GLint previous_texture;
++		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
++		buffer = &atl_surface->buffers[i];
++		buffer->surface = atl_surface;
++		make_buffer(atl_surface, buffer);
++		glBindTexture(GL_TEXTURE_2D, previous_texture);
++	}
++	return buffer ? buffer : g_async_queue_timeout_pop(atl_surface->unused_buffers, 50000);
++}
++
+ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context)
+ {
+ 	if (getenv("ATL_DIRECT_EGL"))
+@@ -1082,7 +1104,7 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 		}
+ 
+ 		/* a consumer's window draws into one buffer, which eglSwapBuffers() copies into the consumer's buffers */
+-		for (int i = 0; i < (atl_surface->consumer ? 1 : NUM_BUFFERS); i++) {
++		for (int i = 0; i < (atl_surface->consumer ? 1 : INITIAL_BUFFERS); i++) {
+ 			atl_surface->buffers[i].surface = atl_surface;
+ 			make_buffer(atl_surface, &atl_surface->buffers[i]);
+ 			if (atl_surface->remote)
+@@ -1096,13 +1118,10 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 		if (atl_surface->remote)
+ 			ANativeWindow_remoteSetHandler(atl_surface->remote, remote_message, atl_surface);
+ 	}
+-	/* the buffers come back when GTK lets go of their textures, on the main thread; a thread drawing for an app
+-	 * whose main thread waits for it (GeckoView pausing its compositor) must not wait for that forever: like in
+-	 * eglSwapBuffers(), without a free buffer it draws into nothing until the next swap */
+ 	if (!atl_surface->back_buffer && atl_surface->remote)
+ 		atl_surface->back_buffer = remote_pop(atl_surface, atl_surface->unused_buffers, 100);
+ 	else if (!atl_surface->back_buffer)
+-		atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
++		atl_surface->back_buffer = take_buffer(atl_surface);
+ 	fit_back_buffer(atl_surface, native_window);
+ 	glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
+ 	return ret;
+@@ -1195,7 +1214,7 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 		atl_surface->back_buffer = NULL;
+ 		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, queue_texture, g_object_ref(atl_surface), NULL);
+ 	}
+-	atl_surface->back_buffer = g_async_queue_timeout_pop(atl_surface->unused_buffers, 100000); // 100ms
++	atl_surface->back_buffer = take_buffer(atl_surface);
+ 	fit_back_buffer(atl_surface, native_window);
+ 	if (atl_surface->back_buffer)
+ 		glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer->gl_framebuffer);
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 263f364..1f924f9 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -18,6 +18,7 @@
+ #include "back_button.h"
+ #include "libc_bio_path_overrides.h"
+ #include "navigation_bar.h"
++#include "saved_files.h"
+ #include "system_theme.h"
+ #include "zygote.h"
+ #include "apk_abi.h"
+@@ -247,27 +248,19 @@ static void shorten_data_path(const char *apk_classpath)
+ 	g_free(tor);
+ }
+ 
+-/* Android's public directories of the external storage are the user's folders on this system */
+-static void link_media_dirs(void)
++/* Download/ of the external storage is the user's folder, or the app's own one in it; the other public directories are
++ * in saved_files.c */
++static void link_download_dir(void)
+ {
+-	static const struct {
+-		const char *name;
+-		GUserDirectory dir;
+-	} dirs[] = {
+-		{"Movies", G_USER_DIRECTORY_VIDEOS},
+-		{"Music", G_USER_DIRECTORY_MUSIC},
+-		{"Download", G_USER_DIRECTORY_DOWNLOAD},
+-	};
+-	for (size_t i = 0; i < G_N_ELEMENTS(dirs); i++) {
+-		const char *target = g_get_user_special_dir(dirs[i].dir);
+-		if (!target || !strcmp(target, g_get_home_dir()))
+-			continue;
+-		char *link = g_strdup_printf("%s/%s", app_data_dir, dirs[i].name);
+-		if (g_file_test(target, G_FILE_TEST_IS_DIR) && !g_file_test(link, G_FILE_TEST_EXISTS) && symlink(target, link))
+-			fprintf(stderr, "can't link %s to %s (%s)\n", link, target, strerror(errno));
+-		g_free(link);
+-	}
++	const char *target = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
++	if (!target || !strcmp(target, g_get_home_dir()))
++		return;
++	char *link = g_strdup_printf("%s/Download", app_data_dir);
++	if (g_file_test(target, G_FILE_TEST_IS_DIR) && !g_file_test(link, G_FILE_TEST_EXISTS) && symlink(target, link))
++		fprintf(stderr, "can't link %s to %s (%s)\n", link, target, strerror(errno));
++	g_free(link);
+ }
++
+ char *get_app_data_dir()
+ {
+ 	return app_data_dir;
+@@ -816,7 +809,8 @@ static JNIEnv *start_runtime(char *apk_classpath, char *apk_name, struct jni_cal
+ 		fprintf(stderr, "can't create app data dir %s (%s)\n", app_data_dir, strerror(errno));
+ 		exit(1);
+ 	}
+-	link_media_dirs();
++	link_download_dir();
++	saved_files_init(app_data_dir);
+ 
+ 	// check for jars and apks  in './' (if running from builddir), or in system install path
+ 	api_impl_jar = find_jar_or_die(API_IMPL_JAR_PATH_LOCAL, REL_API_IMPL_JAR_INSTALL_PATH, dex_install_dir);
+diff --git a/src/main-executable/saved_files.c b/src/main-executable/saved_files.c
+new file mode 100644
+index 0000000..0d919af
+--- /dev/null
++++ b/src/main-executable/saved_files.c
+@@ -0,0 +1,544 @@
++/* What an app saves in Music/, Pictures/, Movies/, ... of the shared storage goes to a folder of its own that the user
++ * sees (ATL_SAVE_DIR, in Downloads), and the user's own files in these directories stay as they are.
++ *
++ * In the app's external storage such a directory is a real one that holds links: to everything in the user's folder and
++ * to everything the app saved before. An app that lists or reads it needs nothing more. Only what makes, renames or
++ * deletes an entry in it is caught here, and realpath(), which would tell the app where the links lead: the functions of
++ * glibc with the same names, which this program, as the first one in the search order, replaces for all libraries in it. */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#undef _FORTIFY_SOURCE
++#undef _FILE_OFFSET_BITS
++#include <dirent.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <glib.h>
++
++#include "saved_files.h"
++
++#define REAL(function) \
++	static typeof(&function) real; \
++	if (!real) \
++		real = (typeof(&function))dlsym(RTLD_NEXT, #function)
++
++/* Environment.STANDARD_DIRECTORIES without Download, which is a folder of the user's already */
++static struct {
++	const char *name;
++	int user_dir; // GUserDirectory, or -1
++	dev_t dev;
++	ino_t ino;
++} dirs[] = {
++	{"Pictures", G_USER_DIRECTORY_PICTURES},
++	{"Music", G_USER_DIRECTORY_MUSIC},
++	{"Movies", G_USER_DIRECTORY_VIDEOS},
++	{"Documents", G_USER_DIRECTORY_DOCUMENTS},
++	{"DCIM", -1},
++	{"Recordings", -1},
++	{"Podcasts", -1},
++	{"Audiobooks", -1},
++	{"Ringtones", -1},
++	{"Alarms", -1},
++	{"Notifications", -1},
++};
++static const char *save_dir; // NULL: nothing is caught
++
++/* folders and what the app knows them as, for realpath() */
++#define STORAGE "/storage/emulated/0"
++static struct {
++	char *real;
++	char *shown;
++} shown_as[2 * G_N_ELEMENTS(dirs) + 2];
++static int shown_count;
++
++/* the user's folder; NULL if there is none of its own */
++static const char *user_folder(int i)
++{
++	const char *dir = dirs[i].user_dir < 0 ? NULL : g_get_user_special_dir(dirs[i].user_dir);
++	return dir && strcmp(dir, g_get_home_dir()) ? dir : NULL;
++}
++
++/* link every entry of `folder` in `dir_fd`; what has the same name there stays */
++static void link_entries(int dir_fd, const char *folder)
++{
++	DIR *entries = opendir(folder);
++	if (!entries)
++		return;
++	for (struct dirent *entry; (entry = readdir(entries));) {
++		if (entry->d_name[0] == '.' && strcmp(entry->d_name, ".nomedia"))
++			continue;
++		char *target = g_strdup_printf("%s/%s", folder, entry->d_name);
++		if (symlinkat(target, dir_fd, entry->d_name) && errno != EEXIST)
++			fprintf(stderr, "can't link %s (%s)\n", target, strerror(errno));
++		g_free(target);
++	}
++	closedir(entries);
++}
++
++static bool readable(const char *folder)
++{
++	/* opendir(), since access() only asks for the file's mode and not for what the app is allowed (Landlock) */
++	DIR *dir = opendir(folder);
++	if (dir)
++		closedir(dir);
++	return dir;
++}
++
++/* remove the links whose file is gone, or in a folder that the app may not read (any more) */
++static void drop_stale_links(int dir_fd)
++{
++	DIR *entries = fdopendir(dup(dir_fd));
++	if (!entries)
++		return;
++	char target[PATH_MAX], *last = NULL;
++	bool last_readable = false;
++	for (struct dirent *entry; (entry = readdir(entries));) {
++		ssize_t len = readlinkat(dir_fd, entry->d_name, target, sizeof(target) - 1);
++		if (len <= 0)
++			continue;
++		target[len] = '\0';
++		char *folder = g_path_get_dirname(target);
++		if (g_strcmp0(folder, last)) {
++			last_readable = readable(folder);
++			g_free(last);
++			last = g_strdup(folder);
++		}
++		g_free(folder);
++		if (!last_readable || faccessat(dir_fd, entry->d_name, F_OK, 0))
++			unlinkat(dir_fd, entry->d_name, 0);
++	}
++	g_free(last);
++	rewinddir(entries); // the position belongs to dir_fd as well
++	closedir(entries);
++}
++
++/* the state of a folder: changes with every entry made or removed in it */
++static char *folder_state(const char *folder)
++{
++	struct stat st;
++	DIR *dir = folder ? opendir(folder) : NULL;
++	if (!dir || fstat(dirfd(dir), &st))
++		st = (struct stat){0};
++	if (dir)
++		closedir(dir);
++	return g_strdup_printf("%s %lld.%09ld\n", st.st_ino ? folder : "", (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
++}
++#define NOTHING " 0.000000000\n 0.000000000\n"
++
++void saved_files_update(const char *app_data_dir)
++{
++	for (int i = 0; i < G_N_ELEMENTS(dirs); i++) {
++		const char *user = user_folder(i);
++		char *path = g_strdup_printf("%s/%s", app_data_dir, dirs[i].name);
++		char *own = save_dir ? g_strdup_printf("%s/%s", save_dir, dirs[i].name) : NULL;
++		char *stamp = g_strdup_printf("%s/.%s.links", app_data_dir, dirs[i].name);
++		char *user_state = folder_state(user), *own_state = folder_state(own), *before = NULL;
++		char *state = g_strconcat(user_state, own_state, NULL);
++		struct stat st;
++		if (!lstat(path, &st) && S_ISLNK(st.st_mode)) // of an older version: one link to the user's folder
++			unlink(path);
++		if ((user || own) && (!mkdir(path, 0777) || errno == EEXIST)) {
++			int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++			if (fd >= 0 && !fstat(fd, &st)) {
++				dirs[i].dev = st.st_dev;
++				dirs[i].ino = st.st_ino;
++				g_file_get_contents(stamp, &before, NULL, NULL);
++				if (strcmp(before ? before : NOTHING, state)) {
++					drop_stale_links(fd);
++					if (user)
++						link_entries(fd, user);
++					if (own)
++						link_entries(fd, own);
++					g_file_set_contents(stamp, state, -1, NULL);
++				}
++			}
++			if (fd >= 0)
++				close(fd);
++		}
++		g_free(before);
++		g_free(state);
++		g_free(user_state);
++		g_free(own_state);
++		g_free(stamp);
++		g_free(own);
++		g_free(path);
++	}
++}
++
++static void show_as(char *real, const char *name)
++{
++	if (!real)
++		return;
++	shown_as[shown_count].real = real;
++	shown_as[shown_count++].shown = g_strconcat(STORAGE, name[0] ? "/" : "", name, NULL);
++}
++
++/* Apps compare the real paths of a file and of the folder it should be in (FileProvider refuses to share it otherwise),
++ * and take a folder for hidden if there is a dot in its real path (the galleries of Simple Mobile Tools and Fossify) */
++static void init_shown_paths(const char *app_data_dir)
++{
++	struct stat storage, st;
++	if (stat(STORAGE, &storage) || stat(app_data_dir, &st) || storage.st_dev != st.st_dev || storage.st_ino != st.st_ino)
++		return;
++	/* all are resolved before the first show_as(), since realpath() is the one below */
++	const char *download = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
++	char *save = save_dir ? realpath(save_dir, NULL) : NULL; // not there yet if the app has all of Downloads
++	char *save_parent = save_dir && !save ? g_path_get_dirname(save_dir) : NULL;
++	char *resolved_parent = save_parent ? realpath(save_parent, NULL) : NULL;
++	if (resolved_parent) {
++		char *name = g_path_get_basename(save_dir);
++		save = g_strdup_printf("%s/%s", resolved_parent, name);
++		g_free(name);
++	}
++	char *app = realpath(app_data_dir, NULL), *users[G_N_ELEMENTS(dirs)] = {0};
++	for (int i = 0; i < G_N_ELEMENTS(dirs); i++)
++		users[i] = user_folder(i) ? realpath(user_folder(i), NULL) : NULL;
++	char *downloads = download && strcmp(download, g_get_home_dir()) ? realpath(download, NULL) : NULL;
++	/* the first one that fits is taken: what the app saved is in Downloads as well */
++	for (int i = 0; save && i < G_N_ELEMENTS(dirs); i++)
++		show_as(g_strdup_printf("%s/%s", save, dirs[i].name), dirs[i].name);
++	for (int i = 0; i < G_N_ELEMENTS(dirs); i++)
++		show_as(users[i], dirs[i].name);
++	show_as(downloads, "Download");
++	show_as(app, "");
++	free(save);
++	free(resolved_parent);
++	g_free(save_parent);
++}
++
++void saved_files_init(const char *app_data_dir)
++{
++	const char *dir = getenv("ATL_SAVE_DIR");
++	if (dir && dir[0] == '/')
++		save_dir = g_strdup(dir);
++	saved_files_update(app_data_dir);
++	init_shown_paths(app_data_dir);
++}
++
++/* where the entry `path` of one of the directories belongs: false if it is something else */
++static bool own_path(const char *path, char own[PATH_MAX])
++{
++	if (!save_dir || !path)
++		return false;
++	size_t end = strlen(path);
++	while (end > 1 && path[end - 1] == '/')
++		end--;
++	size_t name = end;
++	while (name && path[name - 1] != '/')
++		name--;
++	size_t parent_end = name;
++	while (parent_end && path[parent_end - 1] == '/')
++		parent_end--;
++	size_t parent = parent_end;
++	while (parent && path[parent - 1] != '/')
++		parent--;
++	if (name == end || parent == parent_end || parent_end >= PATH_MAX || (end - name <= 2 && path[name] == '.'))
++		return false;
++	for (int i = 0; i < G_N_ELEMENTS(dirs); i++) {
++		if (strlen(dirs[i].name) != parent_end - parent || strncmp(dirs[i].name, path + parent, parent_end - parent))
++			continue;
++		char dir[PATH_MAX];
++		struct stat st;
++		memcpy(dir, path, parent_end);
++		dir[parent_end] = '\0';
++		if (!dirs[i].ino || stat(dir, &st) || st.st_dev != dirs[i].dev || st.st_ino != dirs[i].ino)
++			return false;
++		return snprintf(own, PATH_MAX, "%s/%s/%.*s", save_dir, dirs[i].name, (int)(end - name), path + name) < PATH_MAX;
++	}
++	return false;
++}
++
++static void make_parent(const char *own)
++{
++	char *parent = g_path_get_dirname(own);
++	g_mkdir_with_parents(parent, 0755);
++	g_free(parent);
++}
++
++/* is `path` (one of own_path()'s) a link, and does it lead to what the app saved? */
++static bool is_link(const char *path, const char *own, bool *ours)
++{
++	char target[PATH_MAX];
++	ssize_t len = readlink(path, target, sizeof(target) - 1);
++	if (len < 0)
++		return false;
++	target[len] = '\0';
++	*ours = !strcmp(target, own);
++	return true;
++}
++
++/* before a file is made: a link to where it belongs, if nothing is there. The kernel makes the file at its end */
++static void link_new(const char *path)
++{
++	char own[PATH_MAX];
++	struct stat st;
++	int error = errno;
++	if (own_path(path, own) && lstat(path, &st) && errno == ENOENT) {
++		make_parent(own);
++		symlink(own, path);
++	}
++	errno = error;
++}
++
++static int open_file(int (*real_open)(const char *, int, ...), const char *path, int flags, mode_t mode)
++{
++	char own[PATH_MAX];
++	struct stat st;
++	if (!(flags & O_CREAT))
++		return real_open(path, flags, mode);
++	if (!(flags & O_EXCL)) {
++		link_new(path);
++		return real_open(path, flags, mode);
++	}
++	/* O_EXCL doesn't follow links */
++	if (!own_path(path, own) || !lstat(path, &st))
++		return real_open(path, flags, mode);
++	make_parent(own);
++	int fd = real_open(own, flags, mode);
++	int error = errno;
++	if (fd >= 0 || errno == EEXIST)
++		symlink(own, path);
++	errno = error;
++	return fd;
++}
++
++#define MODE_ARGUMENT \
++	mode_t mode = 0; \
++	if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) { \
++		va_list args; \
++		va_start(args, flags); \
++		mode = va_arg(args, mode_t); \
++		va_end(args); \
++	}
++
++int open(const char *path, int flags, ...)
++{
++	REAL(open);
++	MODE_ARGUMENT
++	return open_file(real, path, flags, mode);
++}
++
++int open64(const char *path, int flags, ...)
++{
++	REAL(open64);
++	MODE_ARGUMENT
++	return open_file(real, path, flags, mode);
++}
++
++int openat(int dir_fd, const char *path, int flags, ...)
++{
++	REAL(openat);
++	MODE_ARGUMENT
++	if ((flags & O_CREAT) && (dir_fd == AT_FDCWD || path[0] == '/'))
++		return open64(path, flags, mode);
++	return real(dir_fd, path, flags, mode);
++}
++
++int openat64(int dir_fd, const char *path, int flags, ...)
++{
++	MODE_ARGUMENT
++	return openat(dir_fd, path, flags, mode);
++}
++
++int creat(const char *path, mode_t mode)
++{
++	return open64(path, O_CREAT | O_WRONLY | O_TRUNC, mode);
++}
++
++int creat64(const char *path, mode_t mode)
++{
++	return creat(path, mode);
++}
++
++FILE *fopen(const char *path, const char *mode)
++{
++	REAL(fopen);
++	if (mode[0] != 'r')
++		link_new(path);
++	return real(path, mode);
++}
++
++FILE *fopen64(const char *path, const char *mode)
++{
++	return fopen(path, mode);
++}
++
++int mkdir(const char *path, mode_t mode)
++{
++	REAL(mkdir);
++	char own[PATH_MAX];
++	struct stat st;
++	if (!own_path(path, own) || !lstat(path, &st))
++		return real(path, mode);
++	make_parent(own);
++	int ret = real(own, mode);
++	int error = errno;
++	if (!ret || errno == EEXIST) {
++		/* readlink() and symlink() refuse the slash that mkdir() allows at the end */
++		char *link = g_strdup(path);
++		for (size_t len = strlen(link); len > 1 && link[len - 1] == '/';)
++			link[--len] = '\0';
++		symlink(own, link);
++		g_free(link);
++	}
++	errno = error;
++	return ret;
++}
++
++/* the link of something that is gone, and the folder it was in if that is empty now */
++static void unlink_quietly(const char *path, const char *own)
++{
++	int error = errno;
++	char *folder = g_path_get_dirname(own);
++	unlinkat(AT_FDCWD, path, 0);
++	unlinkat(AT_FDCWD, folder, AT_REMOVEDIR);
++	g_free(folder);
++	errno = error;
++}
++
++/* delete what a link leads to, and the link. Only the app's own: the user's files are for reading */
++static int delete_entry(int (*real)(const char *), const char *path)
++{
++	char own[PATH_MAX];
++	bool ours;
++	if (!own_path(path, own) || !is_link(path, own, &ours))
++		return real(path);
++	if (!ours) {
++		errno = EROFS;
++		return -1;
++	}
++	int ret = real(own);
++	if (ret && errno != ENOENT)
++		return ret;
++	unlink_quietly(path, own);
++	return 0;
++}
++
++int unlink(const char *path)
++{
++	REAL(unlink);
++	return delete_entry(real, path);
++}
++
++int rmdir(const char *path)
++{
++	REAL(rmdir);
++	return delete_entry(real, path);
++}
++
++int remove(const char *path)
++{
++	REAL(remove);
++	return delete_entry(real, path);
++}
++
++static bool copy_file(const char *from, const char *to)
++{
++	struct stat st;
++	char *buffer = NULL;
++	ssize_t len = -1;
++	int in = open(from, O_RDONLY | O_CLOEXEC | O_NOFOLLOW), out = -1;
++	if (in >= 0 && !fstat(in, &st) && S_ISREG(st.st_mode))
++		out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 0777);
++	if (out >= 0) {
++		const size_t size = 1 << 16;
++		buffer = g_malloc(size);
++		while ((len = read(in, buffer, size)) > 0) {
++			for (ssize_t done = 0, n; done < len; done += n) {
++				if ((n = write(out, buffer + done, len - done)) < 0) {
++					len = -1;
++					break;
++				}
++			}
++			if (len < 0)
++				break;
++		}
++		if (close(out))
++			len = -1;
++	}
++	if (in >= 0)
++		close(in);
++	g_free(buffer);
++	return len == 0;
++}
++
++int rename(const char *from, const char *to)
++{
++	REAL(rename);
++	char own_from[PATH_MAX], own_to[PATH_MAX];
++	struct stat st;
++	bool from_link = false, to_link = false, from_ours = false, to_ours = false;
++	bool to_dir = own_path(to, own_to);
++	if (own_path(from, own_from))
++		from_link = is_link(from, own_from, &from_ours);
++	if (to_dir)
++		to_link = is_link(to, own_to, &to_ours);
++	if (!from_link && !to_dir)
++		return real(from, to);
++	if ((from_link && !from_ours) || (to_link && !to_ours)) { // a file of the user's
++		errno = EROFS;
++		return -1;
++	}
++	if (to_dir && !to_link && !lstat(to, &st)) // from before there were links
++		return real(from, to);
++	if (to_dir)
++		make_parent(own_to);
++	if (from_link || !to_dir) { // the app saved it: move the file, then the link
++		const char *target = to_dir ? own_to : to;
++		if (real(own_from, target)) {
++			if (errno != EXDEV)
++				return -1;
++			if (!copy_file(own_from, target)) {
++				errno = EXDEV;
++				return -1;
++			}
++			unlinkat(AT_FDCWD, own_from, 0);
++		}
++		unlink_quietly(from, own_from);
++	} else if (real(from, own_to)) { // from the app's private files, which are elsewhere for the kernel
++		if (errno != EXDEV)
++			return -1;
++		if (!copy_file(from, own_to)) {
++			errno = EXDEV; // a folder: the app copies it, as Android's answer is for two file systems
++			return -1;
++		}
++		unlinkat(AT_FDCWD, from, 0);
++	}
++	if (to_dir && !to_link)
++		symlink(own_to, to);
++	return 0;
++}
++
++char *realpath(const char *path, char *resolved)
++{
++	REAL(realpath);
++	char *result = real(path, resolved);
++	for (int i = 0; result && i < shown_count; i++) {
++		size_t len = strlen(shown_as[i].real);
++		if (strncmp(result, shown_as[i].real, len) || (result[len] && result[len] != '/'))
++			continue;
++		size_t shown_len = strlen(shown_as[i].shown), rest = strlen(result + len);
++		if (shown_len + rest >= PATH_MAX)
++			break;
++		if (!resolved && shown_len > len) { // the caller frees it
++			char *larger = realloc(result, shown_len + rest + 1);
++			if (!larger)
++				break;
++			result = larger;
++		}
++		memmove(result + shown_len, result + len, rest + 1);
++		memcpy(result, shown_as[i].shown, shown_len);
++		break;
++	}
++	return result;
++}
+diff --git a/src/main-executable/saved_files.h b/src/main-executable/saved_files.h
+new file mode 100644
+index 0000000..a959f3c
+--- /dev/null
++++ b/src/main-executable/saved_files.h
+@@ -0,0 +1,9 @@
++#ifndef SAVED_FILES_H
++#define SAVED_FILES_H
++
++/* make Music/, Pictures/, ... of the app's external storage; before the app runs */
++void saved_files_init(const char *app_data_dir);
++/* bring their links up to date with the user's folders */
++void saved_files_update(const char *app_data_dir);
++
++#endif
+diff --git a/tests/saved_files_test.c b/tests/saved_files_test.c
+new file mode 100644
+index 0000000..88d15af
+--- /dev/null
++++ b/tests/saved_files_test.c
+@@ -0,0 +1,9 @@
++/* loads saved_files.c into the test's Python, as android-translation-layer has it for its libraries */
++#include <stdlib.h>
++
++#include "../src/main-executable/saved_files.h"
++
++__attribute__((constructor)) static void init(void)
++{
++	saved_files_init(getenv("TEST_APP_DIR"));
++}
+diff --git a/tests/saved_files_test.py b/tests/saved_files_test.py
+new file mode 100644
+index 0000000..863e759
+--- /dev/null
++++ b/tests/saved_files_test.py
+@@ -0,0 +1,72 @@
++#!/usr/bin/env python3
++"""What an app saves in Music/, Pictures/, ... goes to its own folder, and the user's files stay (saved_files.c)."""
++import os
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++APP = r'''
++import errno, os
++def fails(function, *args):
++    try:
++        function(*args)
++    except OSError as e:
++        return errno.errorcode[e.errno]
++assert sorted(os.listdir("Music")) == ["Album", "song.mp3"]
++assert open("Music/song.mp3").read() == "song"
++# the user's files are for reading
++assert fails(os.unlink, "Music/song.mp3") == "EROFS"
++assert fails(os.rename, "Music/song.mp3", "Music/other") == "EROFS"
++assert fails(os.mkdir, "Music/Album") == "EEXIST"
++# new files and folders
++open("Music/recording", "w").write("sound")
++assert fails(os.rename, "Music/recording", "Music/song.mp3") == "EROFS"
++new = os.O_CREAT | os.O_EXCL | os.O_WRONLY
++os.close(os.open("Music/new", new))
++assert fails(os.open, "Music/new", new) == "EEXIST"
++os.mkdir("Pictures/Shots/")
++open("Pictures/Shots/1.png", "w").write("1")
++open("private", "w").write("moved")
++os.rename("private", "Documents/moved")
++os.rename("Music/recording", "Music/renamed")
++os.rename("Music/new", "back")
++assert not os.path.islink("back")
++assert sorted(os.listdir("Music")) == ["Album", "renamed", "song.mp3"]
++'''
++DELETE = '''
++import os
++os.unlink("Music/renamed"); os.unlink("Documents/moved"); os.unlink("Pictures/Shots/1.png"); os.rmdir("Pictures/Shots")
++assert not os.listdir("Pictures")
++'''
++
++
++def main(library: str) -> None:
++    with tempfile.TemporaryDirectory() as tmp:
++        home, app = Path(tmp, "home"), Path(tmp, "app")
++        for folder in (home / ".config", home / "Music/Album", home / "Pictures", home / "Documents", home / "Downloads", app):
++            folder.mkdir(parents=True)
++        (home / "Music/song.mp3").write_text("song")
++        (home / ".config/user-dirs.dirs").write_text("".join(
++            f'XDG_{name}_DIR="$HOME/{folder}"\n' for name, folder in
++            (("MUSIC", "Music"), ("PICTURES", "Pictures"), ("DOCUMENTS", "Documents"), ("DOWNLOAD", "Downloads"))))
++        saved = home / "Downloads/App"
++        env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"), "TEST_APP_DIR": str(app),
++               "ATL_SAVE_DIR": str(saved), "LD_PRELOAD": library}
++
++        def run(script: str) -> None:
++            subprocess.run([sys.executable, "-c", script], cwd=app, env=env, check=True)
++
++        run(APP)
++        files = {str(p.relative_to(saved)): p.read_text() for p in saved.rglob("*") if p.is_file()}
++        assert files == {"Music/renamed": "sound", "Pictures/Shots/1.png": "1", "Documents/moved": "moved"}, files
++        run(DELETE)
++        assert not list(saved.rglob("*"))
++        assert (home / "Music/song.mp3").read_text() == "song"
++        # what the user changes shows at the next start
++        (home / "Music/song.mp3").rename(home / "Music/new name.mp3")
++        run('import os; assert sorted(os.listdir("Music")) == ["Album", "new name.mp3"]')
++
++
++if __name__ == "__main__":
++    main(sys.argv[1])

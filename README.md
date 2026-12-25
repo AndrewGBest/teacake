@@ -121,7 +121,9 @@ area of its own that the Linux kernel guards (Landlock and seccomp):
 - It cannot read the data of other apps, or your home folder.
 - Pictures, Videos, Music and Documents are open to it (read only), and
   Downloads, only if its manifest names Android's permission for them. An app
-  without it gets a folder of its own in Downloads.
+  without it gets a folder of its own in Downloads. What an app saves in Music,
+  Pictures, Movies or Documents goes to that folder too, so apps never change
+  your files there.
 - It is offline unless its manifest asks for the internet.
 - For the webcam and the location the desktop asks you first, for the
   microphone the app's window does, when the app wants to record.
