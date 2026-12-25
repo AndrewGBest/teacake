@@ -1,0 +1,98 @@
+From b979bd13cb12962f049513dee8c52f3130c378e0 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 21:10:04 +0000
+Subject: [PATCH] Give ARM code in processes forked from the app's zygote
+ Android's root folder too
+
+Chromium's page processes looked for the fonts in "/fonts" and ended without one: ANDROID_ROOT and HOME were only set
+for the code of the app's first process.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/main-executable/bridge_environ.c | 25 +++++++++++++++++++++++++
+ src/main-executable/main.c           | 20 --------------------
+ 2 files changed, 25 insertions(+), 20 deletions(-)
+
+diff --git a/src/main-executable/bridge_environ.c b/src/main-executable/bridge_environ.c
+index 89b292a..aacaf52 100644
+--- a/src/main-executable/bridge_environ.c
++++ b/src/main-executable/bridge_environ.c
+@@ -18,6 +18,10 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include <glib.h>
++#include <jni.h>
++
++#include "../api-impl-jni/util.h"
+ #include "bridge_environ.h"
+ 
+ #define BRIDGED_LIBC "/arm64/libc.so"
+@@ -65,6 +69,25 @@ static uintptr_t environ_symbol(const char *path)
+ 	return value;
+ }
+ 
++static void bridge_setenv(const char *name, const char *value);
++
++/* What the bridged code finds as bionic_getenv() tells it native code of this processor; the host's libraries (ART
++ * looks for its files in ANDROID_ROOT) do not. Chromium's page processes look for the fonts in ANDROID_ROOT. */
++static void set_android_environ(void)
++{
++	bridge_setenv("ANDROID_ROOT", "/system");
++	/* Android sets no HOME, and code looks up its user instead, which bionic only knows below 1080 and as an app's */
++	uid_t uid = getuid();
++	if (uid < 1080 || (uid >= 10000 && uid < 20000)) {
++		bridge_setenv("HOME", NULL);
++	} else {
++		// a folder it can write: Kodi keeps its files there, as it replaces only a HOME that is not set
++		char *data_dir = get_app_data_dir();
++		bridge_setenv("HOME", data_dir);
++		g_free(data_dir);
++	}
++}
++
+ void bridge_environ_init(void)
+ {
+ 	FILE *maps = fopen("/proc/self/maps", "re");
+@@ -89,6 +112,8 @@ void bridge_environ_init(void)
+ 		break;
+ 	}
+ 	fclose(maps);
++	if (bridged_environ)
++		set_android_environ();
+ }
+ 
+ /* value NULL: remove the variable. What is replaced is not freed: the bridged code may still read it. */
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 5da60ed..340b700 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -913,27 +913,7 @@ static void init_native_bridge(JNIEnv *env)
+ 	const char *instruction_set = pre_initialize_native_bridge();
+ 	if (!instruction_set)
+ 		return;
+-	/* The bridged code's C library takes the environment as it is now. It finds there what bionic_getenv() tells
+-	 * native code of this processor; the host's libraries (ART looks for its files in ANDROID_ROOT) do not. */
+-	char *home = g_strdup(g_getenv("HOME"));
+-	/* Android sets no HOME, and code looks up its user instead, which bionic only knows below 1080 and as an app's */
+-	uid_t uid = getuid();
+-	if (uid < 1080 || (uid >= 10000 && uid < 20000)) {
+-		g_unsetenv("HOME");
+-	} else {
+-		// a folder it can write: Kodi keeps its files there, as it replaces only a HOME that is not set
+-		char *data_dir = get_app_data_dir();
+-		g_setenv("HOME", data_dir, TRUE);
+-		g_free(data_dir);
+-	}
+-	g_setenv("ANDROID_ROOT", "/system", TRUE);
+ 	bool ok = InitializeNativeBridge(env, instruction_set);
+-	g_unsetenv("ANDROID_ROOT");
+-	if (home)
+-		g_setenv("HOME", home, TRUE);
+-	else
+-		g_unsetenv("HOME");
+-	g_free(home);
+ 	if (ok)
+ 		bridge_environ_init();
+ 	else

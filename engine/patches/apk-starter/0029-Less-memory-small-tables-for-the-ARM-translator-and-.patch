@@ -1,0 +1,167 @@
+From 8a3f62e96213a9283415df3efa5201ed7d0d24db Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 21:12:32 +0000
+Subject: [PATCH] Less memory: small tables for the ARM translator, and no
+ Vulkan for GTK where it draws with OpenGL
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ build-aux/digitalis/table_memory.py | 33 +++++++++++++++++++++++++++++
+ io.github.Jimbambuli.ApkStarter.yml |  3 +++
+ src/apk_starter/cli.py              |  3 ++-
+ src/apk_starter/launch.py           | 13 +++++++++---
+ tests/test_launch.py                | 16 +++++++++++++-
+ 5 files changed, 63 insertions(+), 5 deletions(-)
+ create mode 100644 build-aux/digitalis/table_memory.py
+
+diff --git a/build-aux/digitalis/table_memory.py b/build-aux/digitalis/table_memory.py
+new file mode 100644
+index 0000000..05a4eec
+--- /dev/null
++++ b/build-aux/digitalis/table_memory.py
+@@ -0,0 +1,33 @@
++#!/usr/bin/env python3
++"""table_memory.py libberberis_arm64.so: makes the tables of Digitalis' translation cache start small, in place.
++
++TableOfTables (runtime_primitives/table_of_tables.h) fills two memory files of kMemfdRegionSize with the default entry
++when a process starts and maps its tables onto them piece by piece. Digitalis raised that size from 16 to 64 MB to
++save mappings, so every process with ARM code held 128 MB, and took the time to write them, before it ran anything.
++Here the size is 2 MB: 4 MB in all, for 32 mappings per 16 MB of ARM code instead of one. A big browser stays below
++two thousand of them; the kernel allows 65530."""
++import sys
++
++OLD, NEW = (1 << 26).to_bytes(4, "little"), (1 << 21).to_bytes(4, "little")
++MAIN = (1 << 27).to_bytes(4, "little")
++MOV_ESI, MOV_EDX, CALL = b"\xbe", b"\xba", b"\xe8"
++PLACES = [  # (code around the size, how often it is there)
++    (MOV_ESI + OLD + MOV_EDX, OLD, b"", 2),  # CreateMemfdBackedMapOrDie(fd, kChildTableBytes, size)
++    (MOV_ESI + MAIN + MOV_EDX, OLD, b"", 1),  # CreateMemfdBackedMapOrDie(fd, kTableSize * sizeof(T*), size)
++    (MOV_ESI, OLD, CALL, 1),  # CreateAndFillMemfd("child", size, value)
++    (MOV_ESI, OLD, b"\x48\x89\xc2" + CALL, 1),  # CreateAndFillMemfd("main", size, table)
++]
++
++
++def main(path: str) -> None:
++    data = open(path, "rb").read()
++    for before, size, after, count in PLACES:
++        found = data.count(before + size + after)
++        if found != count:
++            raise SystemExit(f"{path}: {found} places instead of {count}; has Digitalis changed?")
++        data = data.replace(before + size + after, before + NEW + after)
++    with open(path, "r+b") as file:
++        file.write(data)
++
++
++main(sys.argv[1])
+diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
+index ae6100e..4d1e7f4 100644
+--- a/io.github.Jimbambuli.ApkStarter.yml
++++ b/io.github.Jimbambuli.ApkStarter.yml
+@@ -296,6 +296,7 @@ modules:
+       - rm /app/lib/digitalis/system/lib64/arm64/libneuralnetworks.so /app/lib/digitalis/system/lib64/libberberis_proxy_libneuralnetworks.so
+       - rm /app/lib/digitalis/system/lib64/arm64/libwebviewchromium_plat_support.so /app/lib/digitalis/system/lib64/libberberis_proxy_libwebviewchromium_plat_support.so
+       - python3 vdso_versions.py /app/lib/digitalis/system/lib64/arm64/libnative_bridge_vdso.so  # for programs written in Go
++      - python3 table_memory.py /app/lib/digitalis/system/lib64/libberberis_arm64.so  # 4 MB per process instead of 128
+       - cp LICENSE NOTICE BUILD-INFO README.md /app/share/licenses/digitalis/
+       - cp -r NOTICES /app/share/licenses/digitalis/
+     sources:
+@@ -304,6 +305,8 @@ modules:
+         sha256: 7dbdc00bbc072df817503bb8cb77a1ed4ebb812c3fdc6d4283f8c7383c1652c0
+       - type: file
+         path: build-aux/digitalis/vdso_versions.py
++      - type: file
++        path: build-aux/digitalis/table_memory.py
+ 
+   - name: android_translation_layer
+     buildsystem: meson
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index 57827ba..5ae48ed 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -22,7 +22,7 @@ from .errors import ApkError, NoMenuEntry, SignatureConflict, StarterError, Usag
+ from .i18n import _
+ from . import alarms, androidroot, confine, dexopt, diag, i18n, isolation, shaders, splits
+ from .permissions import FILES, MICROPHONE, denied_permissions, is_open
+-from .launch import (DEFAULT_SIZE, build_command, build_env, cached_apk_info, parse_size, prepare_apk,
++from .launch import (DEFAULT_SIZE, build_command, build_env, cached_apk_info, choose_graphics, parse_size, prepare_apk,
+                      remember_size, remembered_size, sdk_for)
+ from .paths import PROFILE_RE, Paths, apply_profile
+ from .settings import load_settings, save_settings
+@@ -531,6 +531,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
+     if isinstance(env, MutableMapping):
+         apply_profile(env)
+         i18n.follow_desktop(env)
++        choose_graphics(env)
+     i18n.setup(Paths.from_env(env).prefix)
+     try:
+         return _main(argv, env)
+diff --git a/src/apk_starter/launch.py b/src/apk_starter/launch.py
+index b3366a5..6744388 100644
+--- a/src/apk_starter/launch.py
++++ b/src/apk_starter/launch.py
+@@ -4,7 +4,7 @@ import hashlib
+ import json
+ import os
+ import re
+-from collections.abc import Callable, Mapping
++from collections.abc import Callable, Mapping, MutableMapping
+ from pathlib import Path
+ 
+ from . import microg, permissions
+@@ -106,6 +106,14 @@ def opengl_is_better(dev: Path = Path("/dev")) -> bool:
+     return software_graphics(dev) or (dev / "nvidiactl").exists()
+ 
+ 
++def choose_graphics(env: MutableMapping[str, str], dev: Path = Path("/dev")) -> None:
++    """For GTK in the Starter's windows and in the apps. Without its Vulkan, which GTK otherwise starts beside OpenGL,
++    a small app takes 210 MB instead of 240 to 300 and half the processor time to start (RTX 2080 Ti)."""
++    if "GSK_RENDERER" not in env and opengl_is_better(dev):
++        env["GSK_RENDERER"] = "gl"
++        env.setdefault("GDK_DISABLE", "vulkan")
++
++
+ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]:
+     env = dict(base)
+     data = paths.data(pkg)
+@@ -138,8 +146,7 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]
+     env.pop("ATL_APP_ICON", None)
+     if paths.icon(pkg).is_file():
+         env["ATL_APP_ICON"] = str(paths.icon(pkg))     # for ATL's title bar; ATL cannot draw adaptive icons
+-    if "GSK_RENDERER" not in env and opengl_is_better():
+-        env["GSK_RENDERER"] = "gl"
++    choose_graphics(env)
+     # programs that only Android has (getprop); the desktop's own come first
+     env["PATH"] = f"{base.get('PATH', '/app/bin:/usr/bin')}:/system/bin"
+     art = f"{paths.prefix}/lib/art"
+diff --git a/tests/test_launch.py b/tests/test_launch.py
+index 56c9fed..b9484cc 100644
+--- a/tests/test_launch.py
++++ b/tests/test_launch.py
+@@ -5,7 +5,7 @@ import pytest
+ from apk_starter.apkinfo import ApkInfo
+ from apk_starter.errors import UsageError
+ from apk_starter.settings import Settings, save_settings
+-from apk_starter.launch import (build_command, build_env, opengl_is_better, parse_size, prepare_apk,
++from apk_starter.launch import (build_command, build_env, choose_graphics, opengl_is_better, parse_size, prepare_apk,
+                                 remember_size, remembered_size, sdk_for)
+ from apk_starter.paths import Paths
+ 
+@@ -105,3 +105,17 @@ def test_opengl_without_a_card_and_on_nvidia(tmp_path):
+     assert not opengl_is_better(tmp_path)
+     (tmp_path / "nvidiactl").touch()
+     assert opengl_is_better(tmp_path)
++
++
++def test_no_vulkan_for_gtk_where_opengl_is_better(tmp_path):
++    env = {}
++    choose_graphics(env, tmp_path)
++    assert env == {"GSK_RENDERER": "gl", "GDK_DISABLE": "vulkan"}
++    env = {"GSK_RENDERER": "vulkan"}                        # chosen by the user
++    choose_graphics(env, tmp_path)
++    assert env == {"GSK_RENDERER": "vulkan"}
++    (tmp_path / "dri").mkdir()
++    (tmp_path / "dri/renderD128").touch()
++    env = {}
++    choose_graphics(env, tmp_path)
++    assert env == {}

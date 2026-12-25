@@ -1,0 +1,26 @@
+From 25b5a138ab67ea8aeac8d60e078bfdd3abae1182 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 20:48:18 +0000
+Subject: [PATCH] JNI errors name the pending exception
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ art/runtime/jni/java_vm_ext.cc | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/art/runtime/jni/java_vm_ext.cc b/art/runtime/jni/java_vm_ext.cc
+index 7ea72aa1..954dbc10 100644
+--- a/art/runtime/jni/java_vm_ext.cc
++++ b/art/runtime/jni/java_vm_ext.cc
+@@ -560,6 +560,10 @@ void JavaVMExt::JniAbort(const char* jni_function_name, const char* msg) {
+   if (current_method != nullptr) {
+     os << "\n    from " << current_method->PrettyMethod();
+   }
++  // e.g. the name of the field or method that was not found
++  if (self->IsExceptionPending()) {
++    os << "\n    with the pending exception " << self->GetException()->Dump();
++  }
+ 
+   if (check_jni_abort_hook_ != nullptr) {
+     check_jni_abort_hook_(check_jni_abort_hook_data_, os.str());

@@ -1,0 +1,252 @@
+From 3253ec7cabe3586aac161dc7a1615b6c0280b111 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 21:42:24 +0000
+Subject: [PATCH] Views no longer call into their subclass while being built,
+ the app's data folder keeps its name, all Java files are compiled
+
+setTextAlignment() in View's constructor reached a Compose view before its fields existed (Stremio's TV version stayed
+black). HOME's value was freed though it is the engine's own string. 45 Java files were missing from the list, which is
+now handed to ant as a file, as it had outgrown the longest argument Linux allows.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/media/AudioFormat.java | 20 +++++++++
+ src/api-impl/android/view/View.java         |  9 +++-
+ src/api-impl/build.xml                      |  2 +-
+ src/api-impl/meson.build                    | 50 ++++++++++++++++++++-
+ src/api-impl/sources.txt.in                 |  1 +
+ src/main-executable/bridge_environ.c        |  5 +--
+ 6 files changed, 79 insertions(+), 8 deletions(-)
+ create mode 100644 src/api-impl/sources.txt.in
+
+diff --git a/src/api-impl/android/media/AudioFormat.java b/src/api-impl/android/media/AudioFormat.java
+index 64a0e94..1167e14 100644
+--- a/src/api-impl/android/media/AudioFormat.java
++++ b/src/api-impl/android/media/AudioFormat.java
+@@ -83,6 +83,26 @@ public class AudioFormat implements android.os.Parcelable {
+ 	public static final int CHANNEL_INVALID = 0;
+ 
+ 	/* AOSP AudioFormat encodings (android-14) */
++	/* AOSP AudioFormat.getBytesPerSample() (hidden) */
++	public static int getBytesPerSample(int audioFormat) {
++		switch (audioFormat) {
++			case ENCODING_PCM_8BIT:
++				return 1;
++			case ENCODING_PCM_16BIT:
++			case ENCODING_IEC61937:
++			case ENCODING_DEFAULT:
++				return 2;
++			case ENCODING_PCM_24BIT_PACKED:
++				return 3;
++			case ENCODING_PCM_FLOAT:
++			case ENCODING_PCM_32BIT:
++				return 4;
++			case ENCODING_INVALID:
++			default:
++				throw new IllegalArgumentException("Bad audio format " + audioFormat);
++		}
++	}
++
+ 	public static final int ENCODING_INVALID = 0;
+ 	public static final int ENCODING_DEFAULT = 1;
+ 	public static final int ENCODING_PCM_16BIT = 2;
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 264a921..0bd4e15 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1530,8 +1530,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 		mTextDirection = a.getInt(com.android.internal.R.styleable.View_textDirection, TEXT_DIRECTION_INHERIT);
+ 		if (a.hasValue(com.android.internal.R.styleable.View_textAlignment)) {
++			// only the raw value, as AOSP: a subclass's onRtlPropertiesChanged() must not run before its constructor
+ 			int textAlignment = a.getInt(com.android.internal.R.styleable.View_textAlignment, 0);
+-			setTextAlignment(textAlignment);
++			mPrivateFlags2 = (mPrivateFlags2 & ~PFLAG2_TEXT_ALIGNMENT_MASK)
++			                 | ((textAlignment << PFLAG2_TEXT_ALIGNMENT_MASK_SHIFT) & PFLAG2_TEXT_ALIGNMENT_MASK);
++			applyTextAlignmentStyle(textAlignment);
+ 		}
+ 
+ 		if (a.hasValue(com.android.internal.R.styleable.View_clickable)) {
+@@ -5297,6 +5300,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 			requestLayout();
+ 			invalidate();
+ 		}
++		applyTextAlignmentStyle(textAlignment);
++	}
++
++	private void applyTextAlignmentStyle(int textAlignment) {
+ 		String[] classesToRemove = {"ATL-text-align-left", "ATL-text-align-center", "ATL-text-align-right"};
+ 		gtk(() -> native_removeClasses(widget, classesToRemove));
+ 
+diff --git a/src/api-impl/build.xml b/src/api-impl/build.xml
+index aab46ae..ad4c8db 100644
+--- a/src/api-impl/build.xml
++++ b/src/api-impl/build.xml
+@@ -4,7 +4,7 @@
+ 	<target name="compile">
+ 		<mkdir dir="${build}"/>
+ 		<depend srcdir="${srcdir}" destdir="${build}" cache="${build}/.depend"/>
+-		<javac srcdir="${srcdir}" includes="${includes}" destdir="${build}" includeantruntime="false" debug="true">
++		<javac srcdir="${srcdir}" includesfile="${includesfile}" destdir="${build}" includeantruntime="false" debug="true">
+ 			<compilerarg line="${javaargs}"/>
+ 		</javac>
+ 	</target>
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index ceddf64..81b416d 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -273,6 +273,7 @@ srcs = [
+ 	'android/animation/TypeEvaluator.java',
+ 	'android/animation/ValueAnimator.java',
+ 	'android/annotation/AnimRes.java',
++	'android/annotation/AnimatorRes.java',
+ 	'android/annotation/AnyRes.java',
+ 	'android/annotation/AnyThread.java',
+ 	'android/annotation/AppIdInt.java',
+@@ -282,14 +283,18 @@ srcs = [
+ 	'android/annotation/BoolRes.java',
+ 	'android/annotation/BroadcastBehavior.java',
+ 	'android/annotation/BytesLong.java',
++	'android/annotation/CallSuper.java',
+ 	'android/annotation/CallbackExecutor.java',
+ 	'android/annotation/CheckResult.java',
++	'android/annotation/ColorInt.java',
+ 	'android/annotation/ColorLong.java',
+ 	'android/annotation/ColorRes.java',
++	'android/annotation/CurrentTimeMillisLong.java',
+ 	'android/annotation/DimenRes.java',
+ 	'android/annotation/Dimension.java',
+ 	'android/annotation/Discouraged.java',
+ 	'android/annotation/DisplayContext.java',
++	'android/annotation/DrawableRes.java',
+ 	'android/annotation/DurationMillisLong.java',
+ 	'android/annotation/ElapsedRealtimeLong.java',
+ 	'android/annotation/FloatRange.java',
+@@ -2186,6 +2191,12 @@ srcs = [
+ 	'android/telephony/satellite/NtnSignalStrength.java',
+ 	'android/telephony/satellite/SatelliteStateChangeListener.java',
+ 	'android/annotation/FlaggedApi.java',
++	'android/annotation/IdRes.java',
++	'android/annotation/LongDef.java',
++	'android/annotation/Px.java',
++	'android/annotation/StringRes.java',
++	'android/annotation/StyleRes.java',
++	'android/annotation/TestApi.java',
+ 	'android/database/sqlite/SqliteWrapper.java',
+ 	'android/telephony/SmsMessage.java',
+ 	'android/telephony/UiccAccessRule.java',
+@@ -2706,6 +2717,7 @@ srcs = [
+ 	'android/app/InvalidForegroundServiceTypeException.java',
+ 	'android/app/MissingForegroundServiceTypeException.java',
+ 	'android/app/StartForegroundCalledOnStoppedServiceException.java',
++	'android/app/SystemServiceRegistry.java',
+ 	'android/app/slice/SliceMetrics.java',
+ 	'android/app/slice/SliceProvider.java',
+ 	'android/content/QuickViewConstants.java',
+@@ -2753,6 +2765,35 @@ srcs = [
+ 	'android/widget/SimpleCursorTreeAdapter.java',
+ 	'android/widget/StackView.java',
+ 	'android/app/slice/SliceManager.java',
++	'android/app/usage/UsageEventsQuery.java',
++	'android/content/AttributionSource.java',
++	'android/content/SyncAdapterType.java',
++	'android/content/SyncInfo.java',
++	'android/content/pm/CrossProfileApps.java',
++	'android/content/pm/VersionedPackage.java',
++	'android/graphics/ImageDecoder.java',
++	'android/graphics/LeakyTypefaceStorage.java',
++	'android/graphics/drawable/RippleBackground.java',
++	'android/graphics/drawable/RippleComponent.java',
++	'android/graphics/drawable/RippleForeground.java',
++	'android/hardware/SensorDirectChannel.java',
++	'android/hardware/SensorListener.java',
++	'android/hardware/SensorPrivacyManager.java',
++	'android/media/ExifInterfaceUtils.java',
++	'android/media/JetPlayer.java',
++	'android/media/MediaDataSource.java',
++	'android/media/MediaFile.java',
++	'android/mtp/MtpConstants.java',
++	'android/os/BadTypeParcelableException.java',
++	'android/os/FileUtils.java',
++	'android/os/ServiceSpecificException.java',
++	'android/provider/Browser.java',
++	'android/text/method/ReplacementTransformationMethod.java',
++	'android/text/method/SingleLineTransformationMethod.java',
++	'android/text/style/ScaleXSpan.java',
++	'android/text/style/WrapTogetherSpan.java',
++	'android/util/NoSuchPropertyException.java',
++	'android/util/PathParser.java',
+ 	'android/widget/CheckBox.java',
+ 	'android/widget/CheckedTextView.java',
+ 	'android/widget/Chronometer.java',
+@@ -2851,6 +2892,7 @@ srcs = [
+ 	'android/window/OnBackInvokedCallback.java',
+ 	'android/window/OnBackInvokedDispatcher.java',
+ 	'android/window/SizeConfigurationBuckets.java',
++	'android/window/SplashScreen.java',
+ 	'android/window/SplashScreenView.java',
+ 	'android/window/SurfaceSyncGroup.java',
+ 	'android/window/SystemOnBackInvokedCallbacks.java',
+@@ -2893,6 +2935,7 @@ srcs = [
+ 	'com/android/internal/midi/MidiDispatcher.java',
+ 	'com/android/internal/ml/clustering/KMeans.java',
+ 	'com/android/internal/os/RuntimeInit.java',
++	'com/android/internal/policy/PhoneLayoutInflater.java',
+ 	'com/android/internal/transition/EpicenterTranslateClipReveal.java',
+ 	'com/android/internal/transition/TransitionConstants.java',
+ 	'com/android/internal/util/AnnotationValidations.java',
+@@ -3041,18 +3084,21 @@ java_args = [
+ ant = find_program('ant', required: false)
+ 
+ if ant.found()
++	# as a file: the list is longer than Linux allows for one argument (128 KiB)
++	srcs_list = configure_file(input: 'sources.txt.in', output: 'sources.txt',
++	                           configuration: {'SOURCES': '\n'.join(srcs)})
+ 	hax_jar = custom_target('hax',
+ 	                        output: 'hax.jar',
+ 	                        command: [ant,
+ 	                                 '-buildfile', files('build.xml'),
+ 	                                 '-Dbasedir=' + builddir_base,
+ 	                                 '-Dsrcdir=' + meson.current_source_dir(),
+-	                                 '-Dincludes=' + ','.join(srcs),
++	                                 '-Dincludesfile=' + join_paths(meson.current_build_dir(), 'sources.txt'),
+ 	                                 '-Djarfile=@OUTPUT@',
+ 	                                 '-Dbuild=@PRIVATE_DIR@',
+ 	                                 '-Djavaargs=' + ' '.join(java_args),
+ 	                        ],
+-	                        depend_files: srcs + ['build.xml'],
++	                        depend_files: srcs + ['build.xml', srcs_list],
+ 	)
+ else
+ 	hax_jar = jar('hax', srcs,
+diff --git a/src/api-impl/sources.txt.in b/src/api-impl/sources.txt.in
+new file mode 100644
+index 0000000..657ea12
+--- /dev/null
++++ b/src/api-impl/sources.txt.in
+@@ -0,0 +1 @@
++@SOURCES@
+diff --git a/src/main-executable/bridge_environ.c b/src/main-executable/bridge_environ.c
+index aacaf52..7109d5d 100644
+--- a/src/main-executable/bridge_environ.c
++++ b/src/main-executable/bridge_environ.c
+@@ -18,7 +18,6 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
+-#include <glib.h>
+ #include <jni.h>
+ 
+ #include "../api-impl-jni/util.h"
+@@ -82,9 +81,7 @@ static void set_android_environ(void)
+ 		bridge_setenv("HOME", NULL);
+ 	} else {
+ 		// a folder it can write: Kodi keeps its files there, as it replaces only a HOME that is not set
+-		char *data_dir = get_app_data_dir();
+-		bridge_setenv("HOME", data_dir);
+-		g_free(data_dir);
++		bridge_setenv("HOME", get_app_data_dir());
+ 	}
+ }
+ 

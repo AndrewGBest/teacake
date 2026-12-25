@@ -1,0 +1,887 @@
+From 518e9c9ec4aba33dc143f501b45b42a2b40fc9b8 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 20:48:18 +0000
+Subject: [PATCH] Kodi starts: MediaStore's column interfaces, MediaSync and
+ JetPlayer without native code, a writable HOME; new fonts reach every thread
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../graphics/android_graphics_Typeface.c      |  31 +++-
+ src/api-impl-jni/util.c                       |  13 +-
+ .../android/content/res/AssetManager.java     |   6 +-
+ .../android/database/sqlite/SQLiteDebug.java  |   2 +-
+ src/api-impl/android/media/FaceDetector.java  |   3 +-
+ src/api-impl/android/media/JetPlayer.java     |  40 ++---
+ src/api-impl/android/media/MediaSync.java     | 109 ++++++++----
+ src/api-impl/android/provider/Contacts.java   | 103 ++++++++++-
+ src/api-impl/android/provider/MediaStore.java | 166 ++++++++++++++++--
+ src/main-executable/main.c                    |  10 +-
+ 10 files changed, 395 insertions(+), 88 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Typeface.c b/src/api-impl-jni/graphics/android_graphics_Typeface.c
+index be5e67d..7f0911e 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Typeface.c
++++ b/src/api-impl-jni/graphics/android_graphics_Typeface.c
+@@ -11,9 +11,12 @@ extern GtkWidget *window;
+ 
+ /* fontconfig is not thread-safe for changes: the configuration is shared by every font map, and Pango
+  * matches in threads of its own ("[pango] fontconfig") while the main thread prepares its work. An app font
+- * is therefore added on the main thread only, once per file, and the main thread's font map told then. */
++ * is therefore added on the main thread only, once per file, and the main thread's font map told then; those of the
++ * other threads look at the number of added fonts (atl_pango_context()). */
+ static GMutex app_fonts_lock;
+-static GHashTable *app_fonts; /* paths of the font files added (or about to be) */
++static GCond app_fonts_cond;
++static GHashTable *app_fonts; /* path of a font file -> whether it is added already */
++int atl_app_fonts_added;
+ 
+ static gboolean add_app_font(gpointer path)
+ {
+@@ -21,7 +24,11 @@ static gboolean add_app_font(gpointer path)
+ 	PangoFontMap *font_map = pango_cairo_font_map_get_default();
+ 	if (PANGO_IS_FC_FONT_MAP(font_map))
+ 		pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(font_map));
+-	g_free(path);
++	g_atomic_int_inc(&atl_app_fonts_added);
++	g_mutex_lock(&app_fonts_lock);
++	g_hash_table_replace(app_fonts, path, GINT_TO_POINTER(TRUE));
++	g_cond_broadcast(&app_fonts_cond);
++	g_mutex_unlock(&app_fonts_lock);
+ 	return G_SOURCE_REMOVE;
+ }
+ 
+@@ -46,13 +53,19 @@ JNIEXPORT jstring JNICALL Java_android_graphics_Typeface_native_1register_1font(
+ 			family = (*env)->NewStringUTF(env, (const char *)name);
+ 		g_mutex_lock(&app_fonts_lock);
+ 		if (!app_fonts)
+-			app_fonts = g_hash_table_new(g_str_hash, g_str_equal);
+-		gboolean added = g_hash_table_contains(app_fonts, path);
+-		if (!added)
+-			g_hash_table_add(app_fonts, g_strdup(path));
+-		g_mutex_unlock(&app_fonts_lock);
+-		if (!added)
++			app_fonts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
++		if (!g_hash_table_contains(app_fonts, path)) {
++			g_hash_table_insert(app_fonts, g_strdup(path), GINT_TO_POINTER(FALSE));
++			g_mutex_unlock(&app_fonts_lock);
+ 			g_main_context_invoke(NULL, add_app_font, g_strdup(path));
++			g_mutex_lock(&app_fonts_lock);
++		}
++		/* text a worker thread lays out right after this (React Native) has the font only when it is added; the main
++		 * thread may be waiting for this one, so not for long */
++		gint64 end = g_get_monotonic_time() + 200 * G_TIME_SPAN_MILLISECOND;
++		while (!g_hash_table_lookup(app_fonts, path) && g_cond_wait_until(&app_fonts_cond, &app_fonts_lock, end))
++			;
++		g_mutex_unlock(&app_fonts_lock);
+ 		FcPatternDestroy(pattern);
+ 	}
+ 	(*env)->ReleaseStringUTFChars(env, path_jstr, path);
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index c587e68..e6cdf4e 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -12,6 +12,7 @@
+ 
+ #include <gtk/gtk.h>
+ #include <pango/pangocairo.h>
++#include <pango/pangofc-fontmap.h>
+ #ifdef GDK_WINDOWING_WAYLAND
+ #include <gdk/wayland/gdkwayland.h>
+ #endif
+@@ -350,6 +351,8 @@ void atl_paintable_invalidate(GdkPaintable *paintable, gboolean size)
+  * the window's context; other threads (apps drawing text into a Bitmap from worker threads) get a context of their
+  * own on the thread's own default font map, with the resolution and font options of the window's context, as taken
+  * on the main thread (atl_display_info) */
++extern int atl_app_fonts_added; // android_graphics_Typeface.c
++
+ PangoContext *atl_pango_context(void)
+ {
+ 	if (!main_thread_id || g_thread_self() == main_thread_id)
+@@ -362,6 +365,14 @@ PangoContext *atl_pango_context(void)
+ 		pango_cairo_context_set_font_options(context, atl_display_info.pango_font_options);
+ 		g_private_set(&thread_pango_context, context);
+ 	}
++	static GPrivate thread_app_fonts;
++	int added = g_atomic_int_get(&atl_app_fonts_added);
++	if (GPOINTER_TO_INT(g_private_get(&thread_app_fonts)) != added) { // the thread's font map does not know the new ones
++		PangoFontMap *font_map = pango_context_get_font_map(context);
++		if (PANGO_IS_FC_FONT_MAP(font_map))
++			pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(font_map));
++		g_private_set(&thread_app_fonts, GINT_TO_POINTER(added));
++	}
+ 	return context;
+ }
+ 
+@@ -372,8 +383,8 @@ static GPrivate thread_hinted_pango_context = G_PRIVATE_INIT(g_object_unref);
+ PangoContext *atl_pango_context_hinted(void)
+ {
+ 	PangoContext *context = g_private_get(&thread_hinted_pango_context);
++	PangoContext *base = atl_pango_context(); // also tells the font map of new fonts
+ 	if (!context) {
+-		PangoContext *base = atl_pango_context();
+ 		const cairo_font_options_t *base_options = pango_cairo_context_get_font_options(base);
+ 		cairo_font_options_t *options = base_options ? cairo_font_options_copy(base_options) : cairo_font_options_create();
+ 		cairo_font_options_set_hint_style(options, CAIRO_HINT_STYLE_FULL);
+diff --git a/src/api-impl/android/content/res/AssetManager.java b/src/api-impl/android/content/res/AssetManager.java
+index 3e13510..71ce449 100644
+--- a/src/api-impl/android/content/res/AssetManager.java
++++ b/src/api-impl/android/content/res/AssetManager.java
+@@ -749,14 +749,16 @@ public final class AssetManager implements AutoCloseable {
+ 	 * instantiate a new AssetManager class to see the new data.
+ 	 * {@hide}
+ 	 */
+-	public native final boolean isUpToDate();
++	public final boolean isUpToDate() {
++		return true;
++	}
+ 
+ 	/**
+ 	 * Change the locale being used by this asset manager.  Not for use by
+ 	 * applications.
+ 	 * {@hide}
+ 	 */
+-	public native final void setLocale(String locale);
++	public final void setLocale(String locale) {}
+ 
+ 	/**
+ 	 * Get the locales that this asset manager contains data for.
+diff --git a/src/api-impl/android/database/sqlite/SQLiteDebug.java b/src/api-impl/android/database/sqlite/SQLiteDebug.java
+index 1085da6..6719650 100644
+--- a/src/api-impl/android/database/sqlite/SQLiteDebug.java
++++ b/src/api-impl/android/database/sqlite/SQLiteDebug.java
+@@ -30,7 +30,7 @@ import java.util.ArrayList;
+  * {@hide}
+  */
+ public final class SQLiteDebug {
+-	private static native void nativeGetPagerStats(PagerStats stats);
++	private static void nativeGetPagerStats(PagerStats stats) {}
+ 
+ 	/**
+ 	 * Controls the printing of informational SQL log messages.
+diff --git a/src/api-impl/android/media/FaceDetector.java b/src/api-impl/android/media/FaceDetector.java
+index b0b1a3e..6ff170d 100644
+--- a/src/api-impl/android/media/FaceDetector.java
++++ b/src/api-impl/android/media/FaceDetector.java
+@@ -148,7 +148,8 @@ public class FaceDetector {
+     /* no user serviceable parts here ... */
+     @Override
+     protected void finalize() throws Throwable {
+-        fft_destroy();
++        if (sInitialized)
++            fft_destroy();
+     }
+ 
+     /*
+diff --git a/src/api-impl/android/media/JetPlayer.java b/src/api-impl/android/media/JetPlayer.java
+index 84e3743..be64622 100644
+--- a/src/api-impl/android/media/JetPlayer.java
++++ b/src/api-impl/android/media/JetPlayer.java
+@@ -101,9 +101,7 @@ public class JetPlayer
+     
+     private static JetPlayer singletonRef;
+     
+-    static {
+-        System.loadLibrary("media_jni");
+-    }
++    /* JET files need Android's Sonivox synthesizer, which ATL does not have: they fail to load, as a damaged one does */
+     
+     //--------------------------------
+     // Used exclusively by native code
+@@ -521,24 +519,24 @@ public class JetPlayer
+     //--------------------------------------------
+     // Native methods
+     //------------------------
+-    private native final boolean native_setup(Object Jet_this,
+-                int maxTracks, int trackBufferSize);
+-    private native final void    native_finalize();
+-    private native final void    native_release();
+-    private native final boolean native_loadJetFromFile(String pathToJetFile);
+-    private native final boolean native_loadJetFromFileD(FileDescriptor fd, long offset, long len);
+-    private native final boolean native_closeJetFile();
+-    private native final boolean native_playJet();
+-    private native final boolean native_pauseJet();
+-    private native final boolean native_queueJetSegment(int segmentNum, int libNum,
+-            int repeatCount, int transpose, int muteFlags, byte userID);
+-    private native final boolean native_queueJetSegmentMuteArray(int segmentNum, int libNum, 
+-            int repeatCount, int transpose, boolean[] muteArray, byte userID);
+-    private native final boolean native_setMuteFlags(int muteFlags, boolean sync);
+-    private native final boolean native_setMuteArray(boolean[]muteArray, boolean sync);
+-    private native final boolean native_setMuteFlag(int trackId, boolean muteFlag, boolean sync);
+-    private native final boolean native_triggerClip(int clipId);
+-    private native final boolean native_clearQueue();
++    private boolean native_setup(Object Jet_this,
++                int maxTracks, int trackBufferSize) { return false; }
++    private void native_finalize() {}
++    private void native_release() {}
++    private boolean native_loadJetFromFile(String pathToJetFile) { return false; }
++    private boolean native_loadJetFromFileD(FileDescriptor fd, long offset, long len) { return false; }
++    private boolean native_closeJetFile() { return false; }
++    private boolean native_playJet() { return false; }
++    private boolean native_pauseJet() { return false; }
++    private boolean native_queueJetSegment(int segmentNum, int libNum,
++            int repeatCount, int transpose, int muteFlags, byte userID) { return false; }
++    private boolean native_queueJetSegmentMuteArray(int segmentNum, int libNum, 
++            int repeatCount, int transpose, boolean[] muteArray, byte userID) { return false; }
++    private boolean native_setMuteFlags(int muteFlags, boolean sync) { return false; }
++    private boolean native_setMuteArray(boolean[]muteArray, boolean sync) { return false; }
++    private boolean native_setMuteFlag(int trackId, boolean muteFlag, boolean sync) { return false; }
++    private boolean native_triggerClip(int clipId) { return false; }
++    private boolean native_clearQueue() { return false; }
+     
+     //---------------------------------------------------------
+     // Called exclusively by native code
+diff --git a/src/api-impl/android/media/MediaSync.java b/src/api-impl/android/media/MediaSync.java
+index 6c3b40d..9ea1aa9 100644
+--- a/src/api-impl/android/media/MediaSync.java
++++ b/src/api-impl/android/media/MediaSync.java
+@@ -187,7 +187,6 @@ public final class MediaSync {
+     // this is only used for paused/running decisions, so it is not affected by clock drift
+     private float mPlaybackRate = 0.0f;
+ 
+-    private long mNativeContext;
+ 
+     /**
+      * Class constructor. On creation, MediaSync is paused, i.e., playback rate is 0.0f.
+@@ -196,14 +195,22 @@ public final class MediaSync {
+         native_setup();
+     }
+ 
+-    private native final void native_setup();
++    /* AOSP's native MediaSync hands video frames on at the time of the audio clock. Here the video decoder draws to the
++     * output surface itself, at the times the app releases its frames for; the clock is that of the audio track. */
++    private Surface mSurface;
++    private PlaybackParams mPlaybackParams = new PlaybackParams().allowDefaults().setSpeed(0.0f);
++    private SyncParams mSyncParams = new SyncParams().allowDefaults();
++    private long mFramesQueued; // since the last flush()
++    private long mFramesQueuedTimeUs = -1; // presentation time of their end
++
++    private void native_setup() {}
+ 
+     @Override
+     protected void finalize() {
+         native_finalize();
+     }
+ 
+-    private native final void native_finalize();
++    private void native_finalize() {}
+ 
+     /**
+      * Make sure you call this when you're done to free up any opened
+@@ -221,7 +228,10 @@ public final class MediaSync {
+         native_release();
+     }
+ 
+-    private native final void native_release();
++    private void native_release() {
++        mSurface = null;
++        mAudioTrack = null;
++    }
+ 
+     /**
+      * Sets an asynchronous callback for actionable MediaSync events.
+@@ -303,7 +313,9 @@ public final class MediaSync {
+         native_setSurface(surface);
+     }
+ 
+-    private native final void native_setSurface(@Nullable Surface surface);
++    private void native_setSurface(@Nullable Surface surface) {
++        mSurface = surface;
++    }
+ 
+     /**
+      * Sets the audio track for MediaSync.
+@@ -323,7 +335,10 @@ public final class MediaSync {
+         }
+     }
+ 
+-    private native final void native_setAudioTrack(@Nullable AudioTrack audioTrack);
++    private void native_setAudioTrack(@Nullable AudioTrack audioTrack) {
++        if (audioTrack != null && audioTrack.getState() != AudioTrack.STATE_INITIALIZED)
++            throw new IllegalArgumentException("The audio track is not initialized");
++    }
+ 
+     /**
+      * Requests a Surface to use as the input. This may only be called after
+@@ -335,7 +350,11 @@ public final class MediaSync {
+      *     already been created.
+      */
+     @NonNull
+-    public native final Surface createInputSurface();
++    public final Surface createInputSurface() {
++        if (mSurface == null)
++            throw new IllegalStateException("createInputSurface: no output surface is set");
++        return mSurface;
++    }
+ 
+     /**
+      * Sets playback rate using {@link PlaybackParams}.
+@@ -375,9 +394,29 @@ public final class MediaSync {
+      *     been initialized.
+      */
+     @NonNull
+-    public native PlaybackParams getPlaybackParams();
++    public PlaybackParams getPlaybackParams() {
++        return mPlaybackParams;
++    }
+ 
+-    private native float native_setPlaybackParams(@NonNull PlaybackParams params);
++    private float native_setPlaybackParams(@NonNull PlaybackParams params) {
++        mPlaybackParams = params;
++        float speed;
++        try {
++            speed = params.getSpeed();
++        } catch (IllegalStateException e) { // not set
++            speed = 1.0f;
++        }
++        if (mAudioTrack != null) {
++            if (speed == 0.0f) {
++                if (mAudioTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING)
++                    mAudioTrack.pause();
++            } else {
++                mAudioTrack.setPlaybackParams(params);
++                mAudioTrack.play();
++            }
++        }
++        return speed;
++    }
+ 
+     /**
+      * Sets A/V sync mode.
+@@ -397,7 +436,10 @@ public final class MediaSync {
+         }
+     }
+ 
+-    private native float native_setSyncParams(@NonNull SyncParams params);
++    private float native_setSyncParams(@NonNull SyncParams params) {
++        mSyncParams = params;
++        return mPlaybackRate;
++    }
+ 
+     /**
+      * Gets the A/V sync mode.
+@@ -408,7 +450,9 @@ public final class MediaSync {
+      * initialized.
+      */
+     @NonNull
+-    public native SyncParams getSyncParams();
++    public SyncParams getSyncParams() {
++        return mSyncParams;
++    }
+ 
+     /**
+      * Flushes all buffers from the sync object.
+@@ -438,7 +482,10 @@ public final class MediaSync {
+         native_flush();
+     }
+ 
+-    private native final void native_flush();
++    private void native_flush() {
++        mFramesQueued = 0;
++        mFramesQueuedTimeUs = -1;
++    }
+ 
+     /**
+      * Get current playback position.
+@@ -461,21 +508,18 @@ public final class MediaSync {
+     @Nullable
+     public MediaTimestamp getTimestamp()
+     {
+-        try {
+-            // TODO: create the timestamp in native
+-            MediaTimestamp timestamp = new MediaTimestamp();
+-            if (native_getTimestamp(timestamp)) {
+-                return timestamp;
+-            } else {
++        return currentTimestamp();
++    }
++
++    private MediaTimestamp currentTimestamp() {
++        synchronized(mAudioLock) {
++            if (mAudioTrack == null || mFramesQueuedTimeUs < 0)
+                 return null;
+-            }
+-        } catch (IllegalStateException e) {
+-            return null;
++            return new MediaTimestamp(mFramesQueuedTimeUs - native_getPlayTimeForPendingAudioFrames(),
++                                      System.nanoTime(), mPlaybackRate);
+         }
+     }
+ 
+-    private native final boolean native_getTimestamp(@NonNull MediaTimestamp timestamp);
+-
+     /**
+      * Queues the audio data asynchronously for playback (AudioTrack must be in streaming mode).
+      * If the audio track was flushed as a result of {@link #flush}, it will be restarted.
+@@ -556,10 +600,16 @@ public final class MediaSync {
+         }, delayMillis);
+     }
+ 
+-    private native final void native_updateQueuedAudioData(
+-            int sizeInBytes, long presentationTimeUs);
++    private void native_updateQueuedAudioData(int sizeInBytes, long presentationTimeUs) {
++        int frames = sizeInBytes / mAudioTrack.getFormat().getFrameSizeInBytes();
++        mFramesQueued += frames;
++        mFramesQueuedTimeUs = presentationTimeUs + frames * 1000000L / mAudioTrack.getSampleRate();
++    }
+ 
+-    private native final long native_getPlayTimeForPendingAudioFrames();
++    private long native_getPlayTimeForPendingAudioFrames() {
++        long pending = mFramesQueued - (mAudioTrack.getPlaybackHeadPosition() & 0xFFFFFFFFL);
++        return Math.max(0, pending) * 1000000L / mAudioTrack.getSampleRate();
++    }
+ 
+     private final void postReturnByteBuffer(@NonNull final AudioBuffer audioBuffer) {
+         synchronized(mCallbackLock) {
+@@ -618,11 +668,4 @@ public final class MediaSync {
+             }
+         }
+     }
+-
+-    static {
+-        System.loadLibrary("media_jni");
+-        native_init();
+-    }
+-
+-    private static native final void native_init();
+ }
+diff --git a/src/api-impl/android/provider/Contacts.java b/src/api-impl/android/provider/Contacts.java
+index 59f15b2..3f7760d 100644
+--- a/src/api-impl/android/provider/Contacts.java
++++ b/src/api-impl/android/provider/Contacts.java
+@@ -3,6 +3,103 @@ package android.provider;
+ import android.net.Uri;
+ 
+ public class Contacts {
++	public interface PeopleColumns {
++		String CUSTOM_RINGTONE = "custom_ringtone";
++		String DISPLAY_NAME = "display_name";
++		String LAST_TIME_CONTACTED = "last_time_contacted";
++		String NAME = "name";
++		String NOTES = "notes";
++		String PHONETIC_NAME = "phonetic_name";
++		String PHOTO_VERSION = "photo_version";
++		String SEND_TO_VOICEMAIL = "send_to_voicemail";
++		String STARRED = "starred";
++		String TIMES_CONTACTED = "times_contacted";
++	}
++
++	public interface PhotosColumns {
++		String DATA = "data";
++		String DOWNLOAD_REQUIRED = "download_required";
++		String EXISTS_ON_SERVER = "exists_on_server";
++		String LOCAL_VERSION = "local_version";
++		String PERSON_ID = "person";
++		String SYNC_ERROR = "sync_error";
++	}
++
++	public interface PhonesColumns {
++		String ISPRIMARY = "isprimary";
++		String LABEL = "label";
++		String NUMBER = "number";
++		String NUMBER_KEY = "number_key";
++		String TYPE = "type";
++		int TYPE_CUSTOM = 0;
++		int TYPE_FAX_HOME = 5;
++		int TYPE_FAX_WORK = 4;
++		int TYPE_HOME = 1;
++		int TYPE_MOBILE = 2;
++		int TYPE_OTHER = 7;
++		int TYPE_PAGER = 6;
++		int TYPE_WORK = 3;
++	}
++
++	public interface OrganizationColumns {
++		String COMPANY = "company";
++		String ISPRIMARY = "isprimary";
++		String LABEL = "label";
++		String PERSON_ID = "person";
++		String TITLE = "title";
++		String TYPE = "type";
++		int TYPE_CUSTOM = 0;
++		int TYPE_OTHER = 2;
++		int TYPE_WORK = 1;
++	}
++
++	public interface ContactMethodsColumns {
++		String AUX_DATA = "aux_data";
++		String DATA = "data";
++		String ISPRIMARY = "isprimary";
++		String KIND = "kind";
++		String LABEL = "label";
++		String TYPE = "type";
++		int TYPE_CUSTOM = 0;
++		int TYPE_HOME = 1;
++		int TYPE_OTHER = 3;
++		int TYPE_WORK = 2;
++	}
++
++	public interface GroupsColumns {
++		String NAME = "name";
++		String NOTES = "notes";
++		String SHOULD_SYNC = "should_sync";
++		String SYSTEM_ID = "system_id";
++	}
++
++	public interface PresenceColumns {
++		int AVAILABLE = 5;
++		int AWAY = 2;
++		int DO_NOT_DISTURB = 4;
++		int IDLE = 3;
++		String IM_ACCOUNT = "im_account";
++		String IM_HANDLE = "im_handle";
++		String IM_PROTOCOL = "im_protocol";
++		int INVISIBLE = 1;
++		int OFFLINE = 0;
++		String PRESENCE_CUSTOM_STATUS = "status";
++		String PRESENCE_STATUS = "mode";
++		String PRIORITY = "priority";
++	}
++
++	public interface ExtensionsColumns {
++		String NAME = "name";
++		String VALUE = "value";
++	}
++
++	public interface SettingsColumns {
++		String KEY = "key";
++		String VALUE = "value";
++		String _SYNC_ACCOUNT = "_sync_account";
++		String _SYNC_ACCOUNT_TYPE = "_sync_account_type";
++	}
++
+ 	// constants of API 36 that native code and reflection look up by name
+ 	public static final int KIND_EMAIL = 1;
+ 	public static final int KIND_IM = 3;
+@@ -13,7 +110,7 @@ public class Contacts {
+ 	/* AOSP Contacts.AUTHORITY (deprecated) */
+ 	public static final String AUTHORITY = "contacts";
+ 
+-	public static class People {
++	public static class People implements BaseColumns, PeopleColumns, PhonesColumns, PresenceColumns {
+ 		// constants of API 36 that native code and reflection look up by name
+ 		public static final String CONTENT_ITEM_TYPE = "vnd.android.cursor.item/person";
+ 		public static final String CONTENT_TYPE = "vnd.android.cursor.dir/person";
+@@ -27,7 +124,7 @@ public class Contacts {
+ 		public static final Uri CONTENT_FILTER_URI = Uri.parse("content://com.android.contacts/people_filter");
+ 
+ 		/* AOSP Contacts.People.Phones, PhonesColumns.NUMBER */
+-		public static final class Phones {
++		public static final class Phones implements BaseColumns, PeopleColumns, PhonesColumns {
+ 			// constants of API 36 that native code and reflection look up by name
+ 			public static final String CONTENT_DIRECTORY = "phones";
+ 			public static final String DEFAULT_SORT_ORDER = "number ASC";
+@@ -37,7 +134,7 @@ public class Contacts {
+ 	}
+ 
+ 	/* ATL: AOSP legacy Contacts.Phones, only the two members the telephony provider uses */
+-	public static final class Phones {
++	public static final class Phones implements BaseColumns, PeopleColumns, PhonesColumns {
+ 		// constants of API 36 that native code and reflection look up by name
+ 		public static final String CONTENT_ITEM_TYPE = "vnd.android.cursor.item/phone";
+ 		public static final String CONTENT_TYPE = "vnd.android.cursor.dir/phone";
+diff --git a/src/api-impl/android/provider/MediaStore.java b/src/api-impl/android/provider/MediaStore.java
+index 76472e2..190fec2 100644
+--- a/src/api-impl/android/provider/MediaStore.java
++++ b/src/api-impl/android/provider/MediaStore.java
+@@ -27,6 +27,60 @@ import java.util.Set;
+ 
+ /* the URIs and helpers of AOSP 14's MediaStore; ATLMediaContentProvider answers them */
+ public class MediaStore {
++	public interface DownloadColumns extends MediaColumns {
++		String DOWNLOAD_URI = "download_uri";
++		String REFERER_URI = "referer_uri";
++	}
++
++	public interface MediaColumns extends BaseColumns {
++		String ALBUM = "album";
++		String ALBUM_ARTIST = "album_artist";
++		String ARTIST = "artist";
++		String AUTHOR = "author";
++		String BITRATE = "bitrate";
++		String BUCKET_DISPLAY_NAME = "bucket_display_name";
++		String BUCKET_ID = "bucket_id";
++		String CAPTURE_FRAMERATE = "capture_framerate";
++		String CD_TRACK_NUMBER = "cd_track_number";
++		String COMPILATION = "compilation";
++		String COMPOSER = "composer";
++		String DATA = "_data";
++		String DATE_ADDED = "date_added";
++		String DATE_EXPIRES = "date_expires";
++		String DATE_MODIFIED = "date_modified";
++		String DATE_TAKEN = "datetaken";
++		String DISC_NUMBER = "disc_number";
++		String DISPLAY_NAME = "_display_name";
++		String DOCUMENT_ID = "document_id";
++		String DURATION = "duration";
++		String GENERATION_ADDED = "generation_added";
++		String GENERATION_MODIFIED = "generation_modified";
++		String GENRE = "genre";
++		String HEIGHT = "height";
++		String INFERRED_DATE = "inferred_date";
++		String INSTANCE_ID = "instance_id";
++		String IS_DOWNLOAD = "is_download";
++		String IS_DRM = "is_drm";
++		String IS_FAVORITE = "is_favorite";
++		String IS_PENDING = "is_pending";
++		String IS_TRASHED = "is_trashed";
++		String MIME_TYPE = "mime_type";
++		String NUM_TRACKS = "num_tracks";
++		String OEM_METADATA = "oem_metadata";
++		String ORIENTATION = "orientation";
++		String ORIGINAL_DOCUMENT_ID = "original_document_id";
++		String OWNER_PACKAGE_NAME = "owner_package_name";
++		String RELATIVE_PATH = "relative_path";
++		String RESOLUTION = "resolution";
++		String SIZE = "_size";
++		String TITLE = "title";
++		String VOLUME_NAME = "volume_name";
++		String WIDTH = "width";
++		String WRITER = "writer";
++		String XMP = "xmp";
++		String YEAR = "year";
++	}
++
+ 	// constants of API 36 that native code and reflection look up by name
+ 	public static final String ACCESS_MEDIA_OWNER_PACKAGE_NAME_PERMISSION = "com.android.providers.media.permission.ACCESS_MEDIA_OWNER_PACKAGE_NAME";
+ 	public static final String ACCESS_OEM_METADATA_PERMISSION = "com.android.providers.media.permission.ACCESS_OEM_METADATA";
+@@ -233,8 +287,21 @@ public class MediaStore {
+ 	}
+ 
+ 	public static class Images {
++		public interface ImageColumns extends MediaColumns {
++			String DESCRIPTION = "description";
++			String EXPOSURE_TIME = "exposure_time";
++			String F_NUMBER = "f_number";
++			String ISO = "iso";
++			String IS_PRIVATE = "isprivate";
++			String LATITUDE = "latitude";
++			String LONGITUDE = "longitude";
++			String MINI_THUMB_MAGIC = "mini_thumb_magic";
++			String PICASA_ID = "picasa_id";
++			String SCENE_CAPTURE_TYPE = "scene_capture_type";
++		}
++
+ 
+-		public static class Media {
++		public static class Media implements Images.ImageColumns {
+ 
+ 			public static final Bitmap getBitmap(ContentResolver cr, Uri url) throws FileNotFoundException, IOException {
+ 				InputStream input = cr.openInputStream(url);
+@@ -315,7 +382,7 @@ public class MediaStore {
+ 			}
+ 		}
+ 
+-		public static class Thumbnails {
++		public static class Thumbnails implements BaseColumns {
+ 			// constants of API 36 that native code and reflection look up by name
+ 			public static final String DATA = "_data";
+ 			public static final String HEIGHT = "height";
+@@ -376,6 +443,21 @@ public class MediaStore {
+ 	}
+ 
+ 	public static class Video {
++		public interface VideoColumns extends MediaColumns {
++			String BOOKMARK = "bookmark";
++			String CATEGORY = "category";
++			String COLOR_RANGE = "color_range";
++			String COLOR_STANDARD = "color_standard";
++			String COLOR_TRANSFER = "color_transfer";
++			String DESCRIPTION = "description";
++			String IS_PRIVATE = "isprivate";
++			String LANGUAGE = "language";
++			String LATITUDE = "latitude";
++			String LONGITUDE = "longitude";
++			String MINI_THUMB_MAGIC = "mini_thumb_magic";
++			String TAGS = "tags";
++		}
++
+ 
+ 		/* AOSP Video.DEFAULT_SORT_ORDER = MediaColumns.DISPLAY_NAME, Video.query() */
+ 		public static final String DEFAULT_SORT_ORDER = "_display_name";
+@@ -384,7 +466,7 @@ public class MediaStore {
+ 			return cr.query(uri, projection, null, null, DEFAULT_SORT_ORDER);
+ 		}
+ 
+-		public static class Media {
++		public static class Media implements Video.VideoColumns {
+ 			// constants of API 36 that native code and reflection look up by name
+ 			public static final String DEFAULT_SORT_ORDER = "title";
+ 
+@@ -402,7 +484,7 @@ public class MediaStore {
+ 			public static final String CONTENT_TYPE = "vnd.android.cursor.dir/video";
+ 		}
+ 
+-		public static class Thumbnails {
++		public static class Thumbnails implements BaseColumns {
+ 			// constants of API 36 that native code and reflection look up by name
+ 			public static final String DATA = "_data";
+ 			public static final String DEFAULT_SORT_ORDER = "video_id ASC";
+@@ -449,8 +531,64 @@ public class MediaStore {
+ 	}
+ 
+ 	public static class Audio {
++		public interface AudioColumns extends MediaColumns {
++			String ALBUM_ID = "album_id";
++			String ALBUM_KEY = "album_key";
++			String ARTIST_ID = "artist_id";
++			String ARTIST_KEY = "artist_key";
++			String BITS_PER_SAMPLE = "bits_per_sample";
++			String BOOKMARK = "bookmark";
++			String GENRE = "genre";
++			String GENRE_ID = "genre_id";
++			String GENRE_KEY = "genre_key";
++			String IS_ALARM = "is_alarm";
++			String IS_AUDIOBOOK = "is_audiobook";
++			String IS_MUSIC = "is_music";
++			String IS_NOTIFICATION = "is_notification";
++			String IS_PODCAST = "is_podcast";
++			String IS_RECORDING = "is_recording";
++			String IS_RINGTONE = "is_ringtone";
++			String SAMPLERATE = "samplerate";
++			String TITLE_KEY = "title_key";
++			String TITLE_RESOURCE_URI = "title_resource_uri";
++			String TRACK = "track";
++			String YEAR = "year";
++		}
++
++		public interface AlbumColumns {
++			String ALBUM = "album";
++			String ALBUM_ART = "album_art";
++			String ALBUM_ID = "album_id";
++			String ALBUM_KEY = "album_key";
++			String ARTIST = "artist";
++			String ARTIST_ID = "artist_id";
++			String ARTIST_KEY = "artist_key";
++			String FIRST_YEAR = "minyear";
++			String LAST_YEAR = "maxyear";
++			String NUMBER_OF_SONGS = "numsongs";
++			String NUMBER_OF_SONGS_FOR_ARTIST = "numsongs_by_artist";
++		}
++
++		public interface GenresColumns {
++			String NAME = "name";
++		}
++
++		public interface PlaylistsColumns extends MediaColumns {
++			String DATA = "_data";
++			String DATE_ADDED = "date_added";
++			String DATE_MODIFIED = "date_modified";
++			String NAME = "name";
++		}
++
++		public interface ArtistColumns {
++			String ARTIST = "artist";
++			String ARTIST_KEY = "artist_key";
++			String NUMBER_OF_ALBUMS = "number_of_albums";
++			String NUMBER_OF_TRACKS = "number_of_tracks";
++		}
++
+ 
+-		public static class Media {
++		public static class Media implements Audio.AudioColumns {
+ 			// constants of API 36 that native code and reflection look up by name
+ 			public static final String DEFAULT_SORT_ORDER = "title_key";
+ 			public static final String EXTRA_MAX_BYTES = "android.provider.MediaStore.extra.MAX_BYTES";
+@@ -476,7 +614,7 @@ public class MediaStore {
+ 			public static final String ENTRY_CONTENT_TYPE = "vnd.android.cursor.item/audio";
+ 		}
+ 
+-		public static class Artists {
++		public static class Artists implements BaseColumns, Audio.ArtistColumns {
+ 			// constants of API 36 that native code and reflection look up by name
+ 			public static final String DEFAULT_SORT_ORDER = "artist_key";
+ 
+@@ -491,14 +629,14 @@ public class MediaStore {
+ 			public static final String ENTRY_CONTENT_TYPE = "vnd.android.cursor.item/artist";
+ 
+ 			/* AOSP MediaStore.Audio.Artists.Albums */
+-			public static final class Albums {
++			public static final class Albums implements BaseColumns, Audio.AlbumColumns {
+ 				public static final Uri getContentUri(String volumeName, long artistId) {
+ 					return ContentUris.withAppendedId(Artists.getContentUri(volumeName), artistId).buildUpon().appendPath("albums").build();
+ 				}
+ 			}
+ 		}
+ 
+-		public static class Albums {
++		public static class Albums implements BaseColumns, Audio.AlbumColumns {
+ 			// constants of API 36 that native code and reflection look up by name
+ 			public static final String DEFAULT_SORT_ORDER = "album_key";
+ 
+@@ -513,7 +651,7 @@ public class MediaStore {
+ 			public static final String ENTRY_CONTENT_TYPE = "vnd.android.cursor.item/album";
+ 		}
+ 
+-		public static class Genres {
++		public static class Genres implements BaseColumns, Audio.GenresColumns {
+ 
+ 			public static Uri getContentUri(String volumeName) {
+ 				return AUTHORITY_URI.buildUpon().appendPath(volumeName).appendPath("audio").appendPath("genres").build();
+@@ -530,7 +668,7 @@ public class MediaStore {
+ 			}
+ 
+ 			/* AOSP MediaStore.Audio.Genres.Members */
+-			public static final class Members {
++			public static final class Members implements Audio.AudioColumns {
+ 				public static final Uri getContentUri(String volumeName, long genreId) {
+ 					return ContentUris.withAppendedId(Genres.getContentUri(volumeName), genreId).buildUpon().appendPath("members").build();
+ 				}
+@@ -542,7 +680,7 @@ public class MediaStore {
+ 			}
+ 		}
+ 
+-		public static class Playlists {
++		public static class Playlists implements BaseColumns, Audio.PlaylistsColumns {
+ 
+ 			public static Uri getContentUri(String volumeName) {
+ 				return AUTHORITY_URI.buildUpon().appendPath(volumeName).appendPath("audio").appendPath("playlists").build();
+@@ -555,7 +693,7 @@ public class MediaStore {
+ 			public static final String DEFAULT_SORT_ORDER = "name";
+ 
+ 			/* AOSP MediaStore.Audio.Playlists.Members */
+-			public static final class Members {
++			public static final class Members implements Audio.AudioColumns {
+ 				public static final Uri getContentUri(String volumeName, long playlistId) {
+ 					return ContentUris.withAppendedId(Playlists.getContentUri(volumeName), playlistId).buildUpon().appendPath("members").build();
+ 				}
+@@ -578,7 +716,7 @@ public class MediaStore {
+ 		}
+ 	}
+ 
+-	public static class Downloads {
++	public static class Downloads implements DownloadColumns {
+ 
+ 		public static Uri getContentUri(String volumeName) {
+ 			return AUTHORITY_URI.buildUpon().appendPath(volumeName).appendPath("downloads").build();
+@@ -603,7 +741,7 @@ public class MediaStore {
+ 			return ContentUris.withAppendedId(getContentUri(volumeName), rowId);
+ 		}
+ 
+-		public static class FileColumns {
++		public static class FileColumns implements MediaColumns {
+ 			// constants of API 36 that native code and reflection look up by name
+ 			public static final String MEDIA_TYPE = "media_type";
+ 			public static final String MIME_TYPE = "mime_type";
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index a7c4223..5da60ed 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -918,10 +918,14 @@ static void init_native_bridge(JNIEnv *env)
+ 	char *home = g_strdup(g_getenv("HOME"));
+ 	/* Android sets no HOME, and code looks up its user instead, which bionic only knows below 1080 and as an app's */
+ 	uid_t uid = getuid();
+-	if (uid < 1080 || (uid >= 10000 && uid < 20000))
++	if (uid < 1080 || (uid >= 10000 && uid < 20000)) {
+ 		g_unsetenv("HOME");
+-	else
+-		g_setenv("HOME", "/", TRUE);
++	} else {
++		// a folder it can write: Kodi keeps its files there, as it replaces only a HOME that is not set
++		char *data_dir = get_app_data_dir();
++		g_setenv("HOME", data_dir, TRUE);
++		g_free(data_dir);
++	}
+ 	g_setenv("ANDROID_ROOT", "/system", TRUE);
+ 	bool ok = InitializeNativeBridge(env, instruction_set);
+ 	g_unsetenv("ANDROID_ROOT");

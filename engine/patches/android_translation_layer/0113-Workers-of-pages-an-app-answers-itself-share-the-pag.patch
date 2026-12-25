@@ -1,0 +1,688 @@
+From a0655b693f847f9b00cf8bbaefa7fecf9d04155e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 20:21:32 +0000
+Subject: [PATCH] Workers of pages an app answers itself share the page's data,
+ databases in them can save, lines of text keep their lower ends
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../generated_headers/android_text_Layout.h   |  12 +-
+ src/api-impl-jni/text/android_text_Layout.c   |  53 ++++-
+ .../widgets/android_webkit_WebView.c          | 224 +++++++++++++++++-
+ src/api-impl-jni/widgets/web_worker.js        | 215 +++++++++++++++++
+ src/api-impl/android/text/Layout.java         |  16 +-
+ src/main-executable/atl.gresource.xml         |   1 +
+ 6 files changed, 509 insertions(+), 12 deletions(-)
+ create mode 100644 src/api-impl-jni/widgets/web_worker.js
+
+diff --git a/src/api-impl-jni/generated_headers/android_text_Layout.h b/src/api-impl-jni/generated_headers/android_text_Layout.h
+index 70b61c7..d09c8a6 100644
+--- a/src/api-impl-jni/generated_headers/android_text_Layout.h
++++ b/src/api-impl-jni/generated_headers/android_text_Layout.h
+@@ -240,10 +240,18 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw
+ /*
+  * Class:     android_text_Layout
+  * Method:    native_draw_custom_canvas
+- * Signature: (JLandroid/graphics/Canvas;Landroid/graphics/Paint;)V
++ * Signature: (JLandroid/graphics/Canvas;Landroid/graphics/Paint;I)V
+  */
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1custom_1canvas
+-  (JNIEnv *, jobject, jlong, jobject, jobject);
++  (JNIEnv *, jobject, jlong, jobject, jobject, jint);
++
++/*
++ * Class:     android_text_Layout
++ * Method:    native_draw_line
++ * Signature: (JJJI)V
++ */
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1line
++  (JNIEnv *, jobject, jlong, jlong, jlong, jint);
+ 
+ /*
+  * Class:     android_text_Layout
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 00cdf0e..1bd88fe 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -368,13 +368,64 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw(JNIEnv *env, jobjec
+ 	pango_layout_iter_free(pango_iter);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1custom_1canvas(JNIEnv *env, jobject object, jlong layout, jobject canvas, jobject paint)
++/* the layout with its lines far apart, so that a clip around one of them cuts off nothing of its letters */
++#define SPACED_LAYOUT_GAP (200 * PANGO_SCALE)
++static PangoLayout *spaced_layout(PangoLayout *layout)
++{
++	PangoLayout *spaced = g_object_get_data(G_OBJECT(layout), "atl-spaced");
++	guint serial = pango_layout_get_serial(layout);
++	if (spaced && GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(layout), "atl-spaced-serial")) == serial)
++		return spaced;
++	spaced = pango_layout_copy(layout);
++	pango_layout_set_line_spacing(spaced, 0);
++	pango_layout_set_spacing(spaced, SPACED_LAYOUT_GAP);
++	g_object_set_data_full(G_OBJECT(layout), "atl-spaced", spaced, g_object_unref);
++	g_object_set_data(G_OBJECT(layout), "atl-spaced-serial", GUINT_TO_POINTER(serial));
++	return spaced;
++}
++
++/* one line, at its place in the layout. The line table of a text with a small line height puts the lines closer
++ * together than their letters are high: AOSP then draws them over each other's bands, nothing is cut. */
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1line(JNIEnv *env, jobject object, jlong layout, jlong snapshot_ptr, jlong paint_ptr, jint line)
++{
++	PangoLayout *spaced = spaced_layout(_PTR(layout));
++	GtkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
++	struct AndroidPaint *android_paint = _PTR(paint_ptr);
++	PangoRectangle to, from;
++	PangoLayoutIter *iter = pango_layout_get_iter(_PTR(layout));
++	PangoLayoutIter *spaced_iter = pango_layout_get_iter(spaced);
++	for (int i = 0; i < line; i++) {
++		pango_layout_iter_next_line(iter);
++		pango_layout_iter_next_line(spaced_iter);
++	}
++	int baseline = pango_layout_iter_get_baseline(iter), spaced_baseline = pango_layout_iter_get_baseline(spaced_iter);
++	pango_layout_iter_get_line_extents(iter, NULL, &to);
++	pango_layout_iter_get_line_extents(spaced_iter, NULL, &from);
++	pango_layout_iter_free(iter);
++	pango_layout_iter_free(spaced_iter);
++
++	float x = android_paint->alignment == PANGO_ALIGN_LEFT ? 0 : (float)to.width / PANGO_SCALE;
++	if (android_paint->alignment == PANGO_ALIGN_CENTER)
++		x /= 2;
++	gtk_snapshot_save(snapshot);
++	gtk_snapshot_translate(snapshot, &GRAPHENE_POINT_INIT(-x, (float)(baseline - spaced_baseline) / PANGO_SCALE));
++	gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(-1e5f, (float)(from.y - SPACED_LAYOUT_GAP / 2) / PANGO_SCALE, 2e5f, (float)(from.height + SPACED_LAYOUT_GAP) / PANGO_SCALE));
++	android_paint_append_layout(snapshot, spaced, android_paint);
++	gtk_snapshot_pop(snapshot);
++	gtk_snapshot_restore(snapshot);
++}
++
++// only_line: -1 for all lines
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1draw_1custom_1canvas(JNIEnv *env, jobject object, jlong layout, jobject canvas, jobject paint, jint only_line)
+ {
+ 	PangoLayout *pango_layout = PANGO_LAYOUT(_PTR(layout));
++	int line = 0;
+ 
+ 	const gchar *text = pango_layout_get_text(pango_layout);
+ 	PangoLayoutIter *pango_iter = pango_layout_get_iter(pango_layout);
+ 	do {
++		if (only_line >= 0 && line++ != only_line)
++			continue;
+ 		PangoLayoutLine *pango_line = pango_layout_iter_get_line_readonly(pango_iter);
+ 
+ 		/* the line's length is in bytes of UTF-8, the Java string counts UTF-16 units: hand over
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 81912f2..a5d56df 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -1,7 +1,10 @@
+ #define _GNU_SOURCE
++#include <errno.h>
+ #include <fcntl.h>
+ #include <math.h>
+ #include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include <gio/gunixinputstream.h>
+ #include <gio/gunixsocketaddress.h>
+ #include <glib/gstdio.h>
+@@ -285,14 +288,34 @@ static gboolean intercept_take_document(guint64 page_id, const char *uri)
+ 	return ask;
+ }
+ 
++// for the pages whose document the app answered, see there
++static const char *worker_script(void)
++{
++	static GBytes *script = NULL;
++	if (g_once_init_enter_pointer(&script))
++		g_once_init_leave_pointer(&script, g_resources_lookup_data("/com/gitlab/android-translation-layer/android-translation-layer/web_worker.js", 0, NULL) ?: g_bytes_new_static("", 1));
++	return g_bytes_get_data(script, NULL); // GLib ends a resource's data with a zero byte
++}
++
++static GHashTable *intercept_origins; // page id -> origin of the document the app answered; under intercept_lock
++
++static char *uri_origin(const char *uri)
++{
++	const char *host = strstr(uri, "://");
++	return host ? g_strndup(uri, host + 3 - uri + strcspn(host + 3, "/?#")) : NULL;
++}
++
+ static gboolean frame_scripts_reply(JNIEnv *env, const char *request, GOutputStream *out)
+ {
+ 	(*env)->PushLocalFrame(env, 16);
+ 	char **field = g_strsplit(request, "\t", 3);
+ 	jobjectArray scripts = NULL;
++	gboolean answered = FALSE; // by the app: the page's document
+ 	if (g_strv_length(field) == 3) {
++		gpointer page = GUINT_TO_POINTER(g_ascii_strtoull(field[0], NULL, 10));
+ 		g_mutex_lock(&intercept_lock);
+-		jweak weak = g_hash_table_lookup(intercept_pages, GUINT_TO_POINTER(g_ascii_strtoull(field[0], NULL, 10)));
++		answered = intercept_origins && !g_strcmp0(g_hash_table_lookup(intercept_origins, page), field[1]);
++		jweak weak = g_hash_table_lookup(intercept_pages, page);
+ 		jobject this = weak ? (*env)->NewLocalRef(env, weak) : NULL;
+ 		g_mutex_unlock(&intercept_lock);
+ 		scripts = this ? J__WebView__internalFrameScripts(env, this, _JSTRING(field[1]), field[2][0] == '1') : NULL;
+@@ -305,13 +328,17 @@ static gboolean frame_scripts_reply(JNIEnv *env, const char *request, GOutputStr
+ 	g_strfreev(field);
+ 	g_autoptr(GString) reply = g_string_new(NULL);
+ 	jsize count = scripts ? (*env)->GetArrayLength(env, scripts) : 0;
+-	g_string_append_printf(reply, "%d\n", count);
++	g_string_append_printf(reply, "%d\n", answered ? MAX(count, 1) + 1 : count);
++	if (answered && !count) // no listener objects
++		g_string_append_printf(reply, "0\n%zu\n%s", strlen(worker_script()), worker_script());
+ 	for (jsize i = 0; i < count; i++) {
+ 		jstring script = (*env)->GetObjectArrayElement(env, scripts, i);
+ 		const char *chars = script ? (*env)->GetStringUTFChars(env, script, NULL) : NULL;
+ 		g_string_append_printf(reply, "%zu\n%s", chars ? strlen(chars) : 0, chars ? chars : "");
+ 		if (chars)
+ 			(*env)->ReleaseStringUTFChars(env, script, chars);
++		if (answered && !i)
++			g_string_append_printf(reply, "%zu\n%s", strlen(worker_script()), worker_script());
+ 	}
+ 	(*env)->PopLocalFrame(env, NULL);
+ 	return g_output_stream_write_all(out, reply->str, reply->len, NULL, NULL, NULL);
+@@ -530,6 +557,21 @@ static char *intercept_policy(const char *policy)
+ 		g_free(*directive);
+ 		*directive = extended;
+ 	}
++	// workers start as blobs (web_worker.js): add that to worker-src, or to a copy of what stands in for it
++	const char *stand_ins[] = {"worker-src", "child-src", "script-src", "default-src"};
++	for (int i = 0; i < G_N_ELEMENTS(stand_ins); i++) {
++		for (char **directive = directives; *directive; directive++) {
++			const char *name = *directive + strspn(*directive, " \t\r\n");
++			size_t length = strcspn(name, " \t\r\n");
++			if (length != strlen(stand_ins[i]) || g_ascii_strncasecmp(name, stand_ins[i], length))
++				continue;
++			g_autofree char *others = g_strjoinv(";", directives);
++			if (strstr(name + length, "'none'"))
++				return g_steal_pointer(&others);
++			// of two directives of one name the first counts
++			return g_strdup_printf("worker-src%s blob:;%s", name + length, others);
++		}
++	}
+ 	return g_strjoinv(";", directives);
+ }
+ 
+@@ -666,9 +708,179 @@ static void intercept_asked(GObject *source, GAsyncResult *result, gpointer user
+ 
+ static void main_frame_show(WebKitWebView *web_view, GBytes *response, const char *uri);
+ 
++/* the files of an origin's private file system for web_worker.js: atl-intercept://atl-files/<operation>/<token>[/<path>].
++ * "find" looks for the file named like the token in WebKit's storage and so learns the origin's folder; "read" gives a
++ * file's bytes; "write" has the smallest size the file had since the last one, its new size, and each changed range as
++ * position, length and bytes (numbers are 64 bits, little endian). */
++struct private_file_question {
++	WebKitURISchemeRequest *request;
++	char *storage; // WebKit's folder with one folder for each origin
++	GBytes *body;
++};
++
++static void private_file_question_free(struct private_file_question *question)
++{
++	g_object_unref(question->request);
++	g_free(question->storage);
++	g_bytes_unref(question->body);
++	g_free(question);
++}
++
++static GHashTable *private_file_folders; // token -> the origin's folder; under intercept_lock
++
++static gboolean private_file_find(const char *storage, const char *token)
++{
++	// <storage>/<top origin>/<origin>/FileSystem, both hashed
++	g_autoptr(GDir) tops = g_dir_open(storage, 0, NULL);
++	const char *top, *origin;
++	while (tops && (top = g_dir_read_name(tops))) {
++		g_autofree char *top_path = g_build_filename(storage, top, NULL);
++		g_autoptr(GDir) origins = g_dir_open(top_path, 0, NULL);
++		while (origins && (origin = g_dir_read_name(origins))) {
++			g_autofree char *folder = g_build_filename(top_path, origin, "FileSystem", NULL);
++			g_autofree char *file = g_build_filename(folder, token, NULL);
++			if (!g_file_test(file, G_FILE_TEST_IS_REGULAR))
++				continue;
++			g_mutex_lock(&intercept_lock);
++			if (!private_file_folders)
++				private_file_folders = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
++			g_hash_table_insert(private_file_folders, g_strdup(token), g_steal_pointer(&folder));
++			g_mutex_unlock(&intercept_lock);
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++// opens names[0]/names[1]/... below the folder of the token, never anything outside of it; -1 if there is no such file
++static int private_file_open(const char *token, char **names)
++{
++	g_mutex_lock(&intercept_lock);
++	g_autofree char *folder = private_file_folders ? g_strdup(g_hash_table_lookup(private_file_folders, token)) : NULL;
++	g_mutex_unlock(&intercept_lock);
++	int fd = folder && names[0] ? open(folder, O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;
++	for (char **name = names; fd >= 0 && *name; name++) {
++		g_autofree char *plain = g_uri_unescape_string(*name, "/");
++		int next = -1;
++		if (plain && plain[0] && strcmp(plain, ".") && strcmp(plain, ".."))
++			next = openat(fd, plain, O_NOFOLLOW | O_CLOEXEC | (name[1] ? O_PATH | O_DIRECTORY : O_RDWR));
++		close(fd);
++		fd = next;
++	}
++	return fd;
++}
++
++static gboolean private_file_write(int fd, const guint8 *data, gsize size)
++{
++	guint64 number[2];
++	if (size < sizeof(number))
++		return FALSE;
++	memcpy(number, data, sizeof(number));
++	if (ftruncate(fd, GUINT64_FROM_LE(number[0])))
++		return FALSE;
++	guint64 length = GUINT64_FROM_LE(number[1]);
++	for (gsize offset = sizeof(number); offset < size;) {
++		if (size - offset < sizeof(number))
++			return FALSE;
++		memcpy(number, data + offset, sizeof(number));
++		offset += sizeof(number);
++		guint64 position = GUINT64_FROM_LE(number[0]), count = GUINT64_FROM_LE(number[1]);
++		if (count > size - offset)
++			return FALSE;
++		while (count) {
++			ssize_t written = pwrite(fd, data + offset, count, position);
++			if (written < 0 && errno == EINTR)
++				continue;
++			if (written <= 0)
++				return FALSE;
++			offset += written;
++			position += written;
++			count -= written;
++		}
++	}
++	return !ftruncate(fd, length) && !fdatasync(fd);
++}
++
++static void private_file_thread(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
++{
++	struct private_file_question *question = task_data;
++	// "atl-intercept:", "", "atl-files", operation, token, path...
++	g_auto(GStrv) part = g_strsplit(webkit_uri_scheme_request_get_uri(question->request), "/", -1);
++	GBytes *answer = NULL;
++	// 24 random bytes
++	if (g_strv_length(part) >= 5 && g_str_has_prefix(part[4], ".atl-") && strlen(part[4]) == 53 && strspn(part[4] + 5, "0123456789abcdef") == 48) {
++		if (!strcmp(part[3], "find")) {
++			if (private_file_find(question->storage, part[4]))
++				answer = g_bytes_new(NULL, 0);
++		} else {
++			int fd = private_file_open(part[4], part + 5);
++			struct stat info;
++			if (fd < 0 || fstat(fd, &info) || !S_ISREG(info.st_mode)) {
++				// no such file
++			} else if (!strcmp(part[3], "write")) {
++				gsize size;
++				const guint8 *data = g_bytes_get_data(question->body, &size);
++				if (private_file_write(fd, data, size))
++					answer = g_bytes_new(NULL, 0);
++			} else if (!strcmp(part[3], "read")) {
++				guint8 *data = g_try_malloc(info.st_size + 1);
++				gsize size = 0;
++				ssize_t count = 0;
++				while (data && size < info.st_size && ((count = read(fd, data + size, info.st_size - size)) > 0 || (count < 0 && errno == EINTR)))
++					size += MAX(count, 0);
++				if (data && count >= 0)
++					answer = g_bytes_new_take(data, size);
++				else
++					g_free(data);
++			}
++			if (fd >= 0)
++				close(fd);
++		}
++	}
++	g_task_return_pointer(task, answer, (GDestroyNotify)g_bytes_unref);
++}
++
++static void private_file_answered(GObject *source, GAsyncResult *result, gpointer user_data)
++{
++	struct private_file_question *question = g_task_get_task_data(G_TASK(result));
++	g_autoptr(GBytes) answer = g_task_propagate_pointer(G_TASK(result), NULL);
++	g_autoptr(GInputStream) stream = answer ? g_memory_input_stream_new_from_bytes(answer) : g_memory_input_stream_new();
++	g_autoptr(WebKitURISchemeResponse) response = webkit_uri_scheme_response_new(stream, answer ? g_bytes_get_size(answer) : 0);
++	webkit_uri_scheme_response_set_content_type(response, "application/octet-stream");
++	webkit_uri_scheme_response_set_status(response, answer ? 200 : 404, NULL);
++	SoupMessageHeaders *headers = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
++	soup_message_headers_append(headers, "Access-Control-Allow-Origin", "*"); // who knows the token may read
++	webkit_uri_scheme_response_set_http_headers(response, headers);
++	webkit_uri_scheme_request_finish_with_response(question->request, response);
++}
++
++static void private_file_request(WebKitURISchemeRequest *request)
++{
++	struct private_file_question *question = g_new0(struct private_file_question, 1);
++	question->request = g_object_ref(request);
++	WebKitNetworkSession *session = webkit_web_view_get_network_session(webkit_uri_scheme_request_get_web_view(request));
++	question->storage = g_build_filename(webkit_website_data_manager_get_base_data_directory(webkit_network_session_get_website_data_manager(session)) ?: "/nonexistent", "storage", NULL);
++	g_autoptr(GOutputStream) body = g_memory_output_stream_new_resizable();
++	GInputStream *in = webkit_uri_scheme_request_get_http_body(request);
++	if (in) {
++		g_output_stream_splice(body, in, G_OUTPUT_STREAM_SPLICE_NONE, NULL, NULL);
++		g_object_unref(in);
++	}
++	g_output_stream_close(body, NULL, NULL);
++	question->body = g_memory_output_stream_steal_as_bytes(G_MEMORY_OUTPUT_STREAM(body));
++	GTask *task = g_task_new(NULL, NULL, private_file_answered, NULL);
++	g_task_set_task_data(task, question, (GDestroyNotify)private_file_question_free);
++	g_task_run_in_thread(task, private_file_thread);
++	g_object_unref(task);
++}
++
+ // WebKit's handler of the atl-intercept: scheme
+ static void intercept_request_cb(WebKitURISchemeRequest *request, gpointer user_data)
+ {
++	if (g_str_has_prefix(webkit_uri_scheme_request_get_uri(request), INTERCEPT_SCHEME "://atl-files/")) {
++		private_file_request(request);
++		return;
++	}
+ 	gpointer key, bytes = NULL;
+ 	gboolean document = FALSE;
+ 	g_mutex_lock(&intercept_lock);
+@@ -933,6 +1145,12 @@ static void main_frame_show(WebKitWebView *web_view, GBytes *response, const cha
+ 			charset = g_strstrip(g_strdup(charset_start + strlen("charset=")));
+ 	}
+ 	g_strfreev(line);
++	char *origin = uri_origin(uri);
++	g_mutex_lock(&intercept_lock);
++	if (!intercept_origins)
++		intercept_origins = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++	g_hash_table_insert(intercept_origins, GUINT_TO_POINTER(webkit_web_view_get_page_id(web_view)), origin);
++	g_mutex_unlock(&intercept_lock);
+ 	if (!mime_type || !strcmp(mime_type, "text/html")) {
+ 		GBytes *document = intercept_document(body);
+ 		g_bytes_unref(body);
+@@ -1591,6 +1809,8 @@ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *dec
+ /* Web APIs that Chromium's WebView has and that WebKitGTK contains, switched off by default */
+ static void enable_chromium_features(WebKitSettings *settings)
+ {
++	if (getenv("ATL_WEB_CONSOLE")) // for debugging: all messages of the pages, also those of workers
++		webkit_settings_set_enable_write_console_messages_to_stdout(settings, TRUE);
+ 	static const char *const names[] = {
+ 		"ScreenOrientationAPI",
+ 		"RequestIdleCallback",
+diff --git a/src/api-impl-jni/widgets/web_worker.js b/src/api-impl-jni/widgets/web_worker.js
+new file mode 100644
+index 0000000..d800998
+--- /dev/null
++++ b/src/api-impl-jni/widgets/web_worker.js
+@@ -0,0 +1,215 @@
++/* Runs in the pages whose document the app answered (WebViewClient.shouldInterceptRequest()), before their own scripts,
++ * and in their workers; see frame_scripts_reply() in android_webkit_WebView.c. In a worker, base is its script's URL.
++ *
++ * WebKit takes the URL of a worker's response for the worker's own, which is an atl-intercept: one when the app
++ * answered. The worker then has an origin that is not its page's: it finds none of the page's data, and WebKit ends the
++ * page's process when it asks for a lock (Logseq). So a worker of the page's origin starts as a blob, which has the
++ * page's origin, takes the script's URL for its location and loads the script. */
++(function install(base) {
++	var scope = self, Native = scope.Worker;
++	function absolute(url) {
++		try { return typeof url === "string" || url instanceof URL ? new URL(url, base).href : url; } catch (e) { return url; }
++	}
++	function blob(source) {
++		var url = URL.createObjectURL(new Blob([source], {type: "text/javascript"}));
++		setTimeout(function() { URL.revokeObjectURL(url); }, 60000);
++		return url;
++	}
++	if (Native) {
++		var origin = base ? new URL(base).origin : location.origin;
++		scope.Worker = new Proxy(Native, {construct: function(target, args, newTarget) {
++			var url = null;
++			try { url = new URL(args[0], base || document.baseURI); } catch (e) {}
++			if (url && url.origin === origin && /^https?:$/.test(url.protocol)) {
++				var href = JSON.stringify(url.href), prelude = "(" + install + ")(" + href + ");";
++				args = Array.prototype.slice.call(args);
++				if (args[1] && args[1].type === "module")
++					args[0] = blob("import " + JSON.stringify(blob(prelude)) + "; import " + href + ";");
++				else
++					args[0] = blob(prelude + "importScripts(" + href + ");");
++			}
++			return Reflect.construct(target, args, newTarget);
++		}});
++	}
++	if (!base)
++		return;
++	var url = new URL(base), place = {toString: {value: function() { return url.href; }}};
++	["href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash"].forEach(function(name) {
++		place[name] = {value: url[name], enumerable: true};
++	});
++	Object.defineProperty(scope, "location", {value: Object.create(WorkerLocation.prototype, place), configurable: true, enumerable: true});
++	var importScripts = scope.importScripts, fetch = scope.fetch, open = XMLHttpRequest.prototype.open;
++	scope.importScripts = function() { return importScripts.apply(scope, Array.prototype.map.call(arguments, absolute)); };
++	scope.fetch = function(resource, options) { return fetch.call(scope, absolute(resource), options); };
++	XMLHttpRequest.prototype.open = function(method, url) {
++		var args = Array.prototype.slice.call(arguments);
++		args[1] = absolute(url);
++		return open.apply(this, args);
++	};
++	["Request", "EventSource"].forEach(function(name) {
++		if (scope[name])
++			scope[name] = new Proxy(scope[name], {construct: function(target, args, newTarget) {
++				return Reflect.construct(target, [absolute(args[0])].concat(Array.prototype.slice.call(args, 1)), newTarget);
++			}});
++	});
++
++	/* FileSystemFileHandle.createSyncAccessHandle(): WebKitGTK (2.54) refuses it ("Backend does not support this
++	 * operation") and leaves the file locked, and SQLite's databases in the browser need it. Here the file is kept in
++	 * memory; flush(), close() and the end of the script that wrote take the changed blocks to the app process, which
++	 * writes them into WebKit's file (private_file_request() there). A file in the origin's private file system with a
++	 * name nobody can guess shows the app process which origin's files these are. */
++	if (!scope.FileSystemFileHandle || !scope.isSecureContext)
++		return;
++	var BLOCK = 4096, token = null;
++	function send(operation, path, body) {
++		var request = new XMLHttpRequest();
++		open.call(request, "POST", "atl-intercept://atl-files/" + operation + path, false);
++		request.responseType = "arraybuffer";
++		try { request.send(body); } catch (e) {}
++		if (request.status !== 200)
++			throw new DOMException("The file cannot be " + (operation === "read" ? "read" : "written"), "InvalidStateError");
++		return request.response;
++	}
++	function getToken(root) {
++		if (!token) {
++			var name = ".atl-" + Array.from(crypto.getRandomValues(new Uint8Array(24)), function(b) { return (b + 256).toString(16).slice(1); }).join("");
++			token = root.getFileHandle(name, {create: true}).then(function() {
++				try { send("find", "/" + name); } finally { root.removeEntry(name).catch(function() {}); }
++				return name;
++			});
++			token.catch(function() { token = null; });
++		}
++		return token;
++	}
++	function accessHandle(path, release) {
++		var data = new Uint8Array(send("read", path)), size = data.length, smallest = size, saved = size;
++		var cursor = 0, changed = new Set(), timer = 0, closed = false;
++		function check() {
++			if (closed)
++				throw new DOMException("The access handle is closed", "InvalidStateError");
++		}
++		function reserve(length) {
++			if (length <= data.length)
++				return;
++			var larger = new Uint8Array(Math.max(length, data.length * 2, BLOCK));
++			larger.set(data.subarray(0, size));
++			data = larger;
++		}
++		function save() {
++			clearTimeout(timer);
++			timer = 0;
++			if (!changed.size && smallest === saved && size === saved)
++				return;
++			var blocks = Array.from(changed).sort(function(a, b) { return a - b; }), ranges = [], total = 16;
++			for (var i = 0; i < blocks.length; i++) {
++				var start = blocks[i] * BLOCK, end = Math.min(start + BLOCK, size), last = ranges[ranges.length - 1];
++				if (start >= size)
++					break;
++				if (last && last[1] === start) {
++					last[1] = end;
++				} else {
++					ranges.push([start, end]);
++					total += 16;
++				}
++				total += end - start;
++			}
++			var body = new Uint8Array(total), view = new DataView(body.buffer), offset = 16;
++			view.setBigUint64(0, BigInt(smallest), true);
++			view.setBigUint64(8, BigInt(size), true);
++			ranges.forEach(function(range) {
++				view.setBigUint64(offset, BigInt(range[0]), true);
++				view.setBigUint64(offset + 8, BigInt(range[1] - range[0]), true);
++				body.set(data.subarray(range[0], range[1]), offset + 16);
++				offset += 16 + range[1] - range[0];
++			});
++			send("write", path, body);
++			changed.clear();
++			smallest = saved = size;
++		}
++		function saveSoon() {
++			if (!timer)
++				timer = setTimeout(save, 0);
++		}
++		function bytes(buffer) {
++			return ArrayBuffer.isView(buffer) ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength) : new Uint8Array(buffer);
++		}
++		function position(options) {
++			return options && options.at !== undefined ? Number(options.at) : cursor;
++		}
++		var methods = {
++			read: function(buffer, options) {
++				check();
++				var to = bytes(buffer), at = Math.min(position(options), size), part = data.subarray(at, Math.min(at + to.length, size));
++				to.set(part);
++				cursor = at + part.length;
++				return part.length;
++			},
++			write: function(buffer, options) {
++				check();
++				var from = bytes(buffer), at = position(options), end = at + from.length;
++				if (!from.length)
++					return 0;
++				reserve(end);
++				if (at > size)
++					data.fill(0, size, at);
++				data.set(from, at);
++				// what lies between the old end and this is new as well
++				for (var block = Math.floor(Math.min(at, size) / BLOCK); block * BLOCK < end; block++)
++					changed.add(block);
++				size = Math.max(size, end);
++				cursor = end;
++				saveSoon();
++				return from.length;
++			},
++			truncate: function(length) {
++				check();
++				length = Number(length);
++				reserve(length);
++				if (length > size)
++					data.fill(0, size, length);
++				size = length;
++				smallest = Math.min(smallest, size);
++				cursor = Math.min(cursor, size);
++				saveSoon();
++			},
++			getSize: function() {
++				check();
++				return size;
++			},
++			flush: function() {
++				check();
++				save();
++			},
++			close: function() {
++				if (closed)
++					return;
++				try { save(); } finally {
++					closed = true;
++					data = null;
++					release();
++				}
++			},
++		};
++		var handle = Object.create(scope.FileSystemSyncAccessHandle ? FileSystemSyncAccessHandle.prototype : Object.prototype);
++		Object.keys(methods).forEach(function(name) { Object.defineProperty(handle, name, {value: methods[name], configurable: true, writable: true}); });
++		return handle;
++	}
++	FileSystemFileHandle.prototype.createSyncAccessHandle = function() {
++		var file = this;
++		return navigator.storage.getDirectory().then(function(root) {
++			return Promise.all([root.resolve(file), getToken(root)]);
++		}).then(function(found) {
++			if (!found[0])
++				throw new DOMException("The file is not in the private file system", "InvalidStateError");
++			var path = "/" + found[1] + "/" + found[0].map(encodeURIComponent).join("/");
++			// one handle for a file at a time, also among workers; the lock goes with the worker
++			return new Promise(function(resolve, reject) {
++				navigator.locks.request("atl-file:" + found[0].join("/"), {ifAvailable: true}, function(lock) {
++					if (!lock)
++						throw new DOMException("The file is in use", "NoModificationAllowedError");
++					return new Promise(function(release) { resolve(accessHandle(path, release)); });
++				}).catch(reject);
++			});
++		});
++	};
++})()
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 5dd98ea..b440fe3 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -560,11 +560,12 @@ public class Layout {
+ 				drawPango(canvas, p.layout, p.x, lineShifts[p.firstLine], lines < p.lineCount ? native_get_line_bottom(p.layout, lines - 1) : -1);
+ 			} else {
+ 				for (int l = 0; l < lines; l++) {
+-					/* each line on its own: cut to its band, the first from the top and the last to the bottom */
+ 					canvas.save();
+-					canvas.clipRect(-1e6f, l == 0 ? -1e6f : native_get_line_top(p.layout, l) + lineShifts[p.firstLine + l],
+-					                1e6f, l == p.lineCount - 1 ? 1e6f : native_get_line_bottom(p.layout, l) + lineShifts[p.firstLine + l]);
+-					drawPango(canvas, p.layout, p.x, lineShifts[p.firstLine + l], -1);
++					canvas.translate(p.x, lineShifts[p.firstLine + l]);
++					if (canvas instanceof GskCanvas)
++						native_draw_line(p.layout, ((GskCanvas)canvas).snapshot, paint.paint, l);
++					else
++						native_draw_custom_canvas(p.layout, canvas, paint, l);
+ 					canvas.restore();
+ 				}
+ 			}
+@@ -580,7 +581,7 @@ public class Layout {
+ 		if (canvas instanceof GskCanvas)
+ 			native_draw(pango, ((GskCanvas)canvas).snapshot, paint.paint);
+ 		else
+-			native_draw_custom_canvas(pango, canvas, paint);
++			native_draw_custom_canvas(pango, canvas, paint, -1);
+ 		canvas.restore();
+ 	}
+ 
+@@ -753,7 +754,7 @@ public class Layout {
+ 		if (canvas instanceof GskCanvas)
+ 			native_draw(layout, ((GskCanvas)canvas).snapshot, paint.paint);
+ 		else
+-			native_draw_custom_canvas(layout, canvas, paint);
++			native_draw_custom_canvas(layout, canvas, paint, -1);
+ 		drawReplacements(canvas);
+ 		if (topPadding != 0)
+ 			canvas.restore();
+@@ -1503,7 +1504,8 @@ public class Layout {
+ 	protected native void native_set_ellipsize(long layout, int ellipsize_mode, float ellipsize_width);
+ 	protected native int native_get_ellipsis_count(long layout, int line);
+ 	protected native void native_draw(long layout, long snapshot, long paint);
+-	protected native void native_draw_custom_canvas(long layout, Canvas canvas, Paint paint);
++	protected native void native_draw_custom_canvas(long layout, Canvas canvas, Paint paint, int onlyLine);
++	private native void native_draw_line(long layout, long snapshot, long paint, int line);
+ 	protected native int native_get_line_for_offset(long layout, int offset);
+ 	protected native float native_get_primary_horizontal(long layout, int offset);
+ 	protected native float native_get_secondary_horizontal(long layout, int offset);
+diff --git a/src/main-executable/atl.gresource.xml b/src/main-executable/atl.gresource.xml
+index fcae2bb..1318fba 100644
+--- a/src/main-executable/atl.gresource.xml
++++ b/src/main-executable/atl.gresource.xml
+@@ -2,5 +2,6 @@
+ <gresources>
+   <gresource prefix="/com/gitlab/android-translation-layer/android-translation-layer">
+     <file alias="default-stylesheet.css">src/main-executable/css/default-stylesheet.css</file>
++    <file alias="web_worker.js">src/api-impl-jni/widgets/web_worker.js</file>
+   </gresource>
+ </gresources>

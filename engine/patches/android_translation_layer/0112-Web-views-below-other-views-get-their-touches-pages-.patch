@@ -1,0 +1,477 @@
+From 0be1b2e1997a3f59de46ef395305da2f2d72a865 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 20:01:34 +0000
+Subject: [PATCH] Web views below other views get their touches, pages open
+ real windows, frames load without asking the app
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android_webkit_WebView.h                  |   8 +
+ src/api-impl-jni/views/android_view_View.c    | 109 +++++++++++++
+ src/api-impl-jni/widgets/WrapperWidget.c      |   2 +
+ src/api-impl-jni/widgets/WrapperWidget.h      |   2 +
+ .../widgets/android_webkit_WebView.c          | 154 ++++++++++++++----
+ src/api-impl/android/webkit/WebView.java      |  36 ++--
+ 6 files changed, 265 insertions(+), 46 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_webkit_WebView.h b/src/api-impl-jni/generated_headers/android_webkit_WebView.h
+index b26f557..a46c5d2 100644
+--- a/src/api-impl-jni/generated_headers/android_webkit_WebView.h
++++ b/src/api-impl-jni/generated_headers/android_webkit_WebView.h
+@@ -819,6 +819,14 @@ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1authenticate
+ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1watchResources
+   (JNIEnv *, jobject, jlong, jboolean);
+ 
++/*
++ * Class:     android_webkit_WebView
++ * Method:    native_windowCreated
++ * Signature: (J)V
++ */
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1windowCreated
++  (JNIEnv *, jclass, jlong);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 1b740e0..72467b7 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -314,6 +314,10 @@ void remove_pointer_fast(GPtrArray *pointer_indices, struct pointer *pointer)
+ 	pointer->id = 0;
+ }
+ 
++/* the press that pick_web_view_below() had the root view dispatch before GTK got it, and the answer */
++static GdkEvent *dispatched_early = NULL;
++static gboolean dispatched_early_ret;
++
+ /* the release event that completed a click whose gesture could not be claimed */
+ static GdkEvent *action_up_already_handled = NULL;
+ 
+@@ -370,6 +374,8 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 
+ 	if (event == action_up_already_handled)
+ 		return true;
++	if (event == dispatched_early && WRAPPER_WIDGET(gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(event_controller)))->touch_root)
++		return gtk_event_controller_get_propagation_phase(GTK_EVENT_CONTROLLER(event_controller)) == GTK_PHASE_CAPTURE ? dispatched_early_ret : false;
+ 
+ 	uintptr_t id = (uintptr_t)gdk_event_get_event_sequence(event);
+ 	if (id > MAX_POINTERS - 1) // sequence id is a real pointer for drag and drop events
+@@ -844,6 +850,109 @@ static void hover_motion_cb(GtkEventControllerMotion *controller, double x, doub
+ 	call_hover_callback(wrapper->jobj, ACTION_HOVER_MOVE, x, y, raw_x, raw_y, hover_event_time(GTK_EVENT_CONTROLLER(controller)));
+ }
+ 
++/* the views that lie over a web view and left the running gesture to it */
++static GPtrArray *passed_views = NULL;
++
++static void set_passed_views(GPtrArray *views)
++{
++	for (guint i = 0; passed_views && i < passed_views->len; i++)
++		WRAPPER_WIDGET(g_ptr_array_index(passed_views, i))->passes_pointer = FALSE;
++	g_clear_pointer(&passed_views, g_ptr_array_unref);
++	passed_views = views;
++	for (guint i = 0; passed_views && i < passed_views->len; i++)
++		WRAPPER_WIDGET(g_ptr_array_index(passed_views, i))->passes_pointer = TRUE;
++}
++
++/* GTK sends a press to the widget it picks under the pointer. Where a view that handles its touches itself (a
++ * ComposeView) covers a web view, that is the wrong one if the view answers in its dispatch that nothing of its own
++ * lies there: AOSP then offers the touch to the web view below, but only GTK can hand WebKit an event. So the root
++ * view dispatches such a press before GTK picks, and when the web view is the one that takes it, the views above it
++ * are no targets until the gesture is over. Obsidian lays its page out this way. */
++static void pick_web_view_below(GdkSurface *surface, GdkEvent *event, GType web_view_type, GdkEvent *last_motion)
++{
++	GtkNative *native = gtk_native_get_for_surface(surface);
++	double x, y, off_x, off_y;
++	if (!native || !gdk_event_get_position(event, &x, &y))
++		return;
++	gtk_native_get_surface_transform(native, &off_x, &off_y);
++
++	GtkWidget *web_view = NULL;
++	WrapperWidget *root = NULL;
++	GPtrArray *above = g_ptr_array_new_with_free_func(g_object_unref);
++	for (int i = 0; i < 16; i++) {
++		GtkWidget *picked = gtk_widget_pick(GTK_WIDGET(native), x - off_x, y - off_y, GTK_PICK_DEFAULT);
++		web_view = picked ? gtk_widget_get_ancestor(picked, web_view_type) : NULL;
++		GtkWidget *wrapper = picked && !web_view ? gtk_widget_get_ancestor(picked, wrapper_widget_get_type()) : NULL;
++		if (!wrapper || WRAPPER_WIDGET(wrapper)->touch_root || WRAPPER_WIDGET(wrapper)->passes_pointer)
++			break;
++		WRAPPER_WIDGET(wrapper)->passes_pointer = TRUE;
++		g_ptr_array_add(above, g_object_ref(wrapper));
++	}
++	for (guint i = 0; i < above->len; i++)
++		WRAPPER_WIDGET(g_ptr_array_index(above, i))->passes_pointer = FALSE;
++	for (GtkWidget *w = above->len ? web_view : NULL; w && !root; w = gtk_widget_get_parent(w)) {
++		if (WRAPPER_IS_WIDGET(w) && WRAPPER_WIDGET(w)->touch_root)
++			root = WRAPPER_WIDGET(w);
++	}
++	GtkEventController *controller = root ? g_object_get_data(G_OBJECT(root), "on_intercept_touch_listener") : NULL;
++	if (!controller) {
++		g_ptr_array_unref(above);
++		return;
++	}
++
++	g_object_ref(web_view);
++	gboolean ret = on_event(GTK_EVENT_CONTROLLER_LEGACY(controller), event, NULL);
++	dispatched_early = event;
++	dispatched_early_ret = ret;
++	if (!ret && synthetic_propagation_failed == event && (propagation_handed_over == web_view || gtk_widget_is_ancestor(web_view, propagation_handed_over)) &&
++	    gtk_widget_get_mapped(web_view)) {
++		set_passed_views(above);
++		/* a button press goes where the pointer was seen last */
++		if (last_motion && gdk_event_get_surface(last_motion) == surface && gdk_event_get_event_type(event) == GDK_BUTTON_PRESS) {
++			gboolean handled;
++			g_signal_emit_by_name(surface, "event", last_motion, &handled);
++		}
++	} else {
++		g_ptr_array_unref(above);
++	}
++	g_object_unref(web_view);
++}
++
++/* sees each event before GTK does */
++static gboolean on_surface_event(GSignalInvocationHint *hint, guint n_values, const GValue *values, gpointer web_view_type)
++{
++	static GdkEvent *last_motion = NULL;
++	static gboolean running = FALSE;
++	GdkEvent *event = g_value_peek_pointer(&values[1]);
++	if (running || !event)
++		return TRUE;
++	running = TRUE;
++	GdkEventType type = gdk_event_get_event_type(event);
++	dispatched_early = NULL;
++	if (type == GDK_MOTION_NOTIFY || type == GDK_ENTER_NOTIFY) {
++		if (passed_views && !(gdk_event_get_modifier_state(event) & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)))
++			set_passed_views(NULL);
++		if (last_motion)
++			gdk_event_unref(last_motion);
++		last_motion = gdk_event_ref(event);
++	} else if ((type == GDK_BUTTON_PRESS || type == GDK_TOUCH_BEGIN) && pointer_indices && !pointer_indices->len) {
++		set_passed_views(NULL);
++		pick_web_view_below(g_value_get_object(&values[0]), event, (GType)web_view_type, last_motion);
++	}
++	running = FALSE;
++	return TRUE;
++}
++
++/* called for the first web view of the app */
++void view_watch_web_view_touches(GType web_view_type)
++{
++	static gulong hook = 0;
++	if (hook)
++		return;
++	g_type_ensure(GDK_TYPE_SURFACE);
++	hook = g_signal_add_emission_hook(g_signal_lookup("event", GDK_TYPE_SURFACE), 0, on_surface_event, (gpointer)web_view_type, NULL);
++}
++
+ void _setOnTouchListener(JNIEnv *env, jobject this, GtkWidget *widget)
+ {
+ 	GtkEventController *old_controller = g_object_get_data(G_OBJECT(widget), "on_touch_listener");
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index f320178..3b83ebf 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -632,6 +632,8 @@ gboolean wrapper_widget_lets_pointer_through(WrapperWidget *wrapper)
+ {
+ 	if (wrapper->touch_root || !wrapper->jobj)
+ 		return FALSE;
++	if (wrapper->passes_pointer)
++		return TRUE;
+ 	JNIEnv *env = get_jni_env();
+ 	gboolean ret = J__View__letsPointerThrough(env, wrapper->jobj);
+ 	if ((*env)->ExceptionCheck(env)) {
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 2bafadf..6e7d2d6 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -50,6 +50,7 @@ struct _WrapperWidget {
+ 	 * its bounds; setClipBounds() and setClipToOutline() clip the view itself */
+ 	gboolean clip_children;
+ 	gboolean fades_edges;
++	gboolean passes_pointer; // the running gesture is for the web view below, see pick_web_view_below()
+ 	gboolean has_clip_bounds;
+ 	graphene_rect_t clip_bounds;
+ 	gboolean has_outline_clip;
+@@ -87,6 +88,7 @@ int atl_android_meta_state(GdkModifierType state);
+ int atl_android_unicode_char(guint keyval);
+ void wrapper_widget_set_background(WrapperWidget *wrapper, GdkPaintable *paintable);
+ gboolean wrapper_widget_lets_pointer_through(WrapperWidget *wrapper);
++void view_watch_web_view_touches(GType web_view_type); // android_view_View.c
+ void wrapper_widget_set_shadow(WrapperWidget *wrapper, graphene_rect_t *rect, float radius, GskPath *path, float z, float alpha);
+ void wrapper_widget_set_outline_clip(WrapperWidget *wrapper, gboolean enabled, graphene_rect_t *rect, float radius, GskPath *path);
+ void wrapper_widget_update_overflow(GtkWidget *wrapper);
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 7dc7391..81912f2 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -1399,29 +1399,104 @@ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1watchResources(JNIEnv
+ 		g_signal_connect(web_view, "resource-load-started", G_CALLBACK(resource_load_started_cb), NULL);
+ }
+ 
+-static void open_new_window(WrapperWidget *wrapper, WebKitNavigationAction *action)
++static GdkRGBA web_view_accent_color(GtkWidget *web_view);
++static void drop_new_window(WebKitWebView *view);
++
++static WebKitWebView *new_web_view(WebKitWebView *related, WebKitSettings *settings)
++{
++	WebKitUserContentManager *own_content_manager = webkit_user_content_manager_new();
++	GtkWidget *webview = g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view", related, "user-content-manager", own_content_manager, "settings", settings, NULL);
++	g_object_unref(own_content_manager);
++	// the page gets this color when it is created, see web_view_css_changed()
++	GdkRGBA accent_color = web_view_accent_color(webview);
++	g_object_set_data_full(G_OBJECT(webview), "atl-accent-color", gdk_rgba_copy(&accent_color), (GDestroyNotify)gdk_rgba_free);
++	// never finalized, see park_web_view()
++	return g_object_ref(WEBKIT_WEB_VIEW(webview));
++}
++
++/* A window that a page opens (window.open(), a link with a target): the page may go on using it at once
++ * (postMessage(), w.document), so WebKit wants its view now, while the app hands over its WebView in a message
++ * (WebChromeClient.onCreateWindow()). The view for the window is made here, and the next WebView that the app
++ * creates gets it (native_constructor()); an app that hands over one it had before loads the URL there. */
++static WebKitWebView *new_window_view = NULL;
++
++static GtkWidget *create_cb(WebKitWebView *web_view, WebKitNavigationAction *action, WrapperWidget *wrapper)
+ {
+ 	JNIEnv *env = get_jni_env();
+ 	jobject this = webview_jobject(env, wrapper);
+ 	if (!this)
+-		return;
+-	J__WebView__internalNewWindow(env, this, _JSTRING(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action))),
+-	                              webkit_navigation_action_is_user_gesture(action));
++		return NULL;
++	jboolean gesture = webkit_navigation_action_is_user_gesture(action);
++	jstring uri = _JSTRING(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action)));
++	WebKitWebView *view = NULL;
++	if (!J__WebView__internalOpensWindows(env, this, gesture)) {
++		J__WebView__internalNewWindow(env, this, uri, gesture);
++	} else if (!new_window_view) {
++		new_window_view = view = new_web_view(web_view, webkit_web_view_get_settings(web_view));
++		if (!J__WebView__internalCreateWindow(env, this, uri, gesture, _INTPTR(view))) {
++			drop_new_window(view);
++			view = NULL;
++		}
++	}
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++	}
+ 	(*env)->DeleteLocalRef(env, this);
++	return view ? GTK_WIDGET(view) : NULL;
+ }
+ 
+-// window.open(); links ask decide_policy() before
+-static GtkWidget *create_cb(WebKitWebView *web_view, WebKitNavigationAction *action, WrapperWidget *wrapper)
++/* the app has answered: without a WebView that took the view, the window is gone */
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1windowCreated(JNIEnv *env, jclass class, jlong view_ptr)
+ {
+-	open_new_window(wrapper, action);
+-	return NULL;
++	WebKitWebView *view = _PTR(view_ptr);
++	drop_new_window(view);
++}
++
++/* asks the app's WebViewClient.shouldOverrideUrlLoading() */
++static void override_url_loading(WebKitWebView *web_view, WebKitPolicyDecision *decision, const char *uri, WrapperWidget *wrapper)
++{
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	// a page without its WebView doesn't navigate anywhere
++	jboolean overridden = this ? J__WebView__internalShouldOverrideUrlLoading(env, this, _JSTRING(uri)) : JNI_TRUE;
++	if (this)
++		(*env)->DeleteLocalRef(env, this);
++	if (overridden) {
++		post_set_stage(web_view, POST_NONE);
++		webkit_policy_decision_ignore(decision);
++	} else {
++		intercept_set_document(web_view, uri, TRUE);
++		webkit_policy_decision_use(decision);
++	}
++}
++
++struct frame_question {
++	WebKitPolicyDecision *decision;
++	WrapperWidget *wrapper;
++	char *uri;
++};
++
++static void frame_question_answered(GObject *source, GAsyncResult *result, gpointer user_data)
++{
++	struct frame_question *question = user_data;
++	WebKitWebView *web_view = WEBKIT_WEB_VIEW(source);
++	JSCValue *value = webkit_web_view_call_async_javascript_function_finish(web_view, result, NULL);
++	if (value && jsc_value_to_boolean(value))
++		webkit_policy_decision_use(question->decision);
++	else
++		override_url_loading(web_view, question->decision, question->uri, question->wrapper);
++	g_clear_object(&value);
++	g_object_unref(question->decision);
++	g_object_unref(question->wrapper);
++	g_free(question->uri);
++	g_free(question);
+ }
+ 
+ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, WrapperWidget *wrapper)
+ {
+ 	if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+-		open_new_window(wrapper, webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision)));
+-		webkit_policy_decision_ignore(decision);
++		webkit_policy_decision_use(decision); // goes on in create_cb()
+ 		return TRUE;
+ 	}
+ 	if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+@@ -1468,20 +1543,29 @@ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *dec
+ 			return TRUE;
+ 		}
+ 
+-		JNIEnv *env = get_jni_env();
+-		jobject this = webview_jobject(env, wrapper);
+-		// a page without its WebView doesn't navigate anywhere
+-		jboolean result = this ? J__WebView__internalShouldOverrideUrlLoading(env, this, _JSTRING(uri)) : JNI_TRUE;
+-		if (this)
+-			(*env)->DeleteLocalRef(env, this);
+-		if (result) {
+-			post_set_stage(web_view, POST_NONE);
+-			webkit_policy_decision_ignore(decision);
+-		} else {
+-			intercept_set_document(web_view, uri, TRUE);
++		/* AwContentBrowserClient::ShouldOverrideUrlLoading(): with http(s) and about: only the navigations of the main
++		 * frame can be overridden. WebKitGTK does not tell which frame navigates. about:blank is practically always a
++		 * new frame; for http(s), one that no user started may be a frame of the page: the page is asked first. */
++		if (g_ascii_strncasecmp(uri, "about:", strlen("about:")) == 0) {
+ 			webkit_policy_decision_use(decision);
++			return TRUE;
+ 		}
+-		return result;
++		if (!redirect && webkit_navigation_action_get_navigation_type(action) == WEBKIT_NAVIGATION_TYPE_OTHER &&
++		    !webkit_navigation_action_is_user_gesture(action) && g_str_has_prefix(uri, "http")) {
++			struct frame_question *question = g_new0(struct frame_question, 1);
++			question->decision = g_object_ref(decision);
++			question->wrapper = g_object_ref(wrapper);
++			question->uri = g_strdup(uri);
++			GVariantDict arguments;
++			g_variant_dict_init(&arguments, NULL);
++			g_variant_dict_insert(&arguments, "uri", "s", uri);
++			webkit_web_view_call_async_javascript_function(web_view,
++			    "for(const f of document.querySelectorAll('iframe,frame,object,embed'))if((f.src||f.data)===uri)return true;return false;", -1,
++			    g_variant_dict_end(&arguments), NULL, NULL, NULL, frame_question_answered, question);
++			return TRUE;
++		}
++		override_url_loading(web_view, decision, uri, wrapper);
++		return TRUE;
+ 	}
+ 	/* a response WebKit can't show, or one to be saved (Content-Disposition: attachment), is a download: as in
+ 	 * Chromium it goes to the app's DownloadListener (WebView.setDownloadListener()) and isn't loaded */
+@@ -1628,6 +1712,17 @@ static void wrapper_finalized(gpointer webview, GObject *wrapper)
+ 	g_queue_push_tail(&parked_web_views, webview);
+ }
+ 
++static void drop_new_window(WebKitWebView *view)
++{
++	if (new_window_view != view)
++		return;
++	new_window_view = NULL;
++	if (gtk_widget_get_parent(GTK_WIDGET(view)))
++		return;
++	park_web_view(view, NULL);
++	g_queue_push_tail(&parked_web_views, view);
++}
++
+ // a parked WebKitWebView that is done loading about:blank, or NULL
+ static WebKitWebView *take_parked_web_view(void)
+ {
+@@ -2235,8 +2330,11 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 	// getUserMedia() is there in Android's WebView (the page asks, onPermissionRequest() decides)
+ 	webkit_settings_set_enable_media_stream(settings, TRUE);
+ 	enable_chromium_features(settings);
+-	GtkWidget *webview = GTK_WIDGET(take_parked_web_view());
++	GtkWidget *webview = new_window_view && !gtk_widget_get_parent(GTK_WIDGET(new_window_view)) ? GTK_WIDGET(new_window_view) : NULL;
+ 	if (webview) {
++		// the window a page is opening right now, see create_cb()
++		webkit_web_view_set_settings(WEBKIT_WEB_VIEW(webview), settings);
++	} else if ((webview = GTK_WIDGET(take_parked_web_view()))) {
+ 		// what a new WebKitWebView has: default settings and background
+ 		webkit_web_view_set_settings(WEBKIT_WEB_VIEW(webview), settings);
+ 		webkit_web_view_set_background_color(WEBKIT_WEB_VIEW(webview), &(GdkRGBA){1.f, 1.f, 1.f, 1.f});
+@@ -2244,17 +2342,11 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 		history_set_floor(WEBKIT_WEB_VIEW(webview), webkit_back_forward_list_get_current_item(webkit_web_view_get_back_forward_list(WEBKIT_WEB_VIEW(webview))), TRUE);
+ 	} else {
+ 		WebKitWebView *related = g_weak_ref_get(&related_view);
+-		WebKitUserContentManager *own_content_manager = webkit_user_content_manager_new();
+-		webview = g_object_new(WEBKIT_TYPE_WEB_VIEW, "related-view", related, "user-content-manager", own_content_manager, "settings", settings, NULL);
+-		g_object_unref(own_content_manager);
++		webview = GTK_WIDGET(new_web_view(related, settings));
++		view_watch_web_view_touches(WEBKIT_TYPE_WEB_VIEW);
+ 		if (related)
+ 			g_object_unref(related);
+ 		g_weak_ref_set(&related_view, webview);
+-		// the page gets this color when it is created, see web_view_css_changed()
+-		GdkRGBA accent_color = web_view_accent_color(webview);
+-		g_object_set_data_full(G_OBJECT(webview), "atl-accent-color", gdk_rgba_copy(&accent_color), (GDestroyNotify)gdk_rgba_free);
+-		// never finalized, see park_web_view()
+-		g_object_ref(webview);
+ 	}
+ 	g_object_unref(settings);
+ 	/* a WebView that follows its page (wrap_content in a scrolling list) is laid out with height 0 until the page
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index 1413868..666a89b 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -939,29 +939,34 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 			webChromeClient.onCloseWindow(this);
+ 	}
+ 
+-	/* a link with target="_blank" or window.open(). As in Chromium (AwContentsClientBridge, AwWebContentsDelegate
+-	 * ::AddNewContents()): without setSupportMultipleWindows() the page opens in this view, with it the app gives a
+-	 * view for it. WebKit wants the new page at once where Android lets the app take its time, so the new view loads
+-	 * the address by itself and the two pages do not know each other (window.opener). */
++	/* a page opens a window: without setSupportMultipleWindows() it opens in this view */
+ 	@Export
+ 	void internalNewWindow(String url, boolean userGesture) {
+-		if (!userGesture && !getSettings().getJavaScriptCanOpenWindowsAutomatically())
+-			return;
+-		if (!getSettings().supportMultipleWindows()) {
++		if (!getSettings().supportMultipleWindows() && (userGesture || getSettings().getJavaScriptCanOpenWindowsAutomatically()))
+ 			openPage(url);
+-			return;
+-		}
+-		if (webChromeClient == null)
+-			return;
++	}
++
++	/* whether the page gets a window of its own from internalCreateWindow() */
++	@Export
++	boolean internalOpensWindows(boolean userGesture) {
++		return webChromeClient != null && getSettings().supportMultipleWindows() &&
++		    (userGesture || getSettings().getJavaScriptCanOpenWindowsAutomatically());
++	}
++
++	/* view: the WebKitWebView of the new window, which the next new WebView takes */
++	@Export
++	boolean internalCreateWindow(String url, boolean userGesture, long view) {
+ 		Handler handler = new Handler(Looper.getMainLooper()) {
+ 			@Override
+ 			public void handleMessage(android.os.Message message) {
+-				WebView view = ((WebViewTransport)message.obj).getWebView();
+-				if (view != null && !view.isDestroyed())
+-					view.openPage(url);
++				WebView webView = ((WebViewTransport)message.obj).getWebView();
++				boolean taken = webView != null && !webView.isDestroyed() && webView.webkitWidget() == view;
++				native_windowCreated(view);
++				if (webView != null && !webView.isDestroyed() && !taken)
++					webView.openPage(url);
+ 			}
+ 		};
+-		webChromeClient.onCreateWindow(this, false, userGesture, handler.obtainMessage(0, new WebViewTransport()));
++		return webChromeClient.onCreateWindow(this, false, userGesture, handler.obtainMessage(0, new WebViewTransport()));
+ 	}
+ 
+ 	private void openPage(String url) {
+@@ -2398,6 +2403,7 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	private native String native_getDataHistoryUrl(long widget);
+ 	private native String[] native_getHistory(long widget, int[] currentIndex);
+ 	private native void native_loadUrl(long widget, String url);
++	private static native void native_windowCreated(long view);
+ 	private native long native_enterFullscreen(long widget, long fullScreenWidget);
+ 	private native long native_exitFullscreen(long widget, long placeholder);
+ 	private static native void native_finishFileChooser(long request, String[] paths);

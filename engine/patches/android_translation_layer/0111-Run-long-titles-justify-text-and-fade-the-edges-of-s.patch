@@ -1,0 +1,480 @@
+From a40e967e4f6ab407e509e294b85a1bacb2531647 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 19:41:36 +0000
+Subject: [PATCH] Run long titles, justify text and fade the edges of scrolling
+ views
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../generated_headers/android_view_View.h     |   8 +
+ .../android_widget_TextView.h                 |   8 +
+ src/api-impl-jni/views/android_view_View.c    |   7 +
+ src/api-impl-jni/widgets/WrapperWidget.c      |  50 ++++++
+ src/api-impl-jni/widgets/WrapperWidget.h      |   1 +
+ .../widgets/android_widget_TextView.c         |  11 +-
+ src/api-impl/android/view/View.java           |  38 +++++
+ src/api-impl/android/widget/TextView.java     | 151 +++++++++++++++++-
+ 8 files changed, 268 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_view_View.h b/src/api-impl-jni/generated_headers/android_view_View.h
+index 3c283e3..b4a7943 100644
+--- a/src/api-impl-jni/generated_headers/android_view_View.h
++++ b/src/api-impl-jni/generated_headers/android_view_View.h
+@@ -755,6 +755,14 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setAccessibleName
+ JNIEXPORT void JNICALL Java_android_view_View_native_1setTooltipText
+   (JNIEnv *, jobject, jlong, jstring);
+ 
++/*
++ * Class:     android_view_View
++ * Method:    native_setFadingEdges
++ * Signature: (JZ)V
++ */
++JNIEXPORT void JNICALL Java_android_view_View_native_1setFadingEdges
++  (JNIEnv *, jobject, jlong, jboolean);
++
+ /*
+  * Class:     android_view_View
+  * Method:    native_setClipBounds
+diff --git a/src/api-impl-jni/generated_headers/android_widget_TextView.h b/src/api-impl-jni/generated_headers/android_widget_TextView.h
+index 59784aa..131761a 100644
+--- a/src/api-impl-jni/generated_headers/android_widget_TextView.h
++++ b/src/api-impl-jni/generated_headers/android_widget_TextView.h
+@@ -547,6 +547,14 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setFontPadding
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLetterSpacing
+   (JNIEnv *, jobject, jlong, jfloat);
+ 
++/*
++ * Class:     android_widget_TextView
++ * Method:    native_setLabelOpacity
++ * Signature: (F)V
++ */
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLabelOpacity
++  (JNIEnv *, jobject, jfloat);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 113dac9..1b740e0 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1310,6 +1310,13 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setRenderEffect(JNIEnv *en
+ 	gtk_widget_queue_draw(GTK_WIDGET(wrapper));
+ }
+ 
++JNIEXPORT void JNICALL Java_android_view_View_native_1setFadingEdges(JNIEnv *env, jobject this, jlong widget_ptr, jboolean enabled)
++{
++	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
++	wrapper->fades_edges = enabled;
++	gtk_widget_queue_draw(GTK_WIDGET(wrapper));
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1setClipBounds(JNIEnv *env, jobject this, jlong widget_ptr, jboolean enabled, jint left, jint top, jint right, jint bottom)
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 6a29aca..f320178 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -437,6 +437,54 @@ GskRenderNode *atl_stretch_node(GskRenderNode *node, float width, float height,
+ 
+ /* this is used to avoid queing layout changes in the middle of snapshotting */
+ int snapshot_in_progress = 0;
++/* one side of the mask: from start (transparent) to end (opaque) */
++static void append_fade(GdkSnapshot *snapshot, const graphene_rect_t *rect, float x0, float y0, float x1, float y1)
++{
++	const GskColorStop stops[] = {{0, {0, 0, 0, 0}}, {1, {0, 0, 0, 1}}};
++	gtk_snapshot_append_linear_gradient(snapshot, rect, &GRAPHENE_POINT_INIT(x0, y0), &GRAPHENE_POINT_INIT(x1, y1), stops, 2);
++}
++
++/* AOSP's fading edges (View.draw()) as a mask of what follows, up to the next pop; false: no edge fades now */
++static gboolean push_fading_edges(WrapperWidget *wrapper, GdkSnapshot *snapshot)
++{
++	JNIEnv *env = get_jni_env();
++	gboolean fades = J__View__computeFadingEdges(env, wrapper->jobj);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++		return FALSE;
++	}
++	if (!fades)
++		return FALSE;
++	float left = _GET_FLOAT_FIELD(wrapper->jobj, "fadeLeft"), top = _GET_FLOAT_FIELD(wrapper->jobj, "fadeTop");
++	float right = _GET_FLOAT_FIELD(wrapper->jobj, "fadeRight"), bottom = _GET_FLOAT_FIELD(wrapper->jobj, "fadeBottom");
++	float w = wrapper->real_width, h = wrapper->real_height;
++	gboolean both = (left > 0 || right > 0) && (top > 0 || bottom > 0);
++	gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_ALPHA);
++	if (both) // the vertical fade is the mask of the horizontal one
++		gtk_snapshot_push_mask(snapshot, GSK_MASK_MODE_ALPHA);
++	if (top > 0 || bottom > 0) {
++		if (top > 0)
++			append_fade(snapshot, &GRAPHENE_RECT_INIT(0, 0, w, top), 0, 0, 0, top);
++		gtk_snapshot_append_color(snapshot, &(GdkRGBA){0, 0, 0, 1}, &GRAPHENE_RECT_INIT(0, top, w, h - top - bottom));
++		if (bottom > 0)
++			append_fade(snapshot, &GRAPHENE_RECT_INIT(0, h - bottom, w, bottom), 0, h, 0, h - bottom);
++	}
++	if (both)
++		gtk_snapshot_pop(snapshot);
++	if (left > 0 || right > 0) {
++		if (left > 0)
++			append_fade(snapshot, &GRAPHENE_RECT_INIT(0, 0, left, h), 0, 0, left, 0);
++		gtk_snapshot_append_color(snapshot, &(GdkRGBA){0, 0, 0, 1}, &GRAPHENE_RECT_INIT(left, 0, w - left - right, h));
++		if (right > 0)
++			append_fade(snapshot, &GRAPHENE_RECT_INIT(w - right, 0, right, h), w, 0, w - right, 0);
++	}
++	if (both)
++		gtk_snapshot_pop(snapshot);
++	gtk_snapshot_pop(snapshot);
++	return TRUE;
++}
++
+ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+@@ -501,6 +549,8 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 			gtk_snapshot_push_rounded_clip(snapshot, &wrapper->outline_clip);
+ 		clips++;
+ 	}
++	if (wrapper->fades_edges && wrapper->jobj && wrapper->real_width > 0 && wrapper->real_height > 0 && push_fading_edges(wrapper, snapshot))
++		clips++;
+ 	if (wrapper->have_custom_draw_method) {
+ 		JNIEnv *env = get_jni_env();
+ 		/* AOSP: EdgeEffect.draw() stretches the RenderNode of the view it draws into; View clears the
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 6bde6bb..2bafadf 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -49,6 +49,7 @@ struct _WrapperWidget {
+ 	/* clipping like AOSP: clipChildren of the view (as a parent, default on) clips each child to
+ 	 * its bounds; setClipBounds() and setClipToOutline() clip the view itself */
+ 	gboolean clip_children;
++	gboolean fades_edges;
+ 	gboolean has_clip_bounds;
+ 	graphene_rect_t clip_bounds;
+ 	gboolean has_outline_clip;
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index f0a246e..833e30c 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -191,8 +191,15 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAlignment(JNIEnv
+ 		return;
+ 	gtk_label_set_xalign(label, xalign);
+ 	gtk_label_set_yalign(label, yalign);
+-	/* Pango's left is the side where the text of a paragraph starts */
+-	gtk_label_set_justify(label, start == 0.5f ? GTK_JUSTIFY_CENTER : start == 1.f ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
++	/* Pango's left is the side where the text of a paragraph starts; 2 is JUSTIFIED */
++	gtk_label_set_justify(label, start == 2.f ? GTK_JUSTIFY_FILL : start == 0.5f ? GTK_JUSTIFY_CENTER : start == 1.f ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLabelOpacity(JNIEnv *env, jobject this, jfloat opacity)
++{
++	GtkLabel *label = box_get_label(env, _PTR(_GET_LONG_FIELD(this, "widget")));
++	if (label)
++		gtk_widget_set_opacity(GTK_WIDGET(label), opacity);
+ }
+ 
+ /* AOSP's TextView includes the font padding by default (includeFontPadding): its first line starts
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 323c489..264a921 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1398,6 +1398,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 			setFitsSystemWindows(true);
+ 		if (a.peekValue(com.android.internal.R.styleable.View_keyboardNavigationCluster) != null)
+ 			setKeyboardNavigationCluster(a.getBoolean(com.android.internal.R.styleable.View_keyboardNavigationCluster, true));
++		int fadingEdges = a.getInt(com.android.internal.R.styleable.View_requiresFadingEdge, 0);
++		if (fadingEdges != 0) { // horizontal 0x1000, vertical 0x2000
++			mFadingEdgeLength = a.getDimensionPixelSize(com.android.internal.R.styleable.View_fadingEdgeLength, mFadingEdgeLength);
++			setHorizontalFadingEdgeEnabled((fadingEdges & 0x1000) != 0);
++			setVerticalFadingEdgeEnabled((fadingEdges & 0x2000) != 0);
++		}
+ 		if (a.hasValue(com.android.internal.R.styleable.View_backgroundTint))
+ 			backgroundTint = a.getColor(com.android.internal.R.styleable.View_backgroundTint, 0);
+ 		if (a.hasValue(com.android.internal.R.styleable.View_background)) {
+@@ -7397,6 +7403,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	public void setHorizontalFadingEdgeEnabled(boolean enabled) {
+ 		mHorizontalFadingEdgeEnabled = enabled;
++		updateFadingEdges();
+ 	}
+ 
+ 	public boolean isVerticalFadingEdgeEnabled() {
+@@ -7405,6 +7412,37 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	public void setVerticalFadingEdgeEnabled(boolean enabled) {
+ 		mVerticalFadingEdgeEnabled = enabled;
++		updateFadingEdges();
++	}
++
++	private void updateFadingEdges() {
++		boolean enabled = mHorizontalFadingEdgeEnabled || mVerticalFadingEdgeEnabled;
++		gtk(() -> native_setFadingEdges(widget, enabled));
++	}
++	private native void native_setFadingEdges(long widget, boolean enabled);
++
++	/* the lengths that native code fades at each draw */
++	private float fadeLeft, fadeTop, fadeRight, fadeBottom;
++
++	/* AOSP View.draw(), step 2 and 5: the lengths at the edges where the view shows less and less of itself;
++	 * false if there are none. AOSP fades what is drawn over the background, ATL the view as a whole, so one
++	 * with a background of its own keeps hard edges. */
++	@Export
++	private boolean computeFadingEdges() {
++		fadeLeft = fadeTop = fadeRight = fadeBottom = 0;
++		if (background != null)
++			return false;
++		if (mVerticalFadingEdgeEnabled) {
++			int length = Math.min(fadingEdgeLength(), (getHeight() - getPaddingTop() - getPaddingBottom()) / 2);
++			fadeTop = length * Math.max(0, Math.min(1, getTopFadingEdgeStrength()));
++			fadeBottom = length * Math.max(0, Math.min(1, getBottomFadingEdgeStrength()));
++		}
++		if (mHorizontalFadingEdgeEnabled) {
++			int length = Math.min(fadingEdgeLength(), (getWidth() - getPaddingLeft() - getPaddingRight()) / 2);
++			fadeLeft = length * Math.max(0, Math.min(1, getLeftFadingEdgeStrength()));
++			fadeRight = length * Math.max(0, Math.min(1, getRightFadingEdgeStrength()));
++		}
++		return fadeLeft > 1 || fadeTop > 1 || fadeRight > 1 || fadeBottom > 1;
+ 	}
+ 
+ 	public void setFadingEdgeLength(int length) {
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index f7bde9c..bc74392 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -279,7 +279,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 					setEllipsize(TextUtils.TruncateAt.END);
+ 					break;
+ 				case ELLIPSIZE_MARQUEE:
+-					// AOSP also fades the edge (setHorizontalFadingEdgeEnabled()); there is no scrolling text
++					// AOSP also fades the edge (setHorizontalFadingEdgeEnabled())
+ 					setEllipsize(TextUtils.TruncateAt.MARQUEE);
+ 					break;
+ 				case ELLIPSIZE_NONE:
+@@ -294,6 +294,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 				setAllCaps(allCaps);
+ 			}
+ 
++			setJustificationMode(a.getInt(com.android.internal.R.styleable.TextView_justificationMode, Layout.JUSTIFICATION_MODE_NONE));
++
+ 			// AOSP attribute loop: the selection handles, loaded when first asked for
+ 			mTextSelectHandleLeftRes = a.getResourceId(com.android.internal.R.styleable.TextView_textSelectHandleLeft, 0);
+ 			mTextSelectHandleRightRes = a.getResourceId(com.android.internal.R.styleable.TextView_textSelectHandleRight, 0);
+@@ -362,12 +364,15 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		} else {
+ 			text = TextUtils.stringOrSpannedString(text);
+ 		}
++		boolean sameText = mMarquee != null && TextUtils.equals(this.text, text);
+ 		this.text = text;
+ 		/* as AOSP's setText(): the transformation decides what is shown (getText() stays the text that was set) */
+ 		mTransformed = mTransformation == null ? this.text : mTransformation.getTransformation(this.text, this);
+ 		updateNativeText();
+ 		if (isRtlText() != mRtlText)
+ 			applyAlignment();
++		if (!sameText) // (players set the title again and again)
++			updateMarquee();
+ 		if (!isLayoutRequested())
+ 			requestLayout();
+ 		if (notify) {
+@@ -1425,7 +1430,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 
+ 	void applyNativeAlignment(float start, float yalign) {
+ 		final float xalign = mRtlText ? 1 - start : start;
+-		gtk(() -> native_setAlignment(xalign, yalign, start));
++		final boolean justify = start == 0 && mJustificationMode != Layout.JUSTIFICATION_MODE_NONE;
++		gtk(() -> native_setAlignment(xalign, yalign, justify ? JUSTIFIED : start));
+ 	}
+ 
+ 	@Override
+@@ -1433,6 +1439,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		super.onRtlPropertiesChanged(layoutDirection);
+ 		applyAlignment();
+ 	}
++	private static final float JUSTIFIED = 2;
+ 	private native void native_setAlignment(float xalign, float yalign, float start);
+ 
+ 	/* like AOSP: the baseline of the first line, below the top padding and moved by the vertical
+@@ -1772,6 +1779,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		super.onLayout(changed, l, t, r, b);
+ 		if (isAutoSizeEnabled())
+ 			autoSizeText();
++		if (changed || mMarquee == null)
++			updateMarquee();
+ 	}
+ 
+ 	private void autoSizeText() {
+@@ -2086,6 +2095,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 	@Override
+ 	protected void onFocusChanged(boolean gainFocus, int direction, Rect previouslyFocusedRect) {
+ 		super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
++		updateMarquee();
+ 		if (mError == null)
+ 			return;
+ 		if (gainFocus)
+@@ -2098,6 +2108,134 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 	protected void onDetachedFromWindow() {
+ 		super.onDetachedFromWindow();
+ 		hideErrorPopup();
++		stopMarquee();
++	}
++
++	/* --- running text (ellipsize="marquee") ---
++	 * AOSP TextView.Marquee: a line that is too long runs through the view while the view is selected or focused.
++	 * The label shows it ellipsized otherwise; while it runs, the label is transparent and the overlay draws it. */
++	private Marquee mMarquee;
++
++	private final class Marquee extends Drawable implements android.view.Choreographer.FrameCallback {
++		private static final int DELAY = 1200;       // ms, before each run
++		private static final int DP_PER_SECOND = 30;
++
++		final Layout layout;
++		final int width;
++		private final float pixelsPerMs;
++		private long frameDelay;
++		private final float ghostStart, ghostOffset, maxScroll;
++		private float scroll;
++		private long lastFrame;                      // 0: the run has not begun
++		private int repeats = mMarqueeRepeatLimit;   // negative: for ever
++
++		Marquee(Layout layout, float lineWidth, int width) {
++			this.layout = layout;
++			this.width = width;
++			float gap = width / 3f;
++			ghostStart = lineWidth - width + gap;
++			ghostOffset = lineWidth + gap;
++			maxScroll = ghostStart + width;
++			pixelsPerMs = DP_PER_SECOND * getResources().getDisplayMetrics().density / 1000f;
++			frameDelay = (long)(0.8f / pixelsPerMs); // more often than once a pixel would only cost power
++			begin();
++		}
++
++		private void begin() {
++			scroll = 0;
++			lastFrame = 0;
++			postDelayed(mBegin, DELAY);
++		}
++
++		private final Runnable mBegin = () -> {
++			lastFrame = System.nanoTime();
++			android.view.Choreographer.getInstance().postFrameCallbackDelayed(this, frameDelay);
++		};
++
++		@Override
++		public void doFrame(long frameTimeNanos) {
++			if (mMarquee != this)
++				return;
++			if (!isShown()) { // looks again now and then
++				lastFrame = 0;
++				postDelayed(mBegin, DELAY);
++				return;
++			}
++			long now = System.nanoTime();
++			scroll += (now - lastFrame) / 1000000f * pixelsPerMs;
++			lastFrame = now;
++			if (scroll > maxScroll) {
++				if (repeats > 0 && --repeats == 0) {
++					stopMarquee();
++					return;
++				}
++				begin();
++			} else {
++				android.view.Choreographer.getInstance().postFrameCallbackDelayed(this, frameDelay);
++			}
++			invalidateSelf();
++		}
++
++		void end() {
++			removeCallbacks(mBegin);
++			android.view.Choreographer.getInstance().removeFrameCallback(this);
++		}
++
++		@Override
++		public void draw(Canvas canvas) {
++			TextPaint textPaint = getPaint();
++			textPaint.setColor(getCurrentTextColor());
++			textPaint.drawableState = getDrawableState();
++			canvas.save();
++			canvas.clipRect(getCompoundPaddingLeft(), 0, getCompoundPaddingLeft() + width, getHeight());
++			int direction = layout.getParagraphDirection(0);
++			canvas.translate(getCompoundPaddingLeft() + direction * -scroll - (direction < 0 ? layout.getWidth() - width : 0),
++			                 getBaseline() - layout.getLineBaseline(0)); // on the line of the label
++			layout.draw(canvas);
++			if (scroll > ghostStart) {
++				canvas.translate(direction * ghostOffset, 0);
++				layout.draw(canvas);
++			}
++			canvas.restore();
++		}
++	}
++
++	private void stopMarquee() {
++		if (mMarquee == null)
++			return;
++		mMarquee.end();
++		getOverlay().remove(mMarquee);
++		mMarquee = null;
++		gtk(() -> native_setLabelOpacity(1));
++	}
++
++	private native void native_setLabelOpacity(float opacity);
++
++	/* AOSP TextView.canMarquee() and startMarquee(); called when something of it changed */
++	private void updateMarquee() {
++		if (mEllipsize != TextUtils.TruncateAt.MARQUEE && mMarquee == null)
++			return;
++		stopMarquee();
++		int width = getWidth() - getCompoundPaddingLeft() - getCompoundPaddingRight();
++		if (mEllipsize != TextUtils.TruncateAt.MARQUEE || width <= 0 || !(isSelected() || isFocused()) || !isAttachedToWindow() || mParagraphText
++		    || mTransformed == null || !(mSingleLine || (mMaxMode == LINES && mMaximum == 1)) || this instanceof Button || this instanceof EditText)
++			return;
++		int lineWidth = (int)Math.ceil(Layout.getDesiredWidth(mTransformed, getPaint()));
++		if (lineWidth <= width)
++			return;
++		Layout layout = StaticLayout.Builder.obtain(mTransformed, 0, mTransformed.length(), getPaint(), lineWidth + 1)
++		    .setIncludePad(include_padding).setMaxLines(1).build();
++		mMarquee = new Marquee(layout, lineWidth, width);
++		getOverlay().add(mMarquee);
++		gtk(() -> native_setLabelOpacity(0));
++	}
++
++	@Override
++	public void setSelected(boolean selected) {
++		boolean wasSelected = isSelected();
++		super.setSelected(selected);
++		if (selected != wasSelected)
++			updateMarquee();
+ 	}
+ 
+ 	/** AOSP getError(): mEditor == null ? null : mEditor.mError (in ATL an input type stands for the Editor, see mInputType) */
+@@ -2164,7 +2302,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 	}
+ 	private native void native_setLetterSpacing(long widget, float spacing);
+ 
+-	/* AOSP mMarqueeRepeatLimit (default 3); ATL does not scroll marquee text (ellipsizes it), so only kept */
++	/* AOSP mMarqueeRepeatLimit */
+ 	private int mMarqueeRepeatLimit = 3;
+ 
+ 	public void setMarqueeRepeatLimit(int marqueeLimit) {
+@@ -2181,9 +2319,13 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		return mJustificationMode;
+ 	}
+ 
+-	/** AOSP setJustificationMode(): the mode is kept; the layout of ATL does not justify */
++	/** AOSP setJustificationMode() */
+ 	public void setJustificationMode(int justificationMode) {
++		if (justificationMode == mJustificationMode)
++			return;
+ 		mJustificationMode = justificationMode;
++		mParagraphLayout = null;
++		applyAlignment();
+ 		requestLayout();
+ 		invalidate();
+ 	}
+@@ -3276,6 +3418,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 			mEllipsize = where;
+ 
+ 			updateLines();
++			updateMarquee();
+ 			requestLayout();
+ 			invalidate();
+ 		}
