@@ -226,7 +226,7 @@ steps = ["wait 30", "try Apply", "wait 10", "see Story|Singleplayer|SuperTuxKart
 name = "Mindustry"
 package = "io.anuke.mindustry"
 kind = "game"
-steps = ["wait 5", "tap 57 55", "wait 2", "tap Fork", "wait 2", "tap Play", "wait 10", "changes drag 50 40 30 60"]
+steps = ["wait 12", "tap 57 55", "wait 2", "tap Fork", "wait 2", "tap Play", "wait 10", "changes drag 50 40 30 60"]
 
 [[app]]
 name = "Luanti"
@@ -622,3 +622,57 @@ name = "Chord Reader 2"
 package = "org.hollowbamboo.chordreader2"
 kind = "tool"
 steps = ["see bluetooth page", "tap 69 67", "gone bluetooth page"]
+
+[[app]]
+name = "wuDict"
+package = "com.legbehindneck.wudict"
+kind = "reading"
+steps = ["see Quick actions", "tap Add dictionaries", "gone Quick actions"]
+
+[[app]]
+name = "NFC Radio"
+package = "com.trapplab.nfc_radio"
+kind = "media"
+steps = ["see Create Music Collections", "tap SKIP", "see build your radio"]
+
+[[app]]
+name = "IsMyWebsiteUp"
+package = "io.github.ismywebsiteup"
+kind = "network"
+steps = ["see Swipe to read", "tap 94 93", "gone Swipe to read"]
+
+[[app]]
+name = "AAAAXY"
+package = "io.github.divverent.aaaaxy"
+kind = "game"
+steps = ["wait 10", "changes hold 15 75"]
+
+[[app]]
+name = "Huallet"
+package = "wtf.chihuahua.huallet"
+kind = "tool"
+steps = ["see Welcome to Huallet", "tap Create a new wallet", "gone Import from computer"]
+
+[[app]]
+name = "Pocket Paint"
+package = "org.catrobat.paintroid"
+kind = "drawing"
+steps = ["see Brush", "changes drag 40 45 60 65"]
+
+[[app]]
+name = "Guitar Fretboard Trainer"
+package = "com.simonslater.guitarfretboardtrainer"
+kind = "tool"
+steps = ["see Beginner", "tap LEARN A STRING", "gone Beginner"]
+
+[[app]]
+name = "Fossify Contacts"
+package = "org.fossify.contacts"
+kind = "tool"
+steps = ["tap 96 86.7", "tap First name", "type Ada", "tap Surname", "type Lovelace", "tap 93.7 9.6", "gone Surname", "see Ada Lovelace"]
+
+[[app]]
+name = "Etar"
+package = "ws.xsoh.etar"
+kind = "tool"
+steps = ["see Week|Mon", "tap 96 94.4", "tap Event name", "type Tea with Ada", "tap DONE", "gone Description", "tap Tea with Ada", "see Add reminder"]

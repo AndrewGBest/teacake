@@ -1,0 +1,25 @@
+From 5a7321205caf26374d193f1c02ec6b7adc114ea6 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 06:00:37 +0000
+Subject: [PATCH] dex2oat: no debug information by default, which was over a
+ third of the compiled files
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ art/compiler/driver/compiler_options.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/art/compiler/driver/compiler_options.h b/art/compiler/driver/compiler_options.h
+index 94866ea7..0ab5ff19 100644
+--- a/art/compiler/driver/compiler_options.h
++++ b/art/compiler/driver/compiler_options.h
+@@ -66,7 +66,7 @@ class CompilerOptions final {
+   static const size_t kDefaultTinyMethodThreshold = 20;
+   static const size_t kDefaultNumDexMethodsThreshold = 900;
+   static constexpr double kDefaultTopKProfileThreshold = 90.0;
+-  static const bool kDefaultGenerateDebugInfo = true;
++  static const bool kDefaultGenerateDebugInfo = false;
+   static const bool kDefaultGenerateMiniDebugInfo = false;
+   static const size_t kDefaultInlineMaxCodeUnits = 32;
+   static constexpr size_t kUnsetInlineMaxCodeUnits = -1;

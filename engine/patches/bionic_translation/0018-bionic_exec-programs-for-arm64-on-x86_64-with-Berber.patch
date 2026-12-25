@@ -1,0 +1,186 @@
+From 93767a88415b4168e38878bf20f8dd79091a04b4 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 04:32:16 +0000
+Subject: [PATCH] bionic_exec: programs for arm64 on x86_64, with Berberis; no
+ line per packed relocation
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ linker/exec.c                 | 13 +++++--
+ linker/linker.c               |  5 ---
+ main_executable/bionic_exec.c | 67 ++++++++++++++++++++++++++++++++++-
+ main_executable/liblog.c      |  6 ++++
+ 4 files changed, 82 insertions(+), 9 deletions(-)
+
+diff --git a/linker/exec.c b/linker/exec.c
+index 8860464..96fafa3 100644
+--- a/linker/exec.c
++++ b/linker/exec.c
+@@ -2,7 +2,7 @@
+  * Programs for Android: apps ship them in their native library directory (lib/<abi>/libNAME.so, an executable with
+  * the interpreter /system/bin/linker64) and start them with ProcessBuilder or execve(). The kernel cannot start
+  * them here, there is no such interpreter; bionic_exec (main_executable/bionic_exec.c) loads them with the shim
+- * linker instead.
++ * linker instead. On x86_64 it also takes programs for arm64, which Berberis translates.
+  */
+ #include <alloca.h>
+ #include <elf.h>
+@@ -18,7 +18,8 @@
+ 
+ #define SYSTEM_BIN "/system/bin/"
+ 
+-/* whether the file is an executable for Android and this processor. Only async-signal-safe calls here and below:
++/* whether bionic_exec can run the file: an executable for Android and this processor, or on x86_64 any for arm64
++ * (static ones too: the kernel cannot run these either). Only async-signal-safe calls here and below:
+  * they run between fork() and execve(). */
+ static bool is_android_program(const char *file)
+ {
+@@ -30,7 +31,7 @@ static bool is_android_program(const char *file)
+ 	if (pread(fd, &header, sizeof(header), 0) == sizeof(header) && !memcmp(header.e_ident, ELFMAG, SELFMAG) &&
+ 	    header.e_ident[EI_CLASS] == (sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32) &&
+ #if defined(__x86_64__)
+-	    header.e_machine == EM_X86_64 &&
++	    (header.e_machine == EM_X86_64 || header.e_machine == EM_AARCH64) &&
+ #elif defined(__aarch64__)
+ 	    header.e_machine == EM_AARCH64 &&
+ #elif defined(__i386__)
+@@ -39,6 +40,12 @@ static bool is_android_program(const char *file)
+ 	    header.e_machine == EM_ARM &&
+ #endif
+ 	    header.e_phentsize == sizeof(ElfW(Phdr))) {
++#if defined(__x86_64__)
++		if (header.e_machine == EM_AARCH64) {
++			close(fd);
++			return header.e_type == ET_EXEC || header.e_type == ET_DYN;
++		}
++#endif
+ 		for (int i = 0; i < header.e_phnum && !found; i++) {
+ 			ElfW(Phdr) segment;
+ 			char interpreter[sizeof(SYSTEM_BIN "linker") - 1];
+diff --git a/linker/linker.c b/linker/linker.c
+index 1e711a4..e4294cb 100644
+--- a/linker/linker.c
++++ b/linker/linker.c
+@@ -2922,11 +2922,6 @@ static inline bool apkenv_apply_packed_relocs(soinfo *si, const uint8_t* packed_
+ #endif
+ 			// FIXME: clean up apkenv_reloc_library so we don't need to do this
+ 			// (this function expects an array, and will probably be extra slow like this)
+-#if defined(USE_RELA)
+-			fprintf(stderr, "calling apkenv_reloc_library with packed reloc: {.offset = 0x%lx, .r_info = 0x%lx, .r_addend = 0x%lx}\n", reloc.r_offset, reloc.r_info, reloc.r_addend);
+-#else
+-			fprintf(stderr, "calling apkenv_reloc_library with packed reloc: {.offset = 0x%lx, .r_info = 0x%lx}\n", reloc.r_offset, reloc.r_info);
+-#endif
+ 			ret = apkenv_reloc_library(si, &reloc, 1);
+ 			if (unlikely(ret))
+ 				return false;
+diff --git a/main_executable/bionic_exec.c b/main_executable/bionic_exec.c
+index 9aa3c17..83ece88 100644
+--- a/main_executable/bionic_exec.c
++++ b/main_executable/bionic_exec.c
+@@ -1,11 +1,13 @@
+ /*
+  * bionic_exec FILE ARGV0 [ARGUMENT...]: runs a program for Android (see linker/exec.c) in this process: loads it
+- * with the shim linker, then starts it as the kernel would.
++ * with the shim linker, then starts it as the kernel would. One for arm64 on x86_64 is run by Berberis.
+  */
+ #include <alloca.h>
++#include <dlfcn.h>
+ #include <elf.h>
+ #include <fcntl.h>
+ #include <libgen.h>
++#include <limits.h>
+ #include <link.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -35,6 +37,65 @@ static int find_base(struct dl_phdr_info *info, size_t size, void *data)
+ 	return 0;
+ }
+ 
++#if defined(__x86_64__)
++/* Runs a program for arm64 with Berberis (Digitalis), as its berberis_program_runner does. */
++static int run_arm64(const char *file, int argc, char **argv)
++{
++	char path[PATH_MAX], linker[PATH_MAX], vdso[PATH_MAX], *root = getenv("BERBERIS_SYSTEM_ROOT");
++	if (!root) { /* the app started it with an environment of its own; this is <prefix>/bin/bionic_exec */
++		ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
++		path[n > 0 ? n : 0] = 0;
++		snprintf(linker, sizeof(linker), "%s/lib/digitalis", dirname(dirname(path)));
++		root = strdup(linker);
++		setenv("BERBERIS_SYSTEM_ROOT", root, 1);
++	}
++	/* see native_bridge_environment() in ATL's main.c */
++	setenv("BERBERIS_FLAGS", "glibc-host-thread-id-handoff", 0);
++
++	/* The guest linker looks for its libraries in /system/lib64 when the program lies in none of the folders that its
++	 * configuration names; so they come from LD_LIBRARY_PATH, behind the program's own and those next to it. Berberis hides the linker's
++	 * variables from the guest, and takes BERBERIS_GUEST_... in their place. */
++	const char *library_path = getenv("LD_LIBRARY_PATH");
++	char *program = realpath(file, NULL), *paths = NULL;
++	if (asprintf(&paths, "%s%s%s:%s/system/lib64/arm64", library_path ? library_path : "", library_path ? ":" : "",
++	             program ? dirname(program) : ".", root) > 0)
++		setenv("BERBERIS_GUEST_LD_LIBRARY_PATH", paths, 1);
++	const char *preload = getenv("LD_PRELOAD");
++	if (preload)
++		setenv("BERBERIS_GUEST_LD_PRELOAD", preload, 1);
++
++	snprintf(path, sizeof(path), "%s/system/lib64", root);
++	dl_parse_library_path(path, ":");
++	snprintf(path, sizeof(path), "%s/system/lib64/libberberis_arm64.so", root);
++	snprintf(vdso, sizeof(vdso), "%s/system/lib64/arm64/libnative_bridge_vdso.so", root);
++	snprintf(linker, sizeof(linker), "%s/system/bin/arm64/linker64", root);
++	dlopen("libstdc++.so.6", RTLD_NOW | RTLD_GLOBAL); /* Berberis takes the functions of the C++ ABI from the host */
++	void *berberis = bionic_dlopen(path, 0);
++	if (!berberis) {
++		fprintf(stderr, "bionic_exec: %s: %s\n", file, bionic_dlerror());
++		return 126;
++	}
++	/* berberis::InitBerberis() */
++	void (*init)(void) = bionic_dlsym(berberis, "_ZN8berberis12InitBerberisEv");
++	/* berberis::GuestLoader::StartExecutable(main_executable_path, vdso_path, loader_path, argc, argv, envp, error_msg) */
++	void *(*start)(const char *, const char *, const char *, size_t, const char **, char **, void *) =
++	    bionic_dlsym(berberis, "_ZN8berberis11GuestLoader15StartExecutableEPKcS2_S2_mPS2_PPcPNSt3__112basic_string"
++	                           "IcNS6_11char_traitsIcEENS6_9allocatorIcEEEE");
++	if (!init || !start) {
++		fprintf(stderr, "bionic_exec: %s: this Berberis cannot run programs\n", file);
++		return 126;
++	}
++	struct { /* an empty std::string of libc++, whose first bit tells a long one, with its text at the end */
++		size_t capacity, size;
++		char *text;
++	} error = {0};
++	init();
++	start(file, vdso, linker, argc, (const char **)argv, environ, &error);
++	fprintf(stderr, "bionic_exec: %s: %s\n", file, error.capacity & 1 ? error.text : (char *)&error + 1);
++	return 126;
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+ 	if (argc < 3) {
+@@ -65,6 +126,10 @@ int main(int argc, char **argv)
+ 		setenv("LD_PRELOAD", preload, 1);
+ 		unsetenv("BIONIC_LD_PRELOAD");
+ 	}
++#if defined(__x86_64__)
++	if (header.e_machine == EM_AARCH64)
++		return run_arm64(file, argc - 2, argv + 2);
++#endif
+ 	/* AOSP finds the libraries next to it with an rpath of $ORIGIN or LD_LIBRARY_PATH; here also without */
+ 	char *path = realpath(file, NULL);
+ 	char *folder = dirname(strdup(path));
+diff --git a/main_executable/liblog.c b/main_executable/liblog.c
+index 8470b41..32238a9 100644
+--- a/main_executable/liblog.c
++++ b/main_executable/liblog.c
+@@ -76,3 +76,9 @@ void __attribute__((noreturn)) __android_log_assert(const char *condition, const
+ 	fprintf(stderr, "%s: %s\n", tag ? tag : "", text);
+ 	abort();
+ }
++
++/* messages for the platform's own security log */
++int __android_log_error_write(int tag, const char *subtag, int uid, const char *data, unsigned length)
++{
++	return 0;
++}

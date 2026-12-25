@@ -124,6 +124,9 @@ area of its own that the Linux kernel guards (Landlock and seccomp):
   without it gets a folder of its own in Downloads. What an app saves in Music,
   Pictures, Movies or Documents goes to that folder too, so apps never change
   your files there.
+- An app that asks for the calendar or the contacts gets a calendar and a contact
+  list of its own, empty at first. It sees neither those of your desktop nor
+  those of other apps, and other apps do not see what it saves there.
 - It is offline unless its manifest asks for the internet.
 - For the webcam and the location the desktop asks you first, for the
   microphone the app's window does, when the app wants to record.

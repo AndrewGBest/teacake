@@ -1,0 +1,27 @@
+From b5f294c8beb6e6774c55fdcfe71805d18700da4b Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 04:37:30 +0000
+Subject: [PATCH] InetAddress.isReachable(): no NullPointerException when ICMP
+ sockets are refused
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ libcore/ojluni/src/main/java/java/net/Inet6AddressImpl.java | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/libcore/ojluni/src/main/java/java/net/Inet6AddressImpl.java b/libcore/ojluni/src/main/java/java/net/Inet6AddressImpl.java
+index 311c0232..687e07aa 100644
+--- a/libcore/ojluni/src/main/java/java/net/Inet6AddressImpl.java
++++ b/libcore/ojluni/src/main/java/java/net/Inet6AddressImpl.java
+@@ -267,7 +267,9 @@ class Inet6AddressImpl implements InetAddressImpl {
+             // Silently ignore and fall back.
+         } finally {
+             try {
+-                Libcore.os.close(fd);
++                // the system may refuse ICMP sockets to users (net.ipv4.ping_group_range), or have no IPv6
++                if (fd != null)
++                    Libcore.os.close(fd);
+             } catch (ErrnoException e) { }
+         }
+ 

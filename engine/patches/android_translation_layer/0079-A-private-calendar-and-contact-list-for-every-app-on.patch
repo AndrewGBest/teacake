@@ -1,0 +1,2069 @@
+From e60ad5ce509d70a06e9174e511cfaff970b003f2 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 06:00:36 +0000
+Subject: [PATCH] A private calendar and contact list for every app, one
+ ContentResolver per context, spinners with the background's arrow and
+ padding, HOME for users that bionic has no name for
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_widget_Spinner.c          |   6 +-
+ .../android/atl/ATLCalendarProvider.java      | 564 +++++++++++
+ .../android/atl/ATLContactsProvider.java      | 958 ++++++++++++++++++
+ .../android/atl/ATLPersonalProvider.java      | 147 +++
+ src/api-impl/android/atl/ATLRecurrence.java   | 213 ++++
+ .../android/content/ContentProvider.java      |   2 +
+ src/api-impl/android/content/Context.java     |   9 +-
+ .../android/content/pm/PackageManager.java    |   6 +
+ src/api-impl/android/widget/Spinner.java      |   8 +
+ src/api-impl/meson.build                      |   4 +
+ src/main-executable/main.c                    |   9 +-
+ 11 files changed, 1922 insertions(+), 4 deletions(-)
+ create mode 100644 src/api-impl/android/atl/ATLCalendarProvider.java
+ create mode 100644 src/api-impl/android/atl/ATLContactsProvider.java
+ create mode 100644 src/api-impl/android/atl/ATLPersonalProvider.java
+ create mode 100644 src/api-impl/android/atl/ATLRecurrence.java
+
+diff --git a/src/api-impl-jni/widgets/android_widget_Spinner.c b/src/api-impl-jni/widgets/android_widget_Spinner.c
+index 04b03ab..42e59d9 100644
+--- a/src/api-impl-jni/widgets/android_widget_Spinner.c
++++ b/src/api-impl-jni/widgets/android_widget_Spinner.c
+@@ -157,16 +157,18 @@ JNIEXPORT void JNICALL Java_android_widget_Spinner_native_1setSelection(JNIEnv *
+ }
+ 
+ /* the view's background is drawn by its WrapperWidget (the View natives work on the GtkDropDown, whose parent is
+- * the wrapper); the GtkToggleButton inside the GtkDropDown would paint GTK's button background over it */
++ * the wrapper); the GtkToggleButton inside the GtkDropDown would paint GTK's button background over it. The arrow and
++ * the padding are the background's, too, and AbsSpinner.onMeasure() leaves no room for GTK's */
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+ static void clear_button_background(GtkWidget *dropdown)
+ {
+ 	GtkWidget *button = gtk_widget_get_first_child(dropdown);
++	gtk_drop_down_set_show_arrow(GTK_DROP_DOWN(dropdown), FALSE);
+ 	if (g_object_get_data(G_OBJECT(button), "background_style_provider"))
+ 		return;
+ 	GtkCssProvider *css_provider = gtk_css_provider_new();
+-	gtk_css_provider_load_from_string(css_provider, "* { background-image: none; background-color: #00000000; }");
++	gtk_css_provider_load_from_string(css_provider, "* { background-image: none; background-color: #00000000; padding: 0; min-width: 0; min-height: 0; border: none; }");
+ 	gtk_style_context_add_provider(gtk_widget_get_style_context(button), GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+ 	g_object_set_data_full(G_OBJECT(button), "background_style_provider", css_provider, g_object_unref);
+ }
+diff --git a/src/api-impl/android/atl/ATLCalendarProvider.java b/src/api-impl/android/atl/ATLCalendarProvider.java
+new file mode 100644
+index 0000000..ce9b9d9
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLCalendarProvider.java
+@@ -0,0 +1,564 @@
++package android.atl;
++
++import android.content.ContentUris;
++import android.content.ContentValues;
++import android.content.UriMatcher;
++import android.database.Cursor;
++import android.database.MatrixCursor;
++import android.database.sqlite.SQLiteDatabase;
++import android.net.Uri;
++import android.provider.CalendarContract;
++import android.text.format.DateUtils;
++import android.util.Log;
++import java.util.ArrayList;
++import java.util.Calendar;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.TimeZone;
++import java.util.TreeSet;
++
++/* The calendar of Android (authority "com.android.calendar") after AOSP's CalendarProvider2, for one app: calendars,
++ * events, their instances in a time range, attendees and reminders. It has one local calendar at first, so that an app
++ * that adds events finds one. No reminders are shown and nothing is synchronized. */
++public class ATLCalendarProvider extends ATLPersonalProvider {
++	private static final String TAG = "ATLCalendarProvider";
++
++	private static final int CALENDARS = 1, CALENDARS_ID = 2, EVENTS = 3, EVENTS_ID = 4, EXCEPTION = 5, EXCEPTION_ID2 = 6;
++	private static final int INSTANCES = 7, INSTANCES_BY_DAY = 8, INSTANCES_SEARCH = 9, INSTANCES_SEARCH_BY_DAY = 10, EVENT_DAYS = 11;
++	private static final int ATTENDEES = 20, REMINDERS = 22, ALERTS = 24, EXTENDED = 26, COLORS = 28, SYNCSTATE = 30; // + 1 for one row
++	private static final int CALENDAR_ENTITIES = 40, EVENT_ENTITIES = 42, PROPERTIES = 44, ALERTS_BY_INSTANCE = 45;
++	private static final String[] TABLES = {"attendees", "reminders", "calendar_alerts", "extendedproperties", "colors", "syncstate"};
++
++	private static final UriMatcher MATCHER = new UriMatcher(UriMatcher.NO_MATCH);
++	static {
++		String a = CalendarContract.AUTHORITY;
++		MATCHER.addURI(a, "calendars", CALENDARS);
++		MATCHER.addURI(a, "calendars/#", CALENDARS_ID);
++		MATCHER.addURI(a, "events", EVENTS);
++		MATCHER.addURI(a, "events/#", EVENTS_ID);
++		MATCHER.addURI(a, "exception/#", EXCEPTION);
++		MATCHER.addURI(a, "exception/#/#", EXCEPTION_ID2);
++		MATCHER.addURI(a, "instances/when/*/*", INSTANCES);
++		MATCHER.addURI(a, "instances/whenbyday/*/*", INSTANCES_BY_DAY);
++		MATCHER.addURI(a, "instances/search/*/*/*", INSTANCES_SEARCH);
++		MATCHER.addURI(a, "instances/searchbyday/*/*/*", INSTANCES_SEARCH_BY_DAY);
++		MATCHER.addURI(a, "instances/groupbyday/*/*", EVENT_DAYS);
++		MATCHER.addURI(a, "calendar_alerts/by_instance", ALERTS_BY_INSTANCE);
++		for (int i = 0; i < TABLES.length; i++) {
++			MATCHER.addURI(a, TABLES[i], ATTENDEES + 2 * i);
++			MATCHER.addURI(a, TABLES[i] + "/#", ATTENDEES + 2 * i + 1);
++		}
++		MATCHER.addURI(a, "calendar_entities", CALENDAR_ENTITIES);
++		MATCHER.addURI(a, "calendar_entities/#", CALENDAR_ENTITIES + 1);
++		MATCHER.addURI(a, "event_entities", EVENT_ENTITIES);
++		MATCHER.addURI(a, "event_entities/#", EVENT_ENTITIES + 1);
++		MATCHER.addURI(a, "properties", PROPERTIES);
++	}
++
++	public ATLCalendarProvider() {
++		super("calendar.db", android.Manifest.permission.READ_CALENDAR, android.Manifest.permission.WRITE_CALENDAR);
++	}
++
++	@Override
++	Uri notificationUri() {
++		return CalendarContract.CONTENT_URI;
++	}
++
++	@Override
++	int schemaVersion() {
++		return 1;
++	}
++
++	private static final String CALENDAR_COLUMNS = "account_name TEXT, account_type TEXT, _sync_id TEXT, dirty INTEGER DEFAULT 0, "
++	                                             + "mutators TEXT, name TEXT, calendar_displayName TEXT, calendar_color INTEGER, calendar_color_index TEXT, "
++	                                             + "calendar_access_level INTEGER, visible INTEGER NOT NULL DEFAULT 1, sync_events INTEGER NOT NULL DEFAULT 0, "
++	                                             + "calendar_location TEXT, calendar_timezone TEXT, ownerAccount TEXT, isPrimary INTEGER, "
++	                                             + "canOrganizerRespond INTEGER NOT NULL DEFAULT 1, canModifyTimeZone INTEGER DEFAULT 1, "
++	                                             + "canPartiallyUpdate INTEGER DEFAULT 0, maxReminders INTEGER DEFAULT 5, allowedReminders TEXT DEFAULT '0,1', "
++	                                             + "allowedAvailability TEXT DEFAULT '0,1', allowedAttendeeTypes TEXT DEFAULT '0,1,2', deleted INTEGER NOT NULL DEFAULT 0, "
++	                                             + "cal_sync1 TEXT, cal_sync2 TEXT, cal_sync3 TEXT, cal_sync4 TEXT, cal_sync5 TEXT, cal_sync6 TEXT, "
++	                                             + "cal_sync7 TEXT, cal_sync8 TEXT, cal_sync9 TEXT, cal_sync10 TEXT";
++	private static final String EVENT_COLUMNS = "_sync_id TEXT, dirty INTEGER DEFAULT 0, mutators TEXT, lastSynced INTEGER DEFAULT 0, "
++	                                          + "calendar_id INTEGER NOT NULL, title TEXT, eventLocation TEXT, description TEXT, eventColor INTEGER, eventColor_index TEXT, "
++	                                          + "eventStatus INTEGER, selfAttendeeStatus INTEGER NOT NULL DEFAULT 0, dtstart INTEGER, dtend INTEGER, eventTimezone TEXT, "
++	                                          + "duration TEXT, allDay INTEGER NOT NULL DEFAULT 0, accessLevel INTEGER NOT NULL DEFAULT 0, availability INTEGER NOT NULL DEFAULT 0, "
++	                                          + "hasAlarm INTEGER NOT NULL DEFAULT 0, hasExtendedProperties INTEGER NOT NULL DEFAULT 0, rrule TEXT, rdate TEXT, exrule TEXT, "
++	                                          + "exdate TEXT, original_id INTEGER, original_sync_id TEXT, originalInstanceTime INTEGER, originalAllDay INTEGER, "
++	                                          + "lastDate INTEGER, hasAttendeeData INTEGER NOT NULL DEFAULT 0, guestsCanModify INTEGER NOT NULL DEFAULT 0, "
++	                                          + "guestsCanInviteOthers INTEGER NOT NULL DEFAULT 1, guestsCanSeeGuests INTEGER NOT NULL DEFAULT 1, organizer TEXT, "
++	                                          + "isOrganizer INTEGER, deleted INTEGER NOT NULL DEFAULT 0, eventEndTimezone TEXT, customAppPackage TEXT, customAppUri TEXT, "
++	                                          + "uid2445 TEXT, sync_data1 TEXT, sync_data2 TEXT, sync_data3 TEXT, sync_data4 TEXT, sync_data5 TEXT, sync_data6 TEXT, "
++	                                          + "sync_data7 TEXT, sync_data8 TEXT, sync_data9 TEXT, sync_data10 TEXT";
++
++	/* the names of the columns in a definition */
++	private static List<String> names(String definition) {
++		List<String> names = new ArrayList<>();
++		for (String column : definition.replaceAll("'[^']*'", "").split(","))
++			names.add(column.trim().split(" ")[0]);
++		return names;
++	}
++
++	/* CalendarDatabaseHelper.createEventsView(): the events with the columns of their calendar */
++	private static String eventView(String extra) {
++		StringBuilder sql = new StringBuilder(extra);
++		Set<String> own = new HashSet<>(names(EVENT_COLUMNS));
++		for (String column : own)
++			sql.append(", events.").append(column).append(" AS ").append(column);
++		for (String column : names(CALENDAR_COLUMNS))
++			if (!own.contains(column))
++				sql.append(", calendars.").append(column).append(" AS ").append(column);
++		return sql.append(", coalesce(events.eventColor, calendars.calendar_color) AS displayColor").toString();
++	}
++
++	@Override
++	void createSchema(SQLiteDatabase db) {
++		db.execSQL("CREATE TABLE calendars (_id INTEGER PRIMARY KEY, " + CALENDAR_COLUMNS + ")");
++		db.execSQL("CREATE TABLE events (_id INTEGER PRIMARY KEY AUTOINCREMENT, " + EVENT_COLUMNS + ")");
++		db.execSQL("CREATE INDEX events_calendar ON events (calendar_id)");
++		db.execSQL("CREATE TABLE attendees (_id INTEGER PRIMARY KEY, event_id INTEGER, attendeeName TEXT, attendeeEmail TEXT, attendeeStatus INTEGER, "
++		           + "attendeeRelationship INTEGER, attendeeType INTEGER, attendeeIdentity TEXT, attendeeIdNamespace TEXT)");
++		db.execSQL("CREATE TABLE reminders (_id INTEGER PRIMARY KEY, event_id INTEGER, minutes INTEGER, method INTEGER NOT NULL DEFAULT 0)");
++		db.execSQL("CREATE TABLE calendar_alerts (_id INTEGER PRIMARY KEY, event_id INTEGER, begin INTEGER NOT NULL, end INTEGER NOT NULL, "
++		           + "alarmTime INTEGER NOT NULL, creationTime INTEGER NOT NULL DEFAULT 0, receivedTime INTEGER NOT NULL DEFAULT 0, "
++		           + "notifyTime INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL, minutes INTEGER)");
++		db.execSQL("CREATE TABLE extendedproperties (_id INTEGER PRIMARY KEY, event_id INTEGER, name TEXT, value TEXT)");
++		db.execSQL("CREATE TABLE colors (_id INTEGER PRIMARY KEY, account_name TEXT NOT NULL, account_type TEXT NOT NULL, data TEXT, "
++		           + "color_type INTEGER NOT NULL, color_index TEXT NOT NULL, color INTEGER NOT NULL)");
++		db.execSQL("CREATE TABLE syncstate (_id INTEGER PRIMARY KEY, account_name TEXT NOT NULL, account_type TEXT NOT NULL, data BLOB, "
++		           + "UNIQUE(account_name, account_type) ON CONFLICT REPLACE)");
++		db.execSQL("CREATE TABLE instances (_id INTEGER PRIMARY KEY, event_id INTEGER, begin INTEGER, end INTEGER, startDay INTEGER, endDay INTEGER, "
++		           + "startMinute INTEGER, endMinute INTEGER)");
++		String join = " FROM events JOIN calendars ON events.calendar_id = calendars._id";
++		db.execSQL("CREATE VIEW view_events AS SELECT events._id AS _id" + eventView("") + join);
++		db.execSQL("CREATE VIEW view_instances AS SELECT instances._id AS _id, instances.event_id AS event_id, instances.begin AS begin, "
++		           + "instances.end AS end, instances.startDay AS startDay, instances.endDay AS endDay, instances.startMinute AS startMinute, "
++		           + "instances.endMinute AS endMinute" + eventView("") + join + " JOIN instances ON instances.event_id = events._id");
++		db.execSQL("CREATE TRIGGER calendar_gone AFTER DELETE ON calendars BEGIN DELETE FROM events WHERE calendar_id = OLD._id; END");
++		db.execSQL("CREATE TRIGGER event_gone AFTER DELETE ON events BEGIN DELETE FROM attendees WHERE event_id = OLD._id; "
++		           + "DELETE FROM reminders WHERE event_id = OLD._id; DELETE FROM calendar_alerts WHERE event_id = OLD._id; "
++		           + "DELETE FROM extendedproperties WHERE event_id = OLD._id; DELETE FROM events WHERE original_id = OLD._id; END");
++		ContentValues local = new ContentValues();
++		local.put("account_name", "Local");
++		local.put("account_type", CalendarContract.ACCOUNT_TYPE_LOCAL);
++		local.put("name", "Calendar");
++		local.put("calendar_displayName", "Calendar");
++		local.put("calendar_color", 0xff1a73e8);
++		local.put("calendar_access_level", CalendarContract.Calendars.CAL_ACCESS_OWNER);
++		local.put("ownerAccount", "Local");
++		local.put("sync_events", 1);
++		local.put("isPrimary", 1);
++		local.put("calendar_timezone", TimeZone.getDefault().getID());
++		db.insertOrThrow("calendars", null, local);
++	}
++
++	private static String eventTable(int match) {
++		return match >= ATTENDEES && match < ATTENDEES + 2 * TABLES.length ? TABLES[(match - ATTENDEES) / 2] : null;
++	}
++
++	@Override
++	public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String order) {
++		check(false, uri);
++		int match = MATCHER.match(uri);
++		String table = eventTable(match);
++		if (table != null) {
++			if ((match - ATTENDEES) % 2 == 1)
++				selection = and(selection, "_id = " + ContentUris.parseId(uri));
++			boolean ofEvent = match < COLORS;
++			/* AOSP joins these with the event, whose columns apps ask for too */
++			return select(uri, ofEvent && needsEvent(projection, selection) ? "(SELECT e.*, t.* FROM " + table + " t JOIN (SELECT _id AS event__id, "
++			                                                                      + android.text.TextUtils.join(", ", names(EVENT_COLUMNS)) + ", displayColor FROM view_events) e ON t.event_id = e.event__id)"
++			                                                                : table, projection, selection, selectionArgs, order);
++		}
++		switch (match) {
++			case CALENDARS_ID:
++			case CALENDAR_ENTITIES + 1:
++				selection = and(selection, "_id = " + ContentUris.parseId(uri));
++			case CALENDARS:
++			case CALENDAR_ENTITIES:
++				return select(uri, "calendars", projection, selection, selectionArgs, order);
++			case EVENTS_ID:
++			case EVENT_ENTITIES + 1:
++				selection = and(selection, "_id = " + ContentUris.parseId(uri));
++			case EVENTS:
++			case EVENT_ENTITIES:
++				return select(uri, "view_events", projection, selection, selectionArgs, order);
++			case ALERTS_BY_INSTANCE:
++				return select(uri, "calendar_alerts", projection, selection, selectionArgs, order);
++			case INSTANCES:
++			case INSTANCES_BY_DAY:
++			case INSTANCES_SEARCH:
++			case INSTANCES_SEARCH_BY_DAY:
++			case EVENT_DAYS:
++				return instances(uri, match, projection, selection, selectionArgs, order);
++			case PROPERTIES: {
++				MatrixCursor c = new MatrixCursor(new String[] {"key", "value"});
++				c.addRow(new Object[] {"timezoneType", "auto"});
++				c.addRow(new Object[] {"timezoneInstances", TimeZone.getDefault().getID()});
++				c.addRow(new Object[] {"timezoneInstancesPrevious", TimeZone.getDefault().getID()});
++				return c;
++			}
++			default:
++				throw new IllegalArgumentException("Unknown URL " + uri);
++		}
++	}
++
++	private static boolean needsEvent(String[] projection, String selection) {
++		if (projection == null)
++			return false;
++		List<String> names = names(EVENT_COLUMNS);
++		for (String name : names) {
++			for (String asked : projection)
++				if (asked != null && asked.equals(name))
++					return true;
++			if (selection != null && selection.contains(name))
++				return true;
++		}
++		return false;
++	}
++
++	/* the instances of the events between two times, as rows that later queries don't change */
++	private synchronized Cursor instances(Uri uri, int match, String[] projection, String selection, String[] selectionArgs, String order) {
++		List<String> path = uri.getPathSegments();
++		long begin, end;
++		try {
++			begin = Long.parseLong(path.get(2));
++			end = Long.parseLong(path.get(3));
++		} catch (NumberFormatException e) {
++			throw new IllegalArgumentException("Cannot parse the range of " + uri);
++		}
++		TimeZone zone = TimeZone.getDefault();
++		String range;
++		if (match == INSTANCES || match == INSTANCES_SEARCH) {
++			range = "begin <= " + end + " AND end >= " + begin;
++		} else {
++			range = "startDay <= " + end + " AND endDay >= " + begin;
++			begin = dayStart(begin, zone);
++			end = dayStart(end + 1, zone);
++		}
++		SQLiteDatabase db = db();
++		db.beginTransaction();
++		try {
++			db.delete("instances", null, null);
++			expand(db, begin, end, zone);
++			if (match == INSTANCES_SEARCH || match == INSTANCES_SEARCH_BY_DAY) {
++				for (String word : path.get(4).trim().split("\\s+")) {
++					String like = android.database.DatabaseUtils.sqlEscapeString("%" + word + "%");
++					range += " AND (title LIKE " + like + " OR description LIKE " + like + " OR eventLocation LIKE " + like + " OR _id IN (SELECT i._id FROM instances i "
++					       + "JOIN attendees a ON a.event_id = i.event_id WHERE a.attendeeName LIKE " + like + " OR a.attendeeEmail LIKE " + like + "))";
++				}
++			}
++			String group = match == EVENT_DAYS ? "startDay" : null;
++			MatrixCursor rows;
++			try (Cursor c = db.query("view_instances", projection, and(and(selection, range), "deleted = 0"), selectionArgs, group, null, order, uri.getQueryParameter("limit"))) {
++				rows = new MatrixCursor(c.getColumnNames(), c.getCount());
++				while (c.moveToNext()) {
++					Object[] row = new Object[c.getColumnCount()];
++					for (int i = 0; i < row.length; i++) {
++						switch (c.getType(i)) {
++							case Cursor.FIELD_TYPE_INTEGER: row[i] = c.getLong(i); break;
++							case Cursor.FIELD_TYPE_FLOAT: row[i] = c.getDouble(i); break;
++							case Cursor.FIELD_TYPE_STRING: row[i] = c.getString(i); break;
++							case Cursor.FIELD_TYPE_BLOB: row[i] = c.getBlob(i); break;
++							default: break;
++						}
++					}
++					rows.addRow(row);
++				}
++			}
++			db.setTransactionSuccessful();
++			rows.setNotificationUri(app().getContentResolver(), notificationUri());
++			return rows;
++		} finally {
++			db.endTransaction();
++		}
++	}
++
++	private static long dayStart(long julianDay, TimeZone zone) {
++		Calendar c = Calendar.getInstance(zone);
++		c.clear();
++		c.set(1970, 0, 1);
++		c.add(Calendar.DAY_OF_MONTH, (int)Math.max(-700000, Math.min(700000, julianDay - 2440588)));
++		return c.getTimeInMillis();
++	}
++
++	/* fills the table of the instances with those that touch the range */
++	private static void expand(SQLiteDatabase db, long begin, long end, TimeZone local) {
++		/* an instance that was changed or cancelled is an event of its own, and replaces the one of the rule */
++		Map<Long, Set<Long>> replaced = new HashMap<>();
++		try (Cursor c = db.rawQuery("SELECT coalesce(original_id, (SELECT o._id FROM events o WHERE o._sync_id = events.original_sync_id AND "
++		                            + "o.calendar_id = events.calendar_id)), originalInstanceTime FROM events WHERE originalInstanceTime IS NOT NULL AND deleted = 0", null)) {
++			while (c.moveToNext()) {
++				if (!replaced.containsKey(c.getLong(0)))
++					replaced.put(c.getLong(0), new HashSet<Long>());
++				replaced.get(c.getLong(0)).add(c.getLong(1));
++			}
++		}
++		ContentValues row = new ContentValues();
++		try (Cursor c = db.rawQuery("SELECT _id, dtstart, dtend, duration, allDay, eventTimezone, rrule, rdate, exdate, exrule FROM events WHERE deleted = 0 "
++		                            + "AND dtstart IS NOT NULL AND dtstart <= " + end + " AND (lastDate IS NULL OR lastDate >= " + (begin - DateUtils.DAY_IN_MILLIS)
++		                            + ") AND (eventStatus IS NULL OR eventStatus != 2)", null)) {
++			while (c.moveToNext()) {
++				boolean allDay = c.getInt(4) != 0;
++				TimeZone zone = allDay || c.isNull(5) ? TimeZone.getTimeZone("UTC") : TimeZone.getTimeZone(c.getString(5));
++				long start = c.getLong(1);
++				long length = c.isNull(2) ? ATLRecurrence.duration(c.getString(3), allDay) : Math.max(0, c.getLong(2) - start);
++				Set<Long> starts;
++				try {
++					starts = ATLRecurrence.expand(start, zone, c.getString(6), c.getString(7), c.getString(9), c.getString(8), begin - length - DateUtils.DAY_IN_MILLIS, end);
++				} catch (RuntimeException e) {
++					Log.w(TAG, "recurrence of event " + c.getLong(0) + ": " + e);
++					starts = new TreeSet<>();
++					starts.add(start);
++				}
++				Set<Long> without = replaced.get(c.getLong(0));
++				TimeZone shown = allDay ? zone : local;
++				for (long at : starts) {
++					if (without != null && without.contains(at))
++						continue;
++					long until = at + length;
++					row.put("event_id", c.getLong(0));
++					row.put("begin", at);
++					row.put("end", until);
++					int startDay = julianDay(at, shown), endDay = julianDay(until, shown);
++					int endMinute = minute(until, shown);
++					if (endMinute == 0 && endDay > startDay) { // ends at midnight, so on the day before
++						endDay--;
++						endMinute = 24 * 60;
++					}
++					row.put("startDay", startDay);
++					row.put("endDay", endDay);
++					row.put("startMinute", minute(at, shown));
++					row.put("endMinute", endMinute);
++					db.insert("instances", null, row);
++				}
++			}
++		}
++	}
++
++	private static int julianDay(long time, TimeZone zone) {
++		return (int)Math.floorDiv(time + zone.getOffset(time), DateUtils.DAY_IN_MILLIS) + 2440588;
++	}
++
++	private static int minute(long time, TimeZone zone) {
++		return (int)(Math.floorMod(time + zone.getOffset(time), DateUtils.DAY_IN_MILLIS) / DateUtils.MINUTE_IN_MILLIS);
++	}
++
++	private void setLastDate(long event) {
++		ContentValues last = new ContentValues();
++		try (Cursor c = db().rawQuery("SELECT dtstart, dtend, duration, allDay, rrule, rdate FROM events WHERE _id = " + event, null)) {
++			if (!c.moveToFirst() || c.isNull(0))
++				return;
++			long length = c.isNull(1) ? ATLRecurrence.duration(c.getString(2), c.getInt(3) != 0) : c.getLong(1) - c.getLong(0);
++			boolean repeats = (c.getString(4) != null && !c.getString(4).isEmpty()) || (c.getString(5) != null && !c.getString(5).isEmpty());
++			if (repeats)
++				last.putNull("lastDate"); // found when the rule is expanded
++			else
++				last.put("lastDate", c.getLong(0) + Math.max(0, length));
++		}
++		db().update("events", last, "_id = " + event, null);
++	}
++
++	private long insertEvent(ContentValues values, boolean sync) {
++		ContentValues event = known("events", values);
++		event.remove("_id");
++		if (!event.containsKey("calendar_id"))
++			throw new IllegalArgumentException("New events must include a calendar_id");
++		if (event.getAsLong("dtstart") == null)
++			throw new IllegalArgumentException("DTSTART cannot be empty.");
++		if (!sync) {
++			event.put("dirty", 1);
++			if (!event.containsKey("eventTimezone"))
++				event.put("eventTimezone", TimeZone.getDefault().getID());
++			if (!event.containsKey("dtend") && !event.containsKey("duration"))
++				event.put("dtend", event.getAsLong("dtstart"));
++		}
++		if (!event.containsKey("organizer")) {
++			try (Cursor c = db().rawQuery("SELECT ownerAccount FROM calendars WHERE _id = " + event.getAsLong("calendar_id"), null)) {
++				if (c.moveToFirst())
++					event.put("organizer", c.getString(0));
++			}
++			event.put("isOrganizer", 1);
++		}
++		if (!event.containsKey("isOrganizer"))
++			event.put("isOrganizer", count("calendars", "_id = ? AND ownerAccount = ?", event.getAsString("calendar_id"), String.valueOf(event.getAsString("organizer"))));
++		long id = db().insertOrThrow("events", null, event);
++		setLastDate(id);
++		return id;
++	}
++
++	/* CalendarProvider2.handleInsertException(): one instance of a repeating event that is changed or cancelled */
++	private long insertException(long original, ContentValues changes, boolean sync) {
++		Long instance = changes.getAsLong("originalInstanceTime");
++		if (instance == null)
++			throw new IllegalArgumentException("Exceptions must specify originalInstanceTime");
++		ContentValues event = new ContentValues();
++		try (Cursor c = db().query("events", null, "_id = " + original, null, null, null, null)) {
++			if (!c.moveToFirst())
++				throw new IllegalArgumentException("No event " + original);
++			android.database.DatabaseUtils.cursorRowToContentValues(c, event);
++		}
++		long length = event.getAsLong("dtend") != null ? event.getAsLong("dtend") - event.getAsLong("dtstart")
++		                                               : ATLRecurrence.duration(event.getAsString("duration"), "1".equals(event.getAsString("allDay")));
++		for (String key : new String[] {"_id", "_sync_id", "rrule", "rdate", "exrule", "exdate", "duration", "lastDate"})
++			event.remove(key);
++		event.put("original_id", original);
++		try (Cursor c = db().rawQuery("SELECT _sync_id, allDay FROM events WHERE _id = " + original, null)) {
++			c.moveToFirst();
++			event.put("original_sync_id", c.getString(0));
++			event.put("originalAllDay", c.getInt(1));
++		}
++		event.put("dtstart", instance);
++		event.put("dtend", instance + length);
++		event.putAll(changes);
++		db().delete("events", "original_id = " + original + " AND originalInstanceTime = " + instance, null);
++		return insertEvent(event, sync);
++	}
++
++	@Override
++	public Uri insert(Uri uri, ContentValues values) {
++		check(true, uri);
++		boolean sync = flag(uri, CalendarContract.CALLER_IS_SYNCADAPTER);
++		int match = MATCHER.match(uri);
++		String table = eventTable(match);
++		long id;
++		if (table != null) {
++			ContentValues row = known(table, values);
++			if (match >= COLORS)
++				accountOf(uri, row);
++			else if (row.getAsLong("event_id") == null)
++				throw new IllegalArgumentException(table + " values must contain an event_id");
++			id = db().insertOrThrow(table, null, row);
++			ContentValues event = new ContentValues();
++			if (match == REMINDERS)
++				event.put("hasAlarm", 1);
++			else if (match == ATTENDEES)
++				event.put("hasAttendeeData", 1);
++			else if (match == EXTENDED)
++				event.put("hasExtendedProperties", 1);
++			if (event.size() > 0) {
++				if (!sync)
++					event.put("dirty", 1);
++				db().update("events", event, "_id = " + row.getAsLong("event_id"), null);
++			}
++		} else if (match == CALENDARS) {
++			ContentValues row = known("calendars", values);
++			row.remove("_id");
++			accountOf(uri, row);
++			if (!sync)
++				row.put("dirty", 1);
++			id = db().insertOrThrow("calendars", null, row);
++		} else if (match == EVENTS) {
++			id = insertEvent(values, sync);
++		} else if (match == EXCEPTION) {
++			id = insertException(ContentUris.parseId(uri), values, sync);
++		} else {
++			throw new UnsupportedOperationException("Cannot insert into that URL: " + uri);
++		}
++		changed();
++		return ContentUris.withAppendedId(match == EXCEPTION ? CalendarContract.Events.CONTENT_URI : uri, id);
++	}
++
++	/* a sync adapter gives its account in the URI */
++	private static void accountOf(Uri uri, ContentValues row) {
++		for (String key : new String[] {"account_name", "account_type"})
++			if (!row.containsKey(key) && uri.getQueryParameter(key) != null)
++				row.put(key, uri.getQueryParameter(key));
++	}
++
++	@Override
++	public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		check(true, uri);
++		boolean sync = flag(uri, CalendarContract.CALLER_IS_SYNCADAPTER);
++		int match = MATCHER.match(uri);
++		String table = eventTable(match);
++		int count;
++		if (table != null) {
++			if ((match - ATTENDEES) % 2 == 1)
++				selection = and(selection, "_id = " + ContentUris.parseId(uri));
++			count = db().update(table, known(table, values), selection, selectionArgs);
++		} else if (match == PROPERTIES) {
++			return 0; // the time zone is the desktop's
++		} else if (match == CALENDARS || match == CALENDARS_ID) {
++			if (match == CALENDARS_ID)
++				selection = and(selection, "_id = " + ContentUris.parseId(uri));
++			ContentValues row = known("calendars", values);
++			if (!sync)
++				row.put("dirty", 1);
++			count = db().update("calendars", row, selection, selectionArgs);
++		} else if (match == EVENTS || match == EVENTS_ID) {
++			if (match == EVENTS_ID)
++				selection = and(selection, "_id = " + ContentUris.parseId(uri));
++			Set<Long> ids = ids("view_events", "_id", selection, selectionArgs);
++			ContentValues row = known("events", values);
++			row.remove("_id");
++			if (!sync && !row.containsKey("dirty"))
++				row.put("dirty", 1);
++			count = ids.isEmpty() ? 0 : db().update("events", row, "_id IN " + in(ids), null);
++			if (row.containsKey("dtstart") || row.containsKey("dtend") || row.containsKey("duration") || row.containsKey("rrule") || row.containsKey("rdate"))
++				for (long id : ids)
++					setLastDate(id);
++		} else {
++			throw new IllegalArgumentException("Unknown URL " + uri);
++		}
++		if (count > 0)
++			changed();
++		return count;
++	}
++
++	@Override
++	public int delete(Uri uri, String selection, String[] selectionArgs) {
++		check(true, uri);
++		boolean sync = flag(uri, CalendarContract.CALLER_IS_SYNCADAPTER);
++		int match = MATCHER.match(uri);
++		String table = eventTable(match);
++		int count;
++		if (table != null) {
++			if ((match - ATTENDEES) % 2 == 1)
++				selection = and(selection, "_id = " + ContentUris.parseId(uri));
++			count = db().delete(table, selection, selectionArgs);
++			if (match == REMINDERS || match == REMINDERS + 1)
++				db().execSQL("UPDATE events SET hasAlarm = 0 WHERE hasAlarm = 1 AND _id NOT IN (SELECT event_id FROM reminders)");
++		} else if (match == CALENDARS || match == CALENDARS_ID) {
++			if (match == CALENDARS_ID)
++				selection = and(selection, "_id = " + ContentUris.parseId(uri));
++			count = db().delete("calendars", selection, selectionArgs);
++		} else if (match == EVENTS || match == EVENTS_ID) {
++			if (match == EVENTS_ID)
++				selection = and(selection, "_id = " + ContentUris.parseId(uri));
++			Set<Long> ids = ids("view_events", "_id", selection, selectionArgs);
++			count = ids.size();
++			if (count > 0 && !sync) // the app's own sync adapter has to delete these on its server first
++				db().execSQL("UPDATE events SET deleted = 1, dirty = 1 WHERE _sync_id IS NOT NULL AND _id IN " + in(ids));
++			if (count > 0)
++				db().delete("events", "_id IN " + in(ids) + (sync ? "" : " AND _sync_id IS NULL"), null);
++		} else if (match == EXCEPTION_ID2) {
++			count = db().delete("events", "_id = " + ContentUris.parseId(uri), null);
++		} else {
++			throw new IllegalArgumentException("Unknown URL " + uri);
++		}
++		if (count > 0)
++			changed();
++		return count;
++	}
++
++	@Override
++	public String getType(Uri uri) {
++		switch (MATCHER.match(uri)) {
++			case EVENTS: return "vnd.android.cursor.dir/event";
++			case EVENTS_ID: return "vnd.android.cursor.item/event";
++			case REMINDERS: return "vnd.android.cursor.dir/reminder";
++			case REMINDERS + 1: return "vnd.android.cursor.item/reminder";
++			case ALERTS:
++			case ALERTS_BY_INSTANCE: return "vnd.android.cursor.dir/calendar-alert";
++			case ALERTS + 1: return "vnd.android.cursor.item/calendar-alert";
++			case INSTANCES:
++			case INSTANCES_BY_DAY:
++			case EVENT_DAYS: return "vnd.android.cursor.dir/event-instance";
++			case PROPERTIES: return "vnd.android.cursor.dir/property";
++			default: return null;
++		}
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLContactsProvider.java b/src/api-impl/android/atl/ATLContactsProvider.java
+new file mode 100644
+index 0000000..6fa5cb8
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLContactsProvider.java
+@@ -0,0 +1,958 @@
++package android.atl;
++
++import android.content.ContentUris;
++import android.content.ContentValues;
++import android.content.UriMatcher;
++import android.content.res.AssetFileDescriptor;
++import android.database.Cursor;
++import android.database.DatabaseUtils;
++import android.database.MatrixCursor;
++import android.database.sqlite.SQLiteDatabase;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.ParcelFileDescriptor;
++import android.provider.ContactsContract;
++import android.telephony.PhoneNumberUtils;
++import java.io.FileNotFoundException;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.Set;
++
++/* The contacts of Android (authority "com.android.contacts") after AOSP's ContactsProvider2, for one app: raw contacts
++ * with their data rows, the contacts made of them, groups and the lookups by number and address. Raw contacts are
++ * joined to one contact only when the app asks for it (AggregationExceptions). */
++public class ATLContactsProvider extends ATLPersonalProvider {
++
++	private static final int CONTACTS = 1, CONTACTS_ID = 2, CONTACTS_ID_DATA = 3, CONTACTS_ID_PHOTO = 4, CONTACTS_FILTER = 5, CONTACTS_ALL = 6;
++	private static final int CONTACTS_LOOKUP = 7, CONTACTS_LOOKUP_ID = 8, CONTACTS_LOOKUP_DATA = 9, CONTACTS_LOOKUP_ID_DATA = 10, CONTACTS_LOOKUP_PHOTO = 11;
++	private static final int CONTACTS_STREQUENT = 12, CONTACTS_STREQUENT_FILTER = 13, CONTACTS_GROUP = 14, CONTACTS_VCARD = 15, CONTACTS_VCARDS = 16;
++	private static final int CONTACTS_LOOKUP_ID_PHOTO = 17;
++	private static final int RAW_CONTACTS = 20, RAW_CONTACTS_ID = 21, RAW_CONTACTS_ID_DATA = 22, RAW_CONTACTS_ID_ENTITY = 23, RAW_CONTACT_ENTITIES = 24, RAW_CONTACT_ENTITIES_ID = 25;
++	private static final int DATA = 30, DATA_ID = 31, PHONES = 32, PHONES_FILTER = 33, EMAILS = 34, EMAILS_LOOKUP = 35, EMAILS_FILTER = 36, POSTALS = 37;
++	private static final int CONTACTABLES = 38, CONTACTABLES_FILTER = 39, PHONE_LOOKUP = 40;
++	private static final int GROUPS = 50, GROUPS_ID = 51, GROUPS_SUMMARY = 52, AGGREGATION = 53, SETTINGS = 54, SYNCSTATE = 55, SYNCSTATE_ID = 56;
++	private static final int DIRECTORIES = 60, PROVIDER_STATUS = 61, EMPTY = 62, DELETED_CONTACTS = 63;
++
++	private static final UriMatcher MATCHER = new UriMatcher(UriMatcher.NO_MATCH);
++	static {
++		Object[][] uris = {
++			{"contacts", CONTACTS}, {"contacts/#", CONTACTS_ID}, {"contacts/#/data", CONTACTS_ID_DATA}, {"contacts/#/entities", CONTACTS_ID_DATA},
++			{"contacts/#/photo", CONTACTS_ID_PHOTO}, {"contacts/#/display_photo", CONTACTS_ID_PHOTO}, {"contacts/filter", CONTACTS}, {"contacts/filter/*", CONTACTS_FILTER},
++			{"contacts/lookup/*", CONTACTS_LOOKUP}, {"contacts/lookup/*/data", CONTACTS_LOOKUP_DATA}, {"contacts/lookup/*/entities", CONTACTS_LOOKUP_DATA},
++			{"contacts/lookup/*/photo", CONTACTS_LOOKUP_PHOTO}, {"contacts/lookup/*/display_photo", CONTACTS_LOOKUP_PHOTO}, {"contacts/lookup/*/#", CONTACTS_LOOKUP_ID},
++			{"contacts/lookup/*/#/data", CONTACTS_LOOKUP_ID_DATA}, {"contacts/lookup/*/#/entities", CONTACTS_LOOKUP_ID_DATA},
++			{"contacts/lookup/*/#/photo", CONTACTS_LOOKUP_ID_PHOTO}, {"contacts/lookup/*/#/display_photo", CONTACTS_LOOKUP_ID_PHOTO},
++			{"contacts/as_vcard/*", CONTACTS_VCARD}, {"contacts/as_multi_vcard/*", CONTACTS_VCARDS}, {"contacts/strequent", CONTACTS_STREQUENT},
++			{"contacts/strequent/filter/*", CONTACTS_STREQUENT_FILTER}, {"contacts/frequent", EMPTY}, {"contacts/group/*", CONTACTS_GROUP},
++			{"raw_contacts", RAW_CONTACTS}, {"raw_contacts/#", RAW_CONTACTS_ID}, {"raw_contacts/#/data", RAW_CONTACTS_ID_DATA}, {"raw_contacts/#/entity", RAW_CONTACTS_ID_ENTITY},
++			{"raw_contact_entities", RAW_CONTACT_ENTITIES}, {"raw_contact_entities/#", RAW_CONTACT_ENTITIES_ID},
++			{"data", DATA}, {"data/#", DATA_ID}, {"data/phones", PHONES}, {"data/phones/#", DATA_ID}, {"data/phones/filter", PHONES}, {"data/phones/filter/*", PHONES_FILTER},
++			{"data/emails", EMAILS}, {"data/emails/#", DATA_ID}, {"data/emails/lookup/*", EMAILS_LOOKUP}, {"data/emails/filter", EMAILS}, {"data/emails/filter/*", EMAILS_FILTER},
++			{"data/postals", POSTALS}, {"data/postals/#", DATA_ID}, {"data/contactables", CONTACTABLES}, {"data/contactables/filter/*", CONTACTABLES_FILTER},
++			{"data/callables", PHONES}, {"data/callables/filter/*", PHONES_FILTER}, {"phone_lookup/*", PHONE_LOOKUP},
++			{"groups", GROUPS}, {"groups/#", GROUPS_ID}, {"groups_summary", GROUPS_SUMMARY}, {"aggregation_exceptions", AGGREGATION}, {"settings", SETTINGS},
++			{"syncstate", SYNCSTATE}, {"syncstate/#", SYNCSTATE_ID}, {"directories", DIRECTORIES}, {"directories/#", DIRECTORIES}, {"provider_status", PROVIDER_STATUS},
++			{"deleted_contacts", DELETED_CONTACTS}, {"profile", EMPTY}, {"profile/*", EMPTY}, {"profile/*/*", EMPTY}, {"profile/*/*/*", EMPTY},
++			{"status_updates", EMPTY}, {"stream_items", EMPTY}, {"stream_items/*", EMPTY}
++		};
++		for (Object[] uri : uris)
++			MATCHER.addURI(ContactsContract.AUTHORITY, (String)uri[0], (Integer)uri[1]);
++	}
++
++	private static final String TYPE = "vnd.android.cursor.item/";
++	private static final String PHONE = TYPE + "phone_v2", EMAIL = TYPE + "email_v2", NAME = TYPE + "name", POSTAL = TYPE + "postal-address_v2", PHOTO = TYPE + "photo";
++	private static final String GROUP = TYPE + "group_membership", ORGANIZATION = TYPE + "organization", NICKNAME = TYPE + "nickname";
++
++	public ATLContactsProvider() {
++		super("contacts.db", android.Manifest.permission.READ_CONTACTS, android.Manifest.permission.WRITE_CONTACTS);
++	}
++
++	@Override
++	Uri notificationUri() {
++		return ContactsContract.AUTHORITY_URI;
++	}
++
++	@Override
++	int schemaVersion() {
++		return 1;
++	}
++
++	private static final String[] RAW_SHARED = {"account_name", "account_type", "data_set", "sourceid", "backup_id", "version", "dirty"};
++	private static final String[] CONTACT_SHARED = {"display_name", "display_name_alt", "display_name_source", "phonetic_name", "phonetic_name_style", "sort_key", "sort_key_alt",
++	                                                "phonebook_label", "phonebook_bucket", "phonebook_label_alt", "phonebook_bucket_alt", "starred", "pinned", "send_to_voicemail",
++	                                                "custom_ringtone", "times_contacted", "last_time_contacted", "x_times_contacted", "x_last_time_contacted", "lookup", "photo_id",
++	                                                "photo_file_id", "photo_uri", "photo_thumb_uri", "has_phone_number", "in_visible_group", "in_default_directory",
++	                                                "name_raw_contact_id", "contact_last_updated_timestamp", "is_user_profile", "contact_presence", "contact_chat_capability",
++	                                                "contact_status", "contact_status_ts", "contact_status_res_package", "contact_status_label", "contact_status_icon"};
++
++	private static String columns(String table, String[] names) {
++		StringBuilder sql = new StringBuilder();
++		for (String name : names)
++			sql.append(", ").append(table).append('.').append(name).append(" AS ").append(name);
++		return sql.toString();
++	}
++
++	private static final String ACCOUNT_AND_SET = "CASE WHEN raw_contacts.data_set IS NULL THEN raw_contacts.account_type "
++	                                            + "ELSE raw_contacts.account_type || '/' || raw_contacts.data_set END AS account_type_and_data_set";
++
++	@Override
++	void createSchema(SQLiteDatabase db) {
++		db.execSQL("CREATE TABLE raw_contacts (_id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER, account_name TEXT, account_type TEXT, data_set TEXT, "
++		           + "sourceid TEXT, backup_id TEXT, version INTEGER NOT NULL DEFAULT 1, dirty INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, "
++		           + "raw_contact_is_read_only INTEGER NOT NULL DEFAULT 0, raw_contact_is_user_profile INTEGER NOT NULL DEFAULT 0, metadata_dirty INTEGER NOT NULL DEFAULT 0, "
++		           + "aggregation_mode INTEGER NOT NULL DEFAULT 0, display_name TEXT, display_name_alt TEXT, display_name_source INTEGER NOT NULL DEFAULT 0, "
++		           + "phonetic_name TEXT, phonetic_name_style TEXT, sort_key TEXT COLLATE LOCALIZED, sort_key_alt TEXT COLLATE LOCALIZED, phonebook_label TEXT, "
++		           + "phonebook_bucket INTEGER, phonebook_label_alt TEXT, phonebook_bucket_alt INTEGER, name_verified INTEGER NOT NULL DEFAULT 0, "
++		           + "starred INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, send_to_voicemail INTEGER DEFAULT 0, custom_ringtone TEXT, "
++		           + "times_contacted INTEGER NOT NULL DEFAULT 0, last_time_contacted INTEGER, x_times_contacted INTEGER NOT NULL DEFAULT 0, x_last_time_contacted INTEGER, "
++		           + "updated INTEGER NOT NULL DEFAULT 0, sync1 TEXT, sync2 TEXT, sync3 TEXT, sync4 TEXT)");
++		db.execSQL("CREATE INDEX raw_contact_id ON raw_contacts (contact_id)");
++		db.execSQL("CREATE TABLE data (_id INTEGER PRIMARY KEY AUTOINCREMENT, raw_contact_id INTEGER NOT NULL, mimetype TEXT NOT NULL, res_package TEXT, hash_id TEXT, "
++		           + "is_read_only INTEGER NOT NULL DEFAULT 0, is_primary INTEGER NOT NULL DEFAULT 0, is_super_primary INTEGER NOT NULL DEFAULT 0, "
++		           + "data_version INTEGER NOT NULL DEFAULT 0, carrier_presence INTEGER NOT NULL DEFAULT 0, preferred_phone_account_component_name TEXT, "
++		           + "preferred_phone_account_id TEXT, data1 TEXT, data2 TEXT, data3 TEXT, data4 TEXT, data5 TEXT, data6 TEXT, data7 TEXT, data8 TEXT, data9 TEXT, "
++		           + "data10 TEXT, data11 TEXT, data12 TEXT, data13 TEXT, data14 TEXT, data15 TEXT, data_sync1 TEXT, data_sync2 TEXT, data_sync3 TEXT, data_sync4 TEXT)");
++		db.execSQL("CREATE INDEX data_raw_contact ON data (raw_contact_id)");
++		db.execSQL("CREATE INDEX data_type ON data (mimetype, data1)");
++		db.execSQL("CREATE TABLE groups (_id INTEGER PRIMARY KEY AUTOINCREMENT, account_name TEXT, account_type TEXT, data_set TEXT, sourceid TEXT, "
++		           + "version INTEGER NOT NULL DEFAULT 1, dirty INTEGER NOT NULL DEFAULT 0, title TEXT, title_res INTEGER, res_package TEXT, notes TEXT, system_id TEXT, "
++		           + "deleted INTEGER NOT NULL DEFAULT 0, group_visible INTEGER NOT NULL DEFAULT 0, should_sync INTEGER NOT NULL DEFAULT 1, auto_add INTEGER NOT NULL DEFAULT 0, "
++		           + "favorites INTEGER NOT NULL DEFAULT 0, group_is_read_only INTEGER NOT NULL DEFAULT 0, sync1 TEXT, sync2 TEXT, sync3 TEXT, sync4 TEXT)");
++		db.execSQL("CREATE TABLE settings (account_name TEXT, account_type TEXT, data_set TEXT, ungrouped_visible INTEGER NOT NULL DEFAULT 1, should_sync INTEGER NOT NULL DEFAULT 1, "
++		           + "any_unsynced INTEGER NOT NULL DEFAULT 0, ungrouped_count INTEGER, ungrouped_phones INTEGER)");
++		db.execSQL("CREATE TABLE aggregation_exceptions (_id INTEGER PRIMARY KEY, type INTEGER, raw_contact_id1 INTEGER, raw_contact_id2 INTEGER)");
++		db.execSQL("CREATE TABLE syncstate (_id INTEGER PRIMARY KEY, account_name TEXT NOT NULL, account_type TEXT NOT NULL, data BLOB, UNIQUE(account_name, account_type) ON CONFLICT REPLACE)");
++		db.execSQL("CREATE TABLE deleted_contacts (contact_id INTEGER PRIMARY KEY, contact_deleted_timestamp INTEGER)");
++		String uri = "'" + ContactsContract.AUTHORITY_URI + "/contacts/'";
++		/* a contact made of several raw contacts has the name of the best one */
++		String rows = " FROM data d JOIN raw_contacts r ON d.raw_contact_id = r._id WHERE r.contact_id = n.contact_id AND d.mimetype = '";
++		db.execSQL("CREATE VIEW view_contacts AS SELECT c.*, CASE WHEN photo_id IS NOT NULL THEN " + uri + " || _id || '/photo' END AS photo_uri, "
++		           + "CASE WHEN photo_id IS NOT NULL THEN " + uri + " || _id || '/photo' END AS photo_thumb_uri FROM (SELECT contact_id AS _id, _id AS name_raw_contact_id, "
++		           + "display_name, display_name_alt, display_name_source, phonetic_name, phonetic_name_style, sort_key, sort_key_alt, phonebook_label, phonebook_bucket, "
++		           + "phonebook_label_alt, phonebook_bucket_alt, starred, pinned, send_to_voicemail, custom_ringtone, times_contacted, last_time_contacted, x_times_contacted, "
++		           + "x_last_time_contacted, updated AS contact_last_updated_timestamp, 'r' || contact_id AS lookup, "
++		           + "(SELECT d._id" + rows + PHOTO + "' AND d.data15 IS NOT NULL ORDER BY d.is_super_primary DESC, d.is_primary DESC LIMIT 1) AS photo_id, NULL AS photo_file_id, "
++		           + "EXISTS (SELECT 1" + rows + PHONE + "' AND d.data1 IS NOT NULL) AS has_phone_number, 1 AS in_visible_group, 1 AS in_default_directory, 0 AS is_user_profile, "
++		           + "NULL AS contact_presence, NULL AS contact_chat_capability, NULL AS contact_status, NULL AS contact_status_ts, NULL AS contact_status_res_package, "
++		           + "NULL AS contact_status_label, NULL AS contact_status_icon FROM raw_contacts n WHERE n._id = (SELECT b._id FROM raw_contacts b WHERE b.contact_id = n.contact_id "
++		           + "AND b.deleted = 0 ORDER BY b.display_name_source DESC, b._id LIMIT 1)) c");
++		db.execSQL("CREATE VIEW view_raw_contacts AS SELECT raw_contacts.*, " + ACCOUNT_AND_SET + " FROM raw_contacts");
++		String dataColumns = "mimetype, res_package, hash_id, is_read_only, is_primary, is_super_primary, data_version, carrier_presence, preferred_phone_account_component_name, "
++		                   + "preferred_phone_account_id, data1, data2, data3, data4, data5, data6, data7, data8, data9, data10, data11, data12, data13, data14, data15, data_sync1, "
++		                   + "data_sync2, data_sync3, data_sync4";
++		String group = "(SELECT g.sourceid FROM groups g WHERE data.mimetype = '" + GROUP + "' AND g._id = data.data1) AS group_sourceid";
++		db.execSQL("CREATE VIEW view_data AS SELECT data._id AS _id, data.raw_contact_id AS raw_contact_id, raw_contacts.contact_id AS contact_id, "
++		           + "raw_contacts.raw_contact_is_user_profile AS raw_contact_is_user_profile, " + dataColumns + columns("raw_contacts", RAW_SHARED) + ", " + ACCOUNT_AND_SET + ", " + group
++		           + columns("c", CONTACT_SHARED) + ", NULL AS mode, NULL AS chat_capability, NULL AS status, NULL AS status_ts, NULL AS status_res_package, NULL AS status_label, "
++		           + "NULL AS status_icon, 0 AS times_used, 0 AS last_time_used FROM data JOIN raw_contacts ON data.raw_contact_id = raw_contacts._id JOIN view_contacts c ON "
++		           + "c._id = raw_contacts.contact_id WHERE raw_contacts.deleted = 0");
++		db.execSQL("CREATE VIEW view_entities AS SELECT raw_contacts._id AS _id, raw_contacts._id AS raw_contact_id, data._id AS data_id, raw_contacts.contact_id AS contact_id, "
++		           + "raw_contacts.deleted AS deleted, raw_contacts.starred AS starred, raw_contacts.raw_contact_is_user_profile AS raw_contact_is_user_profile, "
++		           + "raw_contacts.sync1 AS sync1, raw_contacts.sync2 AS sync2, raw_contacts.sync3 AS sync3, raw_contacts.sync4 AS sync4, " + dataColumns
++		           + columns("raw_contacts", RAW_SHARED) + ", " + ACCOUNT_AND_SET + ", " + group + " FROM raw_contacts LEFT JOIN data ON data.raw_contact_id = raw_contacts._id");
++		db.execSQL("CREATE VIEW view_groups AS SELECT groups.*, CASE WHEN data_set IS NULL THEN account_type ELSE account_type || '/' || data_set END AS account_type_and_data_set, "
++		           + "(SELECT count(DISTINCT r.contact_id) FROM data d JOIN raw_contacts r ON d.raw_contact_id = r._id WHERE d.mimetype = '" + GROUP
++		           + "' AND d.data1 = groups._id AND r.deleted = 0) AS summ_count, 0 AS summ_phones FROM groups");
++		db.execSQL("CREATE TRIGGER raw_contact_gone AFTER DELETE ON raw_contacts BEGIN DELETE FROM data WHERE raw_contact_id = OLD._id; END");
++	}
++
++	private static String quoted(String text) {
++		return DatabaseUtils.sqlEscapeString(text);
++	}
++
++	private static long parse(String number) {
++		try {
++			return Long.parseLong(number);
++		} catch (NumberFormatException e) {
++			return -1;
++		}
++	}
++
++	/* the contact of a lookup key ("r12"; with a contact id behind it the id counts if the key has none) */
++	private static long lookup(List<String> path) {
++		String key = path.get(2);
++		long id = key.startsWith("r") ? parse(key.substring(1)) : -1;
++		return id < 0 && path.size() > 3 ? parse(path.get(3)) : id;
++	}
++
++	private static String digits(String number) {
++		return PhoneNumberUtils.normalizeNumber(number == null ? "" : number);
++	}
++
++	/* the contacts whose name, number or address has a word that starts with the text */
++	private String matching(String text) {
++		String clean = text.trim();
++		if (clean.isEmpty())
++			return "0";
++		String condition = "1";
++		for (String word : clean.split("\\s+"))
++			condition += " AND (' ' || replace(coalesce(display_name, ''), '-', ' ') LIKE " + quoted("% " + word + "%") + " OR _id IN (SELECT r.contact_id FROM data d JOIN raw_contacts r "
++			           + "ON d.raw_contact_id = r._id WHERE d.mimetype NOT IN ('" + PHOTO + "', '" + GROUP + "') AND ' ' || d.data1 LIKE " + quoted("% " + word + "%") + "))";
++		String number = digits(clean);
++		if (number.length() >= 2 && clean.matches("[-+().\\d\\s]+"))
++			condition = "(" + condition + ") OR _id IN (SELECT r.contact_id FROM data d JOIN raw_contacts r ON d.raw_contact_id = r._id WHERE d.mimetype = '" + PHONE + "' AND " + PLAIN_NUMBER
++			          + " LIKE " + quoted("%" + number + "%") + ")";
++		return "(" + condition + ")";
++	}
++
++	private static final String PLAIN_NUMBER = "replace(replace(replace(replace(replace(replace(data1, ' ', ''), '-', ''), '(', ''), ')', ''), '.', ''), '/', '')";
++
++	@Override
++	public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String order) {
++		check(false, uri);
++		List<String> path = uri.getPathSegments();
++		int match = MATCHER.match(uri);
++		String view = "view_contacts", condition = null;
++		switch (match) {
++			case CONTACTS:
++				break;
++			case CONTACTS_ID:
++				condition = "_id = " + path.get(1);
++				break;
++			case CONTACTS_LOOKUP:
++			case CONTACTS_LOOKUP_ID:
++				condition = "_id = " + lookup(path);
++				break;
++			case CONTACTS_FILTER:
++				condition = matching(path.get(2));
++				break;
++			case CONTACTS_STREQUENT:
++				condition = "starred = 1";
++				break;
++			case CONTACTS_STREQUENT_FILTER:
++				condition = "starred = 1 AND " + matching(path.get(3));
++				break;
++			case CONTACTS_GROUP:
++				condition = "_id IN (SELECT r.contact_id FROM data d JOIN raw_contacts r ON d.raw_contact_id = r._id JOIN groups g ON d.data1 = g._id WHERE d.mimetype = '" + GROUP
++				          + "' AND g.title = " + quoted(path.get(2)) + ")";
++				break;
++			case CONTACTS_VCARD:
++			case CONTACTS_VCARDS: {
++				MatrixCursor c = new MatrixCursor(new String[] {"_display_name", "_size"});
++				c.addRow(new Object[] {"contact.vcf", null});
++				return c;
++			}
++			case CONTACTS_ID_PHOTO:
++			case CONTACTS_LOOKUP_PHOTO:
++			case CONTACTS_LOOKUP_ID_PHOTO:
++				view = "view_data";
++				condition = "_id = (SELECT photo_id FROM view_contacts WHERE _id = " + (match == CONTACTS_ID_PHOTO ? parse(path.get(1)) : lookup(path)) + ")";
++				break;
++			case CONTACTS_ID_DATA:
++			case CONTACTS_LOOKUP_DATA:
++			case CONTACTS_LOOKUP_ID_DATA: {
++				String contact = "contact_id = " + (match == CONTACTS_ID_DATA ? parse(path.get(1)) : lookup(path));
++				if (path.get(path.size() - 1).equals("entities")) // the rows of the data with the id of the raw contact
++					view = "(SELECT v.*, v._id AS data_id FROM view_data v)";
++				else
++					view = "view_data";
++				condition = contact;
++				break;
++			}
++			case RAW_CONTACTS_ID:
++				condition = "_id = " + path.get(1);
++			case RAW_CONTACTS:
++				view = "view_raw_contacts";
++				break;
++			case RAW_CONTACTS_ID_DATA:
++				view = "view_data";
++				condition = "raw_contact_id = " + path.get(1);
++				break;
++			case RAW_CONTACTS_ID_ENTITY:
++			case RAW_CONTACT_ENTITIES_ID:
++				condition = "_id = " + path.get(1);
++			case RAW_CONTACT_ENTITIES:
++				view = "view_entities";
++				break;
++			case DATA_ID:
++				condition = "_id = " + parse(uri.getLastPathSegment());
++			case DATA:
++				view = "view_data";
++				break;
++			case PHONES:
++			case PHONES_FILTER:
++				view = "view_data";
++				condition = "mimetype = '" + PHONE + "'";
++				break;
++			case EMAILS:
++			case EMAILS_FILTER:
++				view = "view_data";
++				condition = "mimetype = '" + EMAIL + "'";
++				break;
++			case EMAILS_LOOKUP:
++				view = "view_data";
++				condition = "mimetype = '" + EMAIL + "' AND lower(data1) = lower(" + quoted(path.get(3)) + ")";
++				break;
++			case POSTALS:
++				view = "view_data";
++				condition = "mimetype = '" + POSTAL + "'";
++				break;
++			case CONTACTABLES:
++			case CONTACTABLES_FILTER:
++				view = "view_data";
++				condition = "mimetype IN ('" + PHONE + "', '" + EMAIL + "')";
++				break;
++			case PHONE_LOOKUP:
++				return phoneLookup(uri, path.get(1), projection, selection, selectionArgs, order);
++			case GROUPS_ID:
++				condition = "_id = " + path.get(1);
++			case GROUPS:
++			case GROUPS_SUMMARY:
++				view = "view_groups";
++				break;
++			case AGGREGATION:
++				view = "aggregation_exceptions";
++				break;
++			case SETTINGS:
++				view = "settings";
++				break;
++			case SYNCSTATE_ID:
++				condition = "_id = " + path.get(1);
++			case SYNCSTATE:
++				view = "syncstate";
++				break;
++			case DELETED_CONTACTS:
++				view = "deleted_contacts";
++				break;
++			case DIRECTORIES:
++				view = "(SELECT 0 AS _id, NULL AS accountType, NULL AS accountName, 'com.android.providers.contacts' AS packageName, NULL AS typeResourceId, NULL AS displayName, "
++				     + "'com.android.contacts' AS authority, 0 AS exportSupport, 2 AS shortcutSupport, 3 AS photoSupport)";
++				if (path.size() > 1)
++					condition = "_id = " + path.get(1);
++				break;
++			case PROVIDER_STATUS:
++				view = "(SELECT 0 AS status, 0 AS database_creation_timestamp)";
++				break;
++			case EMPTY:
++				view = path.contains("raw_contacts") ? "view_raw_contacts" : path.contains("data") ? "view_data" : "view_contacts";
++				if (projection == null || !(path.get(0).equals("profile") || path.get(0).equals("contacts")))
++					return new MatrixCursor(projection != null ? projection : new String[] {"_id"});
++				condition = "0";
++				break;
++			default:
++				throw new IllegalArgumentException("Unknown URL " + uri);
++		}
++		if (match == PHONES_FILTER || match == EMAILS_FILTER || match == CONTACTABLES_FILTER)
++			condition += " AND contact_id IN (SELECT _id FROM view_contacts WHERE " + matching(uri.getLastPathSegment()) + ")";
++		if (match == CONTACTS_FILTER && order == null)
++			order = "sort_key";
++		/* a sync adapter gives its account in the URI (AOSP appendAccountFromParameter()) */
++		if (uri.getQueryParameter("account_name") != null && (view.equals("view_raw_contacts") || view.equals("view_groups") || view.equals("view_data") || view.equals("view_entities")
++		                                                     || view.equals("settings"))) {
++			condition = and(condition, "account_name = " + quoted(uri.getQueryParameter("account_name")));
++			if (uri.getQueryParameter("account_type") != null)
++				condition = and(condition, "account_type = " + quoted(uri.getQueryParameter("account_type")));
++		}
++		Cursor c = select(uri, view, projection, condition == null ? selection : and(selection, condition), selectionArgs, order);
++		if (flag(uri, "android.provider.extra.ADDRESS_BOOK_INDEX") || flag(uri, "address_book_index_extras"))
++			addIndex(c, view, condition == null ? selection : and(selection, condition), selectionArgs);
++		return c;
++	}
++
++	/* ContactsContract.Contacts.EXTRA_ADDRESS_BOOK_INDEX: the letters of the list and how many rows each has */
++	private void addIndex(Cursor c, String view, String selection, String[] selectionArgs) {
++		java.util.ArrayList<String> titles = new java.util.ArrayList<>();
++		java.util.ArrayList<Integer> counts = new java.util.ArrayList<>();
++		try (Cursor letters = db().query(view, new String[] {"phonebook_label", "count(*)"}, selection, selectionArgs, "phonebook_label", null, "sort_key")) {
++			while (letters.moveToNext()) {
++				titles.add(letters.isNull(0) ? "" : letters.getString(0));
++				counts.add(letters.getInt(1));
++			}
++		}
++		Bundle extras = new Bundle();
++		extras.putStringArray("android.provider.extra.ADDRESS_BOOK_INDEX_TITLES", titles.toArray(new String[0]));
++		int[] numbers = new int[counts.size()];
++		for (int i = 0; i < numbers.length; i++)
++			numbers[i] = counts.get(i);
++		extras.putIntArray("android.provider.extra.ADDRESS_BOOK_INDEX_COUNTS", numbers);
++		c.setExtras(extras);
++	}
++
++	/* PhoneLookup: the contacts with this number, however it is written */
++	private Cursor phoneLookup(Uri uri, String number, String[] projection, String selection, String[] selectionArgs, String order) {
++		StringBuilder found = new StringBuilder("-1");
++		if (flag(uri, "sip")) {
++			try (Cursor c = db().rawQuery("SELECT _id FROM data WHERE mimetype = '" + TYPE + "sip_address' AND lower(data1) = lower(?)", new String[] {number})) {
++				while (c.moveToNext())
++					found.append(',').append(c.getLong(0));
++			}
++		} else if (!digits(number).isEmpty()) {
++			try (Cursor c = db().rawQuery("SELECT _id, data1 FROM data WHERE mimetype = '" + PHONE + "' AND data1 IS NOT NULL", null)) {
++				while (c.moveToNext())
++					if (PhoneNumberUtils.compare(c.getString(1), number))
++						found.append(',').append(c.getLong(0));
++			}
++		}
++		String view = "(SELECT c.*, d.contact_id AS contact_id, d._id AS data_id, d.data1 AS number, d.data2 AS type, d.data3 AS label, d.data4 AS normalized_number, "
++		            + "d.preferred_phone_account_component_name AS preferred_phone_account_component_name, d.preferred_phone_account_id AS preferred_phone_account_id "
++		            + "FROM view_data d JOIN view_contacts c ON d.contact_id = c._id WHERE d._id IN (" + found + "))";
++		return select(uri, view, projection, selection, selectionArgs, order);
++	}
++
++	/* ---- changes ---- */
++
++	private static String text(ContentValues values, String key) {
++		String text = values.getAsString(key);
++		return text == null || text.trim().isEmpty() ? null : text.trim();
++	}
++
++	private static String joined(String... parts) {
++		StringBuilder text = new StringBuilder();
++		for (String part : parts)
++			if (part != null)
++				text.append(text.length() > 0 ? " " : "").append(part);
++		return text.length() > 0 ? text.toString() : null;
++	}
++
++	/* DataRowHandlerForStructuredName: the whole name and its parts fill each other in */
++	private static void completeName(ContentValues row) {
++		String[] parts = {"data4", "data2", "data5", "data3", "data6"}; // prefix, given, middle, family, suffix
++		boolean hasParts = false;
++		for (String part : parts)
++			hasParts |= text(row, part) != null;
++		String name = text(row, "data1");
++		if (name == null && hasParts) {
++			row.put("data1", joined(text(row, "data4"), text(row, "data2"), text(row, "data5"), text(row, "data3"), text(row, "data6")));
++		} else if (name != null && !hasParts) {
++			int comma = name.indexOf(','), space = name.lastIndexOf(' ');
++			if (comma > 0) {
++				row.put("data3", name.substring(0, comma).trim());
++				row.put("data2", name.substring(comma + 1).trim());
++			} else if (space > 0) {
++				int first = name.indexOf(' ');
++				row.put("data2", name.substring(0, first));
++				if (first < space)
++					row.put("data5", name.substring(first + 1, space).trim());
++				row.put("data3", name.substring(space + 1));
++			} else {
++				row.put("data2", name);
++			}
++		}
++	}
++
++	private static void complete(String type, ContentValues row) {
++		if (NAME.equals(type)) {
++			completeName(row);
++		} else if (PHONE.equals(type) && row.getAsString("data1") != null && row.getAsString("data4") == null) {
++			row.put("data4", digits(row.getAsString("data1")));
++		} else if (POSTAL.equals(type) && text(row, "data1") == null) {
++			StringBuilder address = new StringBuilder();
++			for (String part : new String[] {"data4", "data5", "data6", "data7", "data8", "data9", "data10"})
++				if (text(row, part) != null)
++					address.append(address.length() > 0 ? "\n" : "").append(text(row, part));
++			if (address.length() > 0)
++				row.put("data1", address.toString());
++		}
++	}
++
++	/* NameSplitter and AbstractContactAggregator.updateDisplayName(): the name a raw contact is shown with comes from its
++	 * name, else its nickname, company, number or mail address */
++	private void updateName(long raw, boolean sync) {
++		String name = null, alternative = null, phonetic = null;
++		int source = 0;
++		String rank = "CASE mimetype WHEN '" + NAME + "' THEN 40 WHEN '" + NICKNAME + "' THEN 35 WHEN '" + ORGANIZATION + "' THEN 30 WHEN '" + PHONE + "' THEN 20 WHEN '" + EMAIL + "' THEN 10 ELSE 0 END";
++		try (Cursor c = db().rawQuery("SELECT " + rank + " AS source, coalesce(data1, CASE WHEN mimetype = '" + ORGANIZATION + "' THEN data4 END), data2, data3, data7, data8, data9 FROM data "
++		                              + "WHERE raw_contact_id = " + raw + " AND source > 0 ORDER BY source DESC, is_primary DESC, _id", null)) {
++			while (name == null && c.moveToNext()) {
++				if (c.isNull(1) || c.getString(1).trim().isEmpty())
++					continue;
++				source = c.getInt(0);
++				name = alternative = c.getString(1).trim();
++				if (source == 40) {
++					if (!c.isNull(2) && !c.isNull(3) && !c.getString(3).trim().isEmpty() && !c.getString(2).trim().isEmpty())
++						alternative = c.getString(3).trim() + ", " + name.replace(c.getString(3).trim(), "").trim();
++					phonetic = joined(c.getString(6), c.getString(5), c.getString(4)); // family, middle, given
++				}
++			}
++		}
++		ContentValues row = new ContentValues();
++		row.put("display_name", name);
++		row.put("display_name_alt", alternative);
++		row.put("display_name_source", source);
++		row.put("phonetic_name", phonetic);
++		row.put("phonetic_name_style", "0");
++		row.put("sort_key", phonetic != null ? phonetic : name);
++		row.put("sort_key_alt", phonetic != null ? phonetic : alternative);
++		for (String suffix : new String[] {"", "_alt"}) {
++			String key = suffix.isEmpty() ? row.getAsString("sort_key") : row.getAsString("sort_key_alt");
++			String letter = key == null ? "" : java.text.Normalizer.normalize(key.substring(0, key.offsetByCodePoints(0, 1)), java.text.Normalizer.Form.NFD);
++			letter = letter.isEmpty() ? "…" : letter.substring(0, letter.offsetByCodePoints(0, 1)).toUpperCase();
++			boolean isLetter = Character.isLetter(letter.codePointAt(0));
++			row.put("phonebook_label" + suffix, isLetter || key == null ? letter : "#");
++			row.put("phonebook_bucket" + suffix, isLetter ? letter.codePointAt(0) : 0);
++		}
++		row.put("updated", System.currentTimeMillis());
++		if (!sync)
++			row.put("dirty", 1);
++		db().update("raw_contacts", row, "_id = " + raw, null);
++		db().execSQL("UPDATE raw_contacts SET version = version + 1 WHERE _id = " + raw);
++	}
++
++	private void account(Uri uri, ContentValues row) {
++		for (String key : new String[] {"account_name", "account_type", "data_set"})
++			if (!row.containsKey(key) && uri.getQueryParameter(key) != null)
++				row.put(key, uri.getQueryParameter(key));
++		if ((text(row, "account_name") == null) != (text(row, "account_type") == null))
++			throw new IllegalArgumentException("Must specify both or neither of ACCOUNT_NAME and ACCOUNT_TYPE");
++	}
++
++	private long insertData(ContentValues values, boolean sync) {
++		ContentValues row = known("data", values);
++		row.remove("_id");
++		String type = text(values, "mimetype");
++		if (type == null)
++			throw new IllegalArgumentException("mimetype is required");
++		Long raw = row.getAsLong("raw_contact_id");
++		if (raw == null)
++			throw new IllegalArgumentException("raw_contact_id is required");
++		if (GROUP.equals(type) && !row.containsKey("data1") && values.getAsString("group_sourceid") != null)
++			row.put("data1", groupOf(raw, values.getAsString("group_sourceid")));
++		complete(type, row);
++		row.put("mimetype", type);
++		onlyPrimary(row, raw, type);
++		long id = db().insertOrThrow("data", null, row);
++		updateName(raw, sync);
++		return id;
++	}
++
++	private long groupOf(long raw, String sourceId) {
++		String[] account = {null, null};
++		try (Cursor c = db().rawQuery("SELECT account_name, account_type FROM raw_contacts WHERE _id = " + raw, null)) {
++			if (c.moveToFirst()) {
++				account[0] = c.getString(0);
++				account[1] = c.getString(1);
++			}
++		}
++		try (Cursor c = db().rawQuery("SELECT _id FROM groups WHERE sourceid = ? AND account_name IS ? AND account_type IS ?", new String[] {sourceId, String.valueOf(account[0]), String.valueOf(account[1])})) {
++			if (c.moveToFirst())
++				return c.getLong(0);
++		}
++		ContentValues group = new ContentValues();
++		group.put("sourceid", sourceId);
++		group.put("account_name", account[0]);
++		group.put("account_type", account[1]);
++		return db().insertOrThrow("groups", null, group);
++	}
++
++	/* a row that becomes the primary one of its kind takes that from the others */
++	private void onlyPrimary(ContentValues row, long raw, String type) {
++		String same = " AND mimetype = " + quoted(type);
++		Integer isSuper = row.getAsInteger("is_super_primary"), primary = row.getAsInteger("is_primary");
++		if (isSuper != null && isSuper != 0) {
++			row.put("is_primary", 1);
++			db().execSQL("UPDATE data SET is_super_primary = 0 WHERE raw_contact_id IN (SELECT _id FROM raw_contacts WHERE contact_id = (SELECT contact_id FROM raw_contacts WHERE _id = " + raw + "))" + same);
++		}
++		if ((isSuper != null && isSuper != 0) || (primary != null && primary != 0))
++			db().execSQL("UPDATE data SET is_primary = 0 WHERE raw_contact_id = " + raw + same);
++	}
++
++	@Override
++	public Uri insert(Uri uri, ContentValues values) {
++		check(true, uri);
++		boolean sync = flag(uri, ContactsContract.CALLER_IS_SYNCADAPTER);
++		ContentValues given = values != null ? new ContentValues(values) : new ContentValues();
++		long id;
++		switch (MATCHER.match(uri)) {
++			case RAW_CONTACTS:
++			case CONTACTS: {
++				if (MATCHER.match(uri) == CONTACTS)
++					throw new UnsupportedOperationException("Aggregate contacts are created automatically");
++				ContentValues row = known("raw_contacts", given);
++				row.remove("_id");
++				row.remove("contact_id");
++				account(uri, row);
++				row.put("updated", System.currentTimeMillis());
++				if (!sync)
++					row.put("dirty", 1);
++				id = db().insertOrThrow("raw_contacts", null, row);
++				/* the contact has the number of its first raw contact */
++				db().execSQL("UPDATE raw_contacts SET contact_id = _id WHERE _id = " + id);
++				break;
++			}
++			case RAW_CONTACTS_ID_DATA:
++			case RAW_CONTACTS_ID_ENTITY:
++				given.put("raw_contact_id", parse(uri.getPathSegments().get(1)));
++			case DATA:
++				id = insertData(given, sync);
++				break;
++			case GROUPS: {
++				ContentValues row = known("groups", given);
++				account(uri, row);
++				if (!sync)
++					row.put("dirty", 1);
++				id = db().insertOrThrow("groups", null, row);
++				break;
++			}
++			case SETTINGS: {
++				ContentValues row = known("settings", given);
++				account(uri, row);
++				db().delete("settings", "account_name = ? AND account_type = ?", new String[] {String.valueOf(row.getAsString("account_name")), String.valueOf(row.getAsString("account_type"))});
++				id = db().insertOrThrow("settings", null, row);
++				break;
++			}
++			case SYNCSTATE: {
++				ContentValues row = known("syncstate", given);
++				account(uri, row);
++				id = db().insertOrThrow("syncstate", null, row);
++				break;
++			}
++			case EMPTY:
++				throw new UnsupportedOperationException("not available here: " + uri);
++			default:
++				throw new IllegalArgumentException("Unknown URL " + uri);
++		}
++		changed();
++		return ContentUris.withAppendedId(uri, id);
++	}
++
++	@Override
++	public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
++		check(true, uri);
++		boolean sync = flag(uri, ContactsContract.CALLER_IS_SYNCADAPTER);
++		List<String> path = uri.getPathSegments();
++		int match = MATCHER.match(uri), count;
++		switch (match) {
++			case DATA_ID:
++				selection = and(selection, "_id = " + parse(uri.getLastPathSegment()));
++			case DATA:
++			case PHONES:
++			case EMAILS:
++			case POSTALS:
++			case RAW_CONTACTS_ID_DATA: {
++				if (match == RAW_CONTACTS_ID_DATA)
++					selection = and(selection, "raw_contact_id = " + path.get(1));
++				Set<Long> rows = ids("view_data", "_id", selection, selectionArgs);
++				for (long id : rows) {
++					ContentValues row = known("data", values);
++					row.remove("_id");
++					row.remove("raw_contact_id");
++					long raw;
++					String type;
++					try (Cursor c = db().rawQuery("SELECT raw_contact_id, mimetype FROM data WHERE _id = " + id, null)) {
++						c.moveToFirst();
++						raw = c.getLong(0);
++						type = c.getString(1);
++					}
++					if (NAME.equals(type) && row.containsKey("data1") != (row.containsKey("data2") || row.containsKey("data3") || row.containsKey("data5"))) {
++						if (row.containsKey("data1")) { // a new whole name has new parts, and the other way round
++							for (String part : new String[] {"data2", "data3", "data4", "data5", "data6"})
++								row.putNull(part);
++						} else {
++							try (Cursor c = db().rawQuery("SELECT data2, data3, data4, data5, data6 FROM data WHERE _id = " + id, null)) {
++								c.moveToFirst();
++								for (int i = 0; i < 5; i++)
++									if (!row.containsKey("data" + (i + 2)))
++										row.put("data" + (i + 2), c.getString(i));
++							}
++							row.putNull("data1");
++						}
++					} else if (PHONE.equals(type) && row.containsKey("data1") && !row.containsKey("data4")) {
++						row.putNull("data4");
++					}
++					if (!row.keySet().isEmpty()) {
++						if (row.containsKey("data1") || NAME.equals(type))
++							complete(type, row);
++						onlyPrimary(row, raw, type);
++						db().update("data", row, "_id = " + id, null);
++						db().execSQL("UPDATE data SET data_version = data_version + 1 WHERE _id = " + id);
++						updateName(raw, sync);
++					}
++				}
++				count = rows.size();
++				break;
++			}
++			case RAW_CONTACTS_ID:
++				selection = and(selection, "_id = " + path.get(1));
++			case RAW_CONTACTS: {
++				ContentValues row = known("raw_contacts", values);
++				row.remove("_id");
++				row.remove("contact_id");
++				if (!sync && !row.containsKey("dirty"))
++					row.put("dirty", 1);
++				row.put("updated", System.currentTimeMillis());
++				Set<Long> rows = ids("view_raw_contacts", "_id", selection, selectionArgs);
++				count = rows.isEmpty() ? 0 : db().update("raw_contacts", row, "_id IN " + in(rows), null);
++				break;
++			}
++			case CONTACTS_ID:
++			case CONTACTS_LOOKUP:
++			case CONTACTS_LOOKUP_ID:
++				selection = and(selection, "_id = " + (match == CONTACTS_ID ? parse(path.get(1)) : lookup(path)));
++			case CONTACTS: {
++				ContentValues row = new ContentValues();
++				for (String key : new String[] {"starred", "pinned", "send_to_voicemail", "custom_ringtone", "times_contacted", "last_time_contacted"})
++					if (values.containsKey(key))
++						row.put(key, values.getAsString(key));
++				Set<Long> rows = ids("view_contacts", "_id", selection, selectionArgs);
++				count = rows.isEmpty() || row.size() == 0 ? 0 : rows.size();
++				if (count > 0) {
++					row.put("updated", System.currentTimeMillis());
++					db().update("raw_contacts", row, "contact_id IN " + in(rows), null);
++				}
++				break;
++			}
++			case GROUPS_ID:
++				selection = and(selection, "_id = " + path.get(1));
++			case GROUPS: {
++				ContentValues row = known("groups", values);
++				if (!sync && !row.containsKey("dirty"))
++					row.put("dirty", 1);
++				count = db().update("groups", row, selection, selectionArgs);
++				break;
++			}
++			case AGGREGATION: {
++				ContentValues row = known("aggregation_exceptions", values);
++				long one = row.getAsLong("raw_contact_id1"), two = row.getAsLong("raw_contact_id2");
++				long low = Math.min(one, two), high = Math.max(one, two);
++				int type = row.getAsInteger("type");
++				db().delete("aggregation_exceptions", "raw_contact_id1 = " + low + " AND raw_contact_id2 = " + high, null);
++				if (type != ContactsContract.AggregationExceptions.TYPE_AUTOMATIC) {
++					row.put("raw_contact_id1", low);
++					row.put("raw_contact_id2", high);
++					db().insertOrThrow("aggregation_exceptions", null, row);
++				}
++				if (type == ContactsContract.AggregationExceptions.TYPE_KEEP_TOGETHER)
++					db().execSQL("UPDATE raw_contacts SET contact_id = (SELECT contact_id FROM raw_contacts WHERE _id = " + low + ") WHERE contact_id = (SELECT contact_id FROM raw_contacts WHERE _id = " + high + ")");
++				else // on its own again, with a number no other contact has
++					db().execSQL("UPDATE raw_contacts SET contact_id = CASE WHEN EXISTS (SELECT 1 FROM raw_contacts o WHERE o.contact_id = raw_contacts._id AND o._id != raw_contacts._id) "
++					             + "THEN (SELECT max(max(contact_id), max(_id)) + 1 FROM raw_contacts) ELSE _id END WHERE _id = " + high
++					             + " AND contact_id = (SELECT contact_id FROM raw_contacts WHERE _id = " + low + ")");
++				count = 1;
++				break;
++			}
++			case SETTINGS:
++				count = db().update("settings", known("settings", values), selection, selectionArgs);
++				break;
++			case SYNCSTATE_ID:
++				selection = and(selection, "_id = " + path.get(1));
++			case SYNCSTATE:
++				count = db().update("syncstate", known("syncstate", values), selection, selectionArgs);
++				break;
++			case EMPTY:
++				count = 0;
++				break;
++			default:
++				throw new IllegalArgumentException("Unknown URL " + uri);
++		}
++		if (count > 0)
++			changed();
++		return count;
++	}
++
++	@Override
++	public int delete(Uri uri, String selection, String[] selectionArgs) {
++		check(true, uri);
++		boolean sync = flag(uri, ContactsContract.CALLER_IS_SYNCADAPTER);
++		List<String> path = uri.getPathSegments();
++		int match = MATCHER.match(uri), count;
++		switch (match) {
++			case CONTACTS_ID:
++			case CONTACTS_LOOKUP:
++			case CONTACTS_LOOKUP_ID:
++				selection = and(selection, "_id = " + (match == CONTACTS_ID ? parse(path.get(1)) : lookup(path)));
++			case CONTACTS: {
++				Set<Long> contacts = ids("view_contacts", "_id", selection, selectionArgs);
++				count = contacts.size();
++				if (count > 0)
++					deleteRaw(ids("raw_contacts", "_id", "contact_id IN " + in(contacts), null), sync);
++				break;
++			}
++			case RAW_CONTACTS_ID:
++				selection = and(selection, "_id = " + path.get(1));
++			case RAW_CONTACTS: {
++				Set<Long> rows = ids("view_raw_contacts", "_id", selection, selectionArgs);
++				count = rows.size();
++				if (count > 0)
++					deleteRaw(rows, sync);
++				break;
++			}
++			case DATA_ID:
++				selection = and(selection, "_id = " + parse(uri.getLastPathSegment()));
++			case DATA:
++			case PHONES:
++			case EMAILS:
++			case POSTALS:
++			case RAW_CONTACTS_ID_DATA: {
++				if (match == RAW_CONTACTS_ID_DATA)
++					selection = and(selection, "raw_contact_id = " + path.get(1));
++				Set<Long> rows = ids("view_data", "_id", selection, selectionArgs);
++				count = rows.size();
++				if (count > 0) {
++					Set<Long> raws = ids("data", "raw_contact_id", "_id IN " + in(rows), null);
++					db().delete("data", "_id IN " + in(rows), null);
++					for (long raw : raws)
++						updateName(raw, sync);
++				}
++				break;
++			}
++			case GROUPS_ID:
++				selection = and(selection, "_id = " + path.get(1));
++			case GROUPS: {
++				Set<Long> rows = ids("view_groups", "_id", selection, selectionArgs);
++				count = rows.size();
++				if (count > 0 && !sync)
++					db().execSQL("UPDATE groups SET deleted = 1, dirty = 1 WHERE sourceid IS NOT NULL AND _id IN " + in(rows));
++				if (count > 0) {
++					db().delete("data", "mimetype = '" + GROUP + "' AND data1 IN (SELECT _id FROM groups WHERE _id IN " + in(rows) + ")", null);
++					db().delete("groups", "_id IN " + in(rows) + (sync ? "" : " AND sourceid IS NULL"), null);
++				}
++				break;
++			}
++			case SETTINGS:
++				count = db().delete("settings", selection, selectionArgs);
++				break;
++			case SYNCSTATE_ID:
++				selection = and(selection, "_id = " + path.get(1));
++			case SYNCSTATE:
++				count = db().delete("syncstate", selection, selectionArgs);
++				break;
++			case EMPTY:
++				count = 0;
++				break;
++			default:
++				throw new IllegalArgumentException("Unknown URL " + uri);
++		}
++		if (count > 0)
++			changed();
++		return count;
++	}
++
++	/* contacts of an account with a server stay as deleted until the app's own sync adapter has deleted them there */
++	private void deleteRaw(Set<Long> rows, boolean sync) {
++		db().execSQL("INSERT OR REPLACE INTO deleted_contacts SELECT contact_id, " + System.currentTimeMillis() + " FROM raw_contacts WHERE _id IN " + in(rows));
++		if (!sync)
++			db().execSQL("UPDATE raw_contacts SET deleted = 1, dirty = 1, version = version + 1 WHERE sourceid IS NOT NULL AND _id IN " + in(rows));
++		db().delete("raw_contacts", "_id IN " + in(rows) + (sync ? "" : " AND sourceid IS NULL"), null);
++	}
++
++	/* ---- pictures and vCards ---- */
++
++	private byte[] photo(long contact) {
++		try (Cursor c = db().rawQuery("SELECT data15 FROM data WHERE _id = (SELECT photo_id FROM view_contacts WHERE _id = " + contact + ")", null)) {
++			return c.moveToFirst() ? c.getBlob(0) : null;
++		}
++	}
++
++	private static String escaped(String text) {
++		return text.replace("\\", "\\\\").replace("\n", "\\n").replace(",", "\\,").replace(";", "\\;");
++	}
++
++	private String vcard(long contact) {
++		StringBuilder card = new StringBuilder("BEGIN:VCARD\r\nVERSION:3.0\r\n");
++		boolean named = false;
++		try (Cursor c = db().rawQuery("SELECT mimetype, data1, data2, data3, data4, data5, data6 FROM view_data WHERE contact_id = " + contact + " AND data1 IS NOT NULL", null)) {
++			while (c.moveToNext()) {
++				String type = c.getString(0), value = escaped(c.getString(1));
++				String[] part = new String[7];
++				for (int i = 2; i < 7; i++)
++					part[i] = c.isNull(i) ? "" : escaped(c.getString(i));
++				if (NAME.equals(type) && !named) {
++					card.append("N:").append(part[3]).append(';').append(part[2]).append(';').append(part[5]).append(';').append(part[4]).append(';').append(part[6]).append("\r\nFN:").append(value).append("\r\n");
++					named = true;
++				} else if (PHONE.equals(type)) {
++					card.append("TEL;TYPE=").append("2".equals(part[2]) ? "CELL" : "3".equals(part[2]) ? "WORK" : "1".equals(part[2]) ? "HOME" : "VOICE").append(':').append(value).append("\r\n");
++				} else if (EMAIL.equals(type)) {
++					card.append("EMAIL;TYPE=").append("2".equals(part[2]) ? "WORK" : "INTERNET").append(':').append(value).append("\r\n");
++				} else if (ORGANIZATION.equals(type)) {
++					card.append("ORG:").append(value).append("\r\n");
++				} else if (type.equals(TYPE + "note")) {
++					card.append("NOTE:").append(value).append("\r\n");
++				} else if (type.equals(TYPE + "website")) {
++					card.append("URL:").append(value).append("\r\n");
++				} else if (POSTAL.equals(type)) {
++					card.append("ADR:;;").append(value).append(";;;;\r\n");
++				}
++			}
++		}
++		if (!named) {
++			try (Cursor c = db().rawQuery("SELECT display_name FROM view_contacts WHERE _id = " + contact, null)) {
++				String name = c.moveToFirst() && !c.isNull(0) ? escaped(c.getString(0)) : "";
++				card.append("N:").append(name).append(";;;;\r\nFN:").append(name).append("\r\n");
++			}
++		}
++		return card.append("END:VCARD\r\n").toString();
++	}
++
++	@Override
++	public AssetFileDescriptor openAssetFile(Uri uri, String mode) throws FileNotFoundException {
++		if (!"r".equals(mode))
++			throw new FileNotFoundException("only for reading: " + uri);
++		check(false, uri);
++		List<String> path = uri.getPathSegments();
++		byte[] bytes = null;
++		switch (MATCHER.match(uri)) {
++			case CONTACTS_ID:
++			case CONTACTS_ID_PHOTO:
++				bytes = photo(parse(path.get(1)));
++				break;
++			case CONTACTS_LOOKUP_PHOTO:
++			case CONTACTS_LOOKUP_ID_PHOTO:
++				bytes = photo(lookup(path));
++				break;
++			case CONTACTS_VCARD:
++				bytes = vcard(lookup(path)).getBytes(StandardCharsets.UTF_8);
++				break;
++			case CONTACTS_VCARDS: {
++				StringBuilder cards = new StringBuilder();
++				for (String key : path.get(2).split(":"))
++					cards.append(vcard(key.startsWith("r") ? parse(key.substring(1)) : -1));
++				bytes = cards.toString().getBytes(StandardCharsets.UTF_8);
++				break;
++			}
++			default:
++				break;
++		}
++		if (bytes == null)
++			throw new FileNotFoundException("No such file: " + uri);
++		final byte[] content = bytes;
++		try {
++			ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
++			new Thread(() -> {
++				try (OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
++					out.write(content);
++				} catch (IOException e) {
++					// the reader has closed it
++				}
++			}, "contact file").start();
++			return new AssetFileDescriptor(pipe[0], 0, AssetFileDescriptor.UNKNOWN_LENGTH);
++		} catch (IOException e) {
++			throw new FileNotFoundException(e.toString());
++		}
++	}
++
++	@Override
++	public String getType(Uri uri) {
++		List<String> path = uri.getPathSegments();
++		switch (MATCHER.match(uri)) {
++			case CONTACTS:
++			case CONTACTS_FILTER:
++			case CONTACTS_STREQUENT:
++			case CONTACTS_GROUP:
++			case CONTACTS_LOOKUP:
++				return MATCHER.match(uri) == CONTACTS_LOOKUP ? ContactsContract.Contacts.CONTENT_ITEM_TYPE : ContactsContract.Contacts.CONTENT_TYPE;
++			case CONTACTS_ID:
++			case CONTACTS_LOOKUP_ID: return ContactsContract.Contacts.CONTENT_ITEM_TYPE;
++			case CONTACTS_VCARD:
++			case CONTACTS_VCARDS: return ContactsContract.Contacts.CONTENT_VCARD_TYPE;
++			case CONTACTS_ID_PHOTO:
++			case CONTACTS_LOOKUP_PHOTO:
++			case CONTACTS_LOOKUP_ID_PHOTO: return "image/jpeg";
++			case RAW_CONTACTS: return ContactsContract.RawContacts.CONTENT_TYPE;
++			case RAW_CONTACTS_ID: return ContactsContract.RawContacts.CONTENT_ITEM_TYPE;
++			case DATA: return ContactsContract.Data.CONTENT_TYPE;
++			case DATA_ID:
++				try (Cursor c = db().rawQuery("SELECT mimetype FROM data WHERE _id = " + parse(uri.getLastPathSegment()), null)) {
++					return c.moveToFirst() ? c.getString(0) : null;
++				}
++			case PHONES: return "vnd.android.cursor.dir/phone_v2";
++			case EMAILS: return "vnd.android.cursor.dir/email_v2";
++			case POSTALS: return "vnd.android.cursor.dir/postal-address_v2";
++			case PHONE_LOOKUP: return "vnd.android.cursor.dir/phone_lookup";
++			case GROUPS: return ContactsContract.Groups.CONTENT_TYPE;
++			case GROUPS_ID: return ContactsContract.Groups.CONTENT_ITEM_TYPE;
++			default: return null;
++		}
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLPersonalProvider.java b/src/api-impl/android/atl/ATLPersonalProvider.java
+new file mode 100644
+index 0000000..2147712
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLPersonalProvider.java
+@@ -0,0 +1,147 @@
++package android.atl;
++
++import android.content.ContentProvider;
++import android.content.ContentValues;
++import android.content.Context;
++import android.content.pm.PackageManager;
++import android.database.Cursor;
++import android.database.sqlite.SQLiteDatabase;
++import android.net.Uri;
++import java.io.File;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.Set;
++
++/* What the calendar and the contacts have in common: on Android both are databases that all apps with the permission
++ * share. There is none on the desktop that apps could be let into without a question, so each app has its own, which
++ * starts empty as on a new phone and lies in the app's data. The views of the databases have the columns of the
++ * contracts, so an app's projection, selection and order go to SQLite as they are. */
++abstract class ATLPersonalProvider extends ContentProvider {
++
++	private final String file, readPermission, writePermission;
++	private SQLiteDatabase db;
++
++	ATLPersonalProvider(String file, String readPermission, String writePermission) {
++		this.file = file;
++		this.readPermission = readPermission;
++		this.writePermission = writePermission;
++	}
++
++	@Override
++	public boolean onCreate() {
++		return true;
++	}
++
++	abstract int schemaVersion();
++	abstract void createSchema(SQLiteDatabase db);
++
++	static Context app() {
++		return ATLLoadedApp.getPrimaryApplication().getApplication();
++	}
++
++	synchronized SQLiteDatabase db() {
++		if (db == null) {
++			File dir = new File(app().getDataDir(), "atl_personal");
++			dir.mkdirs();
++			SQLiteDatabase opened = SQLiteDatabase.openOrCreateDatabase(new File(dir, file), null);
++			opened.beginTransaction(); // the app's other processes open it as well
++			try {
++				if (opened.getVersion() != schemaVersion()) {
++					createSchema(opened);
++					opened.setVersion(schemaVersion());
++				}
++				opened.setTransactionSuccessful();
++			} finally {
++				opened.endTransaction();
++			}
++			db = opened;
++		}
++		return db;
++	}
++
++	/* ContentProvider.enforceReadPermission(): the app needs the permission, as it does on Android */
++	void check(boolean write, Uri uri) {
++		String permission = write ? writePermission : readPermission;
++		if (app().checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED)
++			throw new SecurityException("Permission Denial: " + (write ? "writing " : "reading ") + getClass().getSimpleName() + " uri " + uri + " requires " + permission);
++	}
++
++	static boolean flag(Uri uri, String parameter) {
++		String value = uri.getQueryParameter(parameter);
++		return value != null && !"0".equals(value) && !"false".equalsIgnoreCase(value);
++	}
++
++	static String and(String selection, String condition) {
++		if (selection == null || selection.trim().isEmpty())
++			return condition;
++		return condition == null ? selection : "(" + condition + ") AND (" + selection + ")";
++	}
++
++	/* the condition's arguments go before the app's own */
++	static String[] args(String[] own, String... first) {
++		if (own == null || own.length == 0)
++			return first;
++		String[] all = new String[first.length + own.length];
++		System.arraycopy(first, 0, all, 0, first.length);
++		System.arraycopy(own, 0, all, first.length, own.length);
++		return all;
++	}
++
++	Cursor select(Uri uri, String view, String[] projection, String selection, String[] selectionArgs, String order) {
++		Cursor c = db().query(view, projection, selection, selectionArgs, null, null, order, uri.getQueryParameter("limit"));
++		c.setNotificationUri(app().getContentResolver(), notificationUri());
++		return c;
++	}
++
++	abstract Uri notificationUri();
++
++	void changed() {
++		app().getContentResolver().notifyChange(notificationUri(), null);
++	}
++
++	private final java.util.HashMap<String, Set<String>> columns = new java.util.HashMap<>();
++
++	private synchronized Set<String> columnsOf(String table) {
++		Set<String> names = columns.get(table);
++		if (names == null) {
++			names = new HashSet<>();
++			try (Cursor c = db().rawQuery("PRAGMA table_info(" + table + ")", null)) {
++				while (c.moveToNext())
++					names.add(c.getString(1));
++			}
++			columns.put(table, names);
++		}
++		return names;
++	}
++
++	/* the values that are columns of the table: AOSP's providers leave out others silently or keep them elsewhere */
++	ContentValues known(String table, ContentValues values) {
++		ContentValues known = new ContentValues();
++		if (values != null) {
++			known.putAll(values);
++			for (String key : new HashSet<>(known.keySet()))
++				if (!columnsOf(table).contains(key))
++					known.remove(key);
++		}
++		return known;
++	}
++
++	int count(String table, String where, String... args) {
++		try (Cursor c = db().rawQuery("SELECT count(*) FROM " + table + " WHERE " + where, args)) {
++			return c.moveToFirst() ? c.getInt(0) : 0;
++		}
++	}
++
++	Set<Long> ids(String view, String column, String where, String[] args) {
++		Set<Long> ids = new java.util.LinkedHashSet<>();
++		try (Cursor c = db().query(true, view, new String[] {column}, where, args, null, null, null, null)) {
++			while (c.moveToNext())
++				ids.add(c.getLong(0));
++		}
++		return ids;
++	}
++
++	static String in(Set<Long> ids) {
++		return "(" + android.text.TextUtils.join(",", ids) + ")";
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLRecurrence.java b/src/api-impl/android/atl/ATLRecurrence.java
+new file mode 100644
+index 0000000..99af4ea
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLRecurrence.java
+@@ -0,0 +1,213 @@
++package android.atl;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Calendar;
++import java.util.GregorianCalendar;
++import java.util.List;
++import java.util.Set;
++import java.util.TimeZone;
++import java.util.TreeSet;
++
++/* The dates of a repeating event (RFC 5545: RRULE, RDATE, EXRULE and EXDATE as the calendar keeps them, several rules
++ * on lines of their own) between two times. Hours, minutes and seconds of a rule are those of the event. */
++final class ATLRecurrence {
++	private ATLRecurrence() {}
++
++	private static final List<String> DAYS = Arrays.asList("SU", "MO", "TU", "WE", "TH", "FR", "SA"); // from Calendar.SUNDAY on
++	private static final int MAX_PERIODS = 200000;
++
++	/* AOSP's Duration ("P3600S", "P1D", "PT1H30M"), in milliseconds; an event without one lasts a day if it is a
++	 * whole-day event */
++	static long duration(String text, boolean allDay) {
++		if (text == null || text.isEmpty())
++			return allDay ? 86400000L : 0;
++		long total = 0, number = 0;
++		for (char ch : text.toCharArray()) {
++			if (ch >= '0' && ch <= '9')
++				number = number * 10 + ch - '0';
++			else {
++				total += number * (ch == 'W' ? 604800 : ch == 'D' ? 86400 : ch == 'H' ? 3600 : ch == 'M' ? 60 : ch == 'S' ? 1 : 0);
++				number = 0;
++			}
++		}
++		return Math.max(0, total * 1000);
++	}
++
++	static Set<Long> expand(long start, TimeZone zone, String rrule, String rdate, String exrule, String exdate, long from, long to) {
++		TreeSet<Long> dates = new TreeSet<>();
++		if (rrule == null || rrule.trim().isEmpty()) {
++			dates.add(start);
++		} else {
++			for (String rule : rrule.trim().split("\n"))
++				rule(start, zone, rule.trim(), from, to, dates);
++		}
++		dates(rdate, zone, dates);
++		if (exrule != null && !exrule.trim().isEmpty()) {
++			TreeSet<Long> without = new TreeSet<>();
++			for (String rule : exrule.trim().split("\n"))
++				rule(start, zone, rule.trim(), from, to, without);
++			dates.removeAll(without);
++		}
++		TreeSet<Long> without = new TreeSet<>();
++		dates(exdate, zone, without);
++		dates.removeAll(without);
++		return new TreeSet<>(dates.subSet(from, true, Math.max(from, to), true));
++	}
++
++	/* "20260101T100000Z,...", with a time zone before a semicolon if not in UTC */
++	private static void dates(String text, TimeZone zone, Set<Long> into) {
++		if (text == null)
++			return;
++		for (String line : text.trim().split("\n")) {
++			int at = line.indexOf(';');
++			TimeZone own = at > 0 ? TimeZone.getTimeZone(line.substring(0, at)) : zone;
++			for (String date : line.substring(at + 1).split(","))
++				if (!date.trim().isEmpty())
++					into.add(time(date.trim(), own));
++		}
++	}
++
++	private static long time(String text, TimeZone zone) {
++		Calendar c = new GregorianCalendar(text.endsWith("Z") ? TimeZone.getTimeZone("UTC") : zone);
++		c.clear();
++		c.set(Integer.parseInt(text.substring(0, 4)), Integer.parseInt(text.substring(4, 6)) - 1, Integer.parseInt(text.substring(6, 8)));
++		if (text.length() >= 15)
++			c.set(Calendar.HOUR_OF_DAY, Integer.parseInt(text.substring(9, 11)));
++		if (text.length() >= 15)
++			c.set(Calendar.MINUTE, Integer.parseInt(text.substring(11, 13)));
++		if (text.length() >= 15)
++			c.set(Calendar.SECOND, Integer.parseInt(text.substring(13, 15)));
++		return c.getTimeInMillis();
++	}
++
++	private static int[] numbers(String text) {
++		if (text == null)
++			return new int[0];
++		String[] parts = text.split(",");
++		int[] numbers = new int[parts.length];
++		for (int i = 0; i < parts.length; i++)
++			numbers[i] = Integer.parseInt(parts[i].trim().replace("+", ""));
++		return numbers;
++	}
++
++	private static boolean has(int[] numbers, int value) {
++		for (int n : numbers)
++			if (n == value)
++				return true;
++		return false;
++	}
++
++	private static void rule(long start, TimeZone zone, String rule, long from, long to, Set<Long> into) {
++		java.util.HashMap<String, String> parts = new java.util.HashMap<>();
++		for (String part : (rule.startsWith("RRULE:") ? rule.substring(6) : rule).split(";")) {
++			int at = part.indexOf('=');
++			if (at > 0)
++				parts.put(part.substring(0, at).trim().toUpperCase(java.util.Locale.ROOT), part.substring(at + 1).trim().toUpperCase(java.util.Locale.ROOT));
++		}
++		String frequency = parts.get("FREQ");
++		if (frequency == null)
++			throw new IllegalArgumentException("no FREQ in " + rule);
++		int interval = parts.containsKey("INTERVAL") ? Math.max(1, Integer.parseInt(parts.get("INTERVAL"))) : 1;
++		int left = parts.containsKey("COUNT") ? Integer.parseInt(parts.get("COUNT")) : Integer.MAX_VALUE;
++		long until = to;
++		if (parts.containsKey("UNTIL")) {
++			long last = time(parts.get("UNTIL"), zone);
++			until = Math.min(to, parts.get("UNTIL").length() < 15 ? last + 86399999L : last);
++		}
++		int[] months = numbers(parts.get("BYMONTH")), monthDays = numbers(parts.get("BYMONTHDAY")), positions = numbers(parts.get("BYSETPOS"));
++		int[] yearDays = numbers(parts.get("BYYEARDAY")), weeks = numbers(parts.get("BYWEEKNO"));
++		String[] weekdays = parts.containsKey("BYDAY") ? parts.get("BYDAY").split(",") : new String[0];
++		int firstDay = parts.containsKey("WKST") ? DAYS.indexOf(parts.get("WKST")) + Calendar.SUNDAY : Calendar.MONDAY;
++
++		Calendar first = new GregorianCalendar(zone);
++		first.setTimeInMillis(start);
++		/* the periods of the rule from the one the event starts in; without COUNT the ones before the range are skipped */
++		int unit = frequency.equals("DAILY") ? Calendar.DAY_OF_MONTH : frequency.equals("WEEKLY") ? Calendar.WEEK_OF_YEAR
++		         : frequency.equals("MONTHLY") ? Calendar.MONTH : frequency.equals("YEARLY") ? Calendar.YEAR : -1;
++		if (unit < 0)
++			throw new IllegalArgumentException(frequency + " is not supported");
++		long period = 0;
++		if (left == Integer.MAX_VALUE && from > start) {
++			long length = unit == Calendar.DAY_OF_MONTH ? 1 : unit == Calendar.WEEK_OF_YEAR ? 7 : unit == Calendar.MONTH ? 31 : 366;
++			period = Math.max(0, (from - start) / 86400000L / length / interval - 2);
++		}
++		for (int n = 0; n < MAX_PERIODS; n++, period++) {
++			Calendar base = (Calendar)first.clone();
++			if (unit == Calendar.MONTH || unit == Calendar.YEAR)
++				base.set(Calendar.DAY_OF_MONTH, 1);
++			if (unit == Calendar.WEEK_OF_YEAR)
++				base.add(Calendar.DAY_OF_MONTH, -Math.floorMod(base.get(Calendar.DAY_OF_WEEK) - firstDay, 7));
++			if (unit == Calendar.WEEK_OF_YEAR)
++				base.add(Calendar.DAY_OF_MONTH, (int)(7 * period * interval));
++			else
++				base.add(unit, (int)(period * interval));
++			if (unit == Calendar.YEAR)
++				base.set(Calendar.MONTH, Calendar.JANUARY);
++			if (base.getTimeInMillis() > until + 31 * 86400000L)
++				return;
++
++			List<Long> found = new ArrayList<>();
++			Calendar day = (Calendar)base.clone();
++			int days = unit == Calendar.DAY_OF_MONTH ? 1 : unit == Calendar.WEEK_OF_YEAR ? 7
++			         : base.getActualMaximum(unit == Calendar.MONTH ? Calendar.DAY_OF_MONTH : Calendar.DAY_OF_YEAR);
++			for (int i = 0; i < days; i++, day.add(Calendar.DAY_OF_MONTH, 1)) {
++				int month = day.get(Calendar.MONTH) + 1, monthDay = day.get(Calendar.DAY_OF_MONTH);
++				if (months.length > 0 && !has(months, month))
++					continue;
++				if (monthDays.length > 0 && !has(monthDays, monthDay) && !has(monthDays, monthDay - day.getActualMaximum(Calendar.DAY_OF_MONTH) - 1))
++					continue;
++				if (yearDays.length > 0 && !has(yearDays, day.get(Calendar.DAY_OF_YEAR)) && !has(yearDays, day.get(Calendar.DAY_OF_YEAR) - days - 1))
++					continue;
++				if (weeks.length > 0) {
++					Calendar week = (Calendar)day.clone();
++					week.setFirstDayOfWeek(firstDay);
++					week.setMinimalDaysInFirstWeek(4);
++					if (!has(weeks, week.get(Calendar.WEEK_OF_YEAR)))
++						continue;
++				}
++				if (weekdays.length > 0) {
++					if (!onWeekday(day, weekdays, unit == Calendar.YEAR && months.length == 0 ? Calendar.DAY_OF_YEAR : Calendar.DAY_OF_MONTH))
++						continue;
++				} else if (monthDays.length == 0 && yearDays.length == 0) { // the day of the event itself
++					if (unit == Calendar.WEEK_OF_YEAR && day.get(Calendar.DAY_OF_WEEK) != first.get(Calendar.DAY_OF_WEEK))
++						continue;
++					if ((unit == Calendar.MONTH || unit == Calendar.YEAR) && monthDay != first.get(Calendar.DAY_OF_MONTH))
++						continue;
++					if (unit == Calendar.YEAR && months.length == 0 && month != first.get(Calendar.MONTH) + 1)
++						continue;
++				}
++				found.add(day.getTimeInMillis());
++			}
++			for (int i = 0; i < found.size(); i++) {
++				long at = found.get(i);
++				if (positions.length > 0 && !has(positions, i + 1) && !has(positions, i - found.size()))
++					continue;
++				if (at < start)
++					continue;
++				if (at > until || left-- <= 0)
++					return;
++				if (at >= from)
++					into.add(at);
++			}
++			if (left <= 0)
++				return;
++		}
++	}
++
++	/* "MO", or "2MO" and "-1FR": the second and the last one of the month (of the year) */
++	private static boolean onWeekday(Calendar day, String[] weekdays, int within) {
++		for (String weekday : weekdays) {
++			String name = weekday.trim();
++			if (name.length() < 2 || DAYS.indexOf(name.substring(name.length() - 2)) + Calendar.SUNDAY != day.get(Calendar.DAY_OF_WEEK))
++				continue;
++			String number = name.substring(0, name.length() - 2).replace("+", "");
++			if (number.isEmpty())
++				return true;
++			int nth = Integer.parseInt(number), at = day.get(within);
++			if (nth > 0 ? (at - 1) / 7 + 1 == nth : (day.getActualMaximum(within) - at) / 7 + 1 == -nth)
++				return true;
++		}
++		return false;
++	}
++}
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index c765327..7aaa177 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -54,6 +54,8 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
+ 	@Export
+ 	static void createContentProviders() {
+ 		atl_providers.put("media", new ATLProvider(new ATLMediaContentProvider()));
++		atl_providers.put(android.provider.CalendarContract.AUTHORITY, new ATLProvider(new android.atl.ATLCalendarProvider()));
++		atl_providers.put(android.provider.ContactsContract.AUTHORITY, new ATLProvider(new android.atl.ATLContactsProvider()));
+ 		atl_providers.put(ATLRawDocumentsProvider.AUTHORITY, new ATLProvider(ATLRawDocumentsProvider.create(ATLLoadedApp.getPrimaryApplication().getApplication())));
+ 		atl_providers.put(ATLExternalStorageProvider.AUTHORITY, new ATLProvider(ATLExternalStorageProvider.create(ATLLoadedApp.getPrimaryApplication().getApplication())));
+ 		/* the SMS/MMS providers of AOSP's com.android.providers.telephony, created with the other built-in ones (ATLProvider
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 3466a32..b95acd9 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -372,8 +372,15 @@ public abstract class Context {
+ 		return app.getApplication();
+ 	}
+ 
++	private ContentResolver contentResolver;
++
++	/* always the same one, as on Android: AsyncQueryHandler keeps no more than a weak reference to it */
+ 	public ContentResolver getContentResolver() {
+-		return new ContentResolver(this);
++		synchronized (Context.class) {
++			if (contentResolver == null)
++				contentResolver = new ContentResolver(this);
++			return contentResolver;
++		}
+ 	}
+ 
+ 	public abstract Object getSystemService(String name);
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index ec13af2..5248d4c 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2666,6 +2666,12 @@ public class PackageManager {
+ 			case "android.permission.READ_PHONE_NUMBERS":
+ 				return ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions.contains(permName) && hasSystemFeature(FEATURE_TELEPHONY)
+ 				    ? PERMISSION_GRANTED : PERMISSION_DENIED;
++			/* the app's own calendar and contacts (ATLPersonalProvider), nothing of the user's */
++			case "android.permission.READ_CALENDAR":
++			case "android.permission.WRITE_CALENDAR":
++			case "android.permission.READ_CONTACTS":
++			case "android.permission.WRITE_CONTACTS":
++				return requestedPermissions(pkgName).contains(permName) ? PERMISSION_GRANTED : PERMISSION_DENIED;
+ 			/* calls go to the desktop's dialer (tel: link), which asks the user itself */
+ 			case "android.permission.CALL_PHONE":
+ 				return ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions.contains(permName) ? PERMISSION_GRANTED : PERMISSION_DENIED;
+diff --git a/src/api-impl/android/widget/Spinner.java b/src/api-impl/android/widget/Spinner.java
+index ff44ff5..2f18d2c 100644
+--- a/src/api-impl/android/widget/Spinner.java
++++ b/src/api-impl/android/widget/Spinner.java
+@@ -174,6 +174,14 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 	/* called when the drop-down shows the selected item: the view for it */
+ 	private View bindSelectedView(SpinnerAdapter adapter, int position, View convertView) {
+ 		selectedView = adapter.getView(position, convertView, this);
++		/* in AOSP the item gets at most the spinner's width; GTK asks it for its size first, for which "as wide as
++		 * the parent" has no answer */
++		ViewGroup.LayoutParams params = selectedView.getLayoutParams();
++		if (params != null && params.width == ViewGroup.LayoutParams.MATCH_PARENT) {
++			params.width = ViewGroup.LayoutParams.WRAP_CONTENT;
++			selectedView.setLayoutParams(params);
++		}
++		post(this::requestLayout); // measured before, without the item
+ 		return selectedView;
+ 	}
+ 
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 21cbafe..f83b11e 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -439,7 +439,11 @@ srcs = [
+ 	'android/atl/ATLKeyboardViewer.java',
+ 	'android/atl/ATLLoadedApp.java',
+ 	'android/atl/ATLLoadedAppManager.java',
++	'android/atl/ATLCalendarProvider.java',
++	'android/atl/ATLContactsProvider.java',
+ 	'android/atl/ATLMediaContentProvider.java',
++	'android/atl/ATLPersonalProvider.java',
++	'android/atl/ATLRecurrence.java',
+ 	'android/atl/ATLOtherAppBinder.java',
+ 	'android/atl/ATLPaths.java',
+ 	'android/atl/ATLProcess.java',
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 60dfed6..f00cc7d 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -914,12 +914,19 @@ static void init_native_bridge(JNIEnv *env)
+ 	/* The bridged code's C library takes the environment as it is now. It finds there what bionic_getenv() tells
+ 	 * native code of this processor; the host's libraries (ART looks for its files in ANDROID_ROOT) do not. */
+ 	char *home = g_strdup(g_getenv("HOME"));
+-	g_unsetenv("HOME");
++	/* Android sets no HOME, and code looks up its user instead, which bionic only knows below 1080 and as an app's */
++	uid_t uid = getuid();
++	if (uid < 1080 || (uid >= 10000 && uid < 20000))
++		g_unsetenv("HOME");
++	else
++		g_setenv("HOME", "/", TRUE);
+ 	g_setenv("ANDROID_ROOT", "/system", TRUE);
+ 	bool ok = InitializeNativeBridge(env, instruction_set);
+ 	g_unsetenv("ANDROID_ROOT");
+ 	if (home)
+ 		g_setenv("HOME", home, TRUE);
++	else
++		g_unsetenv("HOME");
+ 	g_free(home);
+ 	if (ok)
+ 		bridge_environ_init();

@@ -1,0 +1,167 @@
+From 1579589971a33e3296e7623be3f38e6f18a96bd2 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 05:19:52 +0000
+Subject: [PATCH] libc: run the handlers of timer signals on a thread of their
+ own
+
+An app's timer signal could interrupt a thread inside malloc(), where the ARM
+translator's handler then waited for the lock forever (SimpleX, 1 start in 10).
+bionic_exec: leave out the engine's own folders of LD_LIBRARY_PATH for ARM code.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ libc/libc.c                   | 76 +++++++++++++++++++++++++++++++++++
+ main_executable/bionic_exec.c | 28 ++++++++-----
+ 2 files changed, 95 insertions(+), 9 deletions(-)
+
+diff --git a/libc/libc.c b/libc/libc.c
+index a4f0370..396b68c 100644
+--- a/libc/libc.c
++++ b/libc/libc.c
+@@ -9,7 +9,9 @@
+ #include <limits.h>
+ #include <math.h>
+ #include <netdb.h> // h_errno
++#include <pthread.h>
+ #include <resolv.h> // res_init
++#include <semaphore.h>
+ #include <setjmp.h>
+ #include <signal.h>
+ #include <stdarg.h>
+@@ -307,6 +309,65 @@ int bionic_clone(int (*fn)(void *), void *stack, int flags, void *arg, ...)
+ 	return ret;
+ }
+ 
++/* A timer's signal goes to any thread of the process that does not block it. On Android that is harmless, but here it
++ * is often one that is just inside glibc's malloc(). The ARM translator allocates in its signal handler, and then waits
++ * forever for the lock that the interrupted code holds (the timer of Haskell's runtime in SimpleX, at the start of one
++ * in ten). So the handlers of these signals run on a thread that does nothing else. */
++static struct sigaction timer_actions[2];
++static _Atomic pid_t timer_thread;
++static pid_t timer_thread_process;
++
++static struct sigaction *timer_action_of(int sig)
++{
++	return sig == SIGALRM ? &timer_actions[0] : sig == SIGVTALRM ? &timer_actions[1] : NULL;
++}
++
++static void app_timer_signal(int sig, siginfo_t *info, void *context)
++{
++	const pid_t receiver = timer_thread;
++	if ((info->si_code == SI_TIMER || info->si_code == SI_KERNEL) && receiver && gettid() != receiver) {
++		const int err = errno;
++		siginfo_t forwarded = *info;
++		forwarded.si_code = SI_TIMER; // the kernel lets a process send this one
++		/* a child of fork() has no such thread */
++		const bool sent = getpid() == timer_thread_process && !syscall(SYS_rt_tgsigqueueinfo, timer_thread_process, receiver, sig, &forwarded);
++		errno = err;
++		if (sent)
++			return;
++	}
++	timer_action_of(sig)->sa_sigaction(sig, info, context);
++}
++
++static void *run_timer_handlers(void *ready)
++{
++	pthread_setname_np(pthread_self(), "app timers");
++	timer_thread_process = getpid();
++	timer_thread = gettid();
++	sem_post(ready);
++	for (;;)
++		pause();
++	return NULL;
++}
++
++static void start_timer_thread(void)
++{
++	sigset_t others, before;
++	sigfillset(&others);
++	sigdelset(&others, SIGALRM);
++	sigdelset(&others, SIGVTALRM);
++	pthread_sigmask(SIG_SETMASK, &others, &before);
++	pthread_t thread;
++	sem_t ready;
++	sem_init(&ready, 0, 0);
++	if (!pthread_create(&thread, NULL, run_timer_handlers, &ready)) {
++		while (sem_wait(&ready) && errno == EINTR)
++			;
++		pthread_detach(thread);
++	}
++	sem_destroy(&ready);
++	pthread_sigmask(SIG_SETMASK, &before, NULL);
++}
++
+ int bionic_sigaction(int sig, const struct bionic_sigaction *restrict act, struct bionic_sigaction *restrict oact)
+ {
+ 	verbose("%d, %p, %p", sig, (void *)act, (void *)oact);
+@@ -339,8 +400,23 @@ int bionic_sigaction(int sig, const struct bionic_sigaction *restrict act, struc
+ 			chained_sigaction = sigaction;
+ 	}
+ 	const bool in_child = memory_sharing_children && getpid() != memory_owner;
++	struct sigaction *timer_action = in_child ? NULL : timer_action_of(sig), before = {0};
++	if (timer_action) {
++		before = *timer_action;
++		if (act && gact.sa_handler != SIG_DFL && gact.sa_handler != SIG_IGN) {
++			static pthread_once_t once = PTHREAD_ONCE_INIT;
++			pthread_once(&once, start_timer_thread);
++			*timer_action = gact;
++			gact.sa_sigaction = app_timer_signal;
++			gact.sa_flags |= SA_SIGINFO;
++		}
++	}
+ 	const int ret = (in_child ? sigaction : chained_sigaction)(sig, (act ? &gact : NULL), (oact ? &goact : NULL));
+ 
++	if (timer_action && oact && goact.sa_sigaction == app_timer_signal) {
++		goact.sa_sigaction = before.sa_sigaction;
++		goact.sa_flags = before.sa_flags;
++	}
+ 	if (oact) {
+ 		*oact = (struct bionic_sigaction){0};
+ 		oact->bsa_handler = goact.sa_handler;
+diff --git a/main_executable/bionic_exec.c b/main_executable/bionic_exec.c
+index 83ece88..1a83ad9 100644
+--- a/main_executable/bionic_exec.c
++++ b/main_executable/bionic_exec.c
+@@ -42,11 +42,13 @@ static int find_base(struct dl_phdr_info *info, size_t size, void *data)
+ static int run_arm64(const char *file, int argc, char **argv)
+ {
+ 	char path[PATH_MAX], linker[PATH_MAX], vdso[PATH_MAX], *root = getenv("BERBERIS_SYSTEM_ROOT");
+-	if (!root) { /* the app started it with an environment of its own; this is <prefix>/bin/bionic_exec */
+-		ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+-		path[n > 0 ? n : 0] = 0;
+-		snprintf(linker, sizeof(linker), "%s/lib/digitalis", dirname(dirname(path)));
+-		root = strdup(linker);
++	/* this is <prefix>/bin/bionic_exec */
++	ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
++	path[n > 0 ? n : 0] = 0;
++	const char *prefix = strdup(dirname(dirname(path)));
++	if (!root) { /* the app started it with an environment of its own */
++		root = malloc(strlen(prefix) + sizeof("/lib/digitalis"));
++		sprintf(root, "%s/lib/digitalis", prefix);
+ 		setenv("BERBERIS_SYSTEM_ROOT", root, 1);
+ 	}
+ 	/* see native_bridge_environment() in ATL's main.c */
+@@ -56,10 +58,18 @@ static int run_arm64(const char *file, int argc, char **argv)
+ 	 * configuration names; so they come from LD_LIBRARY_PATH, behind the program's own and those next to it. Berberis hides the linker's
+ 	 * variables from the guest, and takes BERBERIS_GUEST_... in their place. */
+ 	const char *library_path = getenv("LD_LIBRARY_PATH");
+-	char *program = realpath(file, NULL), *paths = NULL;
+-	if (asprintf(&paths, "%s%s%s:%s/system/lib64/arm64", library_path ? library_path : "", library_path ? ":" : "",
+-	             program ? dirname(program) : ".", root) > 0)
+-		setenv("BERBERIS_GUEST_LD_LIBRARY_PATH", paths, 1);
++	char *program = realpath(file, NULL);
++	const char *folder = program ? dirname(program) : ".";
++	char *paths = malloc((library_path ? strlen(library_path) : 0) + strlen(folder) + strlen(root) + 32), *end = paths;
++	for (const char *next = library_path; next && *next; next += strspn(next, ":")) {
++		int length = strcspn(next, ":");
++		/* what the app inherited from the desktop: libraries for x86_64, on which the guest linker gives up */
++		if (strncmp(next, prefix, strlen(prefix)) || next[strlen(prefix)] != '/')
++			end += sprintf(end, "%.*s:", length, next);
++		next += length;
++	}
++	sprintf(end, "%s:%s/system/lib64/arm64", folder, root);
++	setenv("BERBERIS_GUEST_LD_LIBRARY_PATH", paths, 1);
+ 	const char *preload = getenv("LD_PRELOAD");
+ 	if (preload)
+ 		setenv("BERBERIS_GUEST_LD_PRELOAD", preload, 1);

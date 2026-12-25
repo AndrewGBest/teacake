@@ -1,0 +1,91 @@
+From a067eaf882cd848b583386f3ad1879398903bda9 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 04:32:15 +0000
+Subject: [PATCH] Digitalis: a table of symbol versions in the vdso, which
+ programs written in Go need
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ build-aux/digitalis/vdso_versions.py | 51 ++++++++++++++++++++++++++++
+ io.github.Jimbambuli.ApkStarter.yml  |  3 ++
+ 2 files changed, 54 insertions(+)
+ create mode 100644 build-aux/digitalis/vdso_versions.py
+
+diff --git a/build-aux/digitalis/vdso_versions.py b/build-aux/digitalis/vdso_versions.py
+new file mode 100644
+index 0000000..ad7530b
+--- /dev/null
++++ b/build-aux/digitalis/vdso_versions.py
+@@ -0,0 +1,51 @@
++#!/usr/bin/env python3
++"""vdso_versions.py libnative_bridge_vdso.so: gives Digitalis' vdso for arm64 a table of symbol versions, in place.
++
++Go's runtime looks for the kernel's functions in the vdso of every program and reads that table without checking
++whether there is one (src/runtime/vdso_linux.go: vdsoFindVersion), so a program written in Go died at start. The table
++names only the library itself (VER_FLG_BASE), so that Go finds no version of the kernel and uses system calls."""
++import struct
++import sys
++
++DT_FLAGS, DT_SONAME, DT_STRTAB, DT_FLAGS_1, DT_VERSYM, DT_VERDEF = 30, 14, 5, 0x6FFFFFFB, 0x6FFFFFF0, 0x6FFFFFFC
++
++
++def main(path: str) -> None:
++    data = bytearray(open(path, "rb").read())
++    phoff, = struct.unpack_from("<Q", data, 32)
++    phnum, = struct.unpack_from("<H", data, 56)
++    headers = [(phoff + i * 56, *struct.unpack_from("<IIQQQQQQ", data, phoff + i * 56)) for i in range(phnum)]
++    first = next(h for h in headers if h[1] == 1)
++    second = next(h for h in headers if h[1] == 1 and h[3] > first[3])
++    dynamic = next(h for h in headers if h[1] == 2)
++    entries = {struct.unpack_from("<Q", data, o)[0]: o for o in range(dynamic[3], dynamic[3] + dynamic[6], 16)}
++    if DT_VERDEF in entries:
++        return
++    names, = struct.unpack_from("<Q", data, entries[DT_STRTAB] + 8)
++    soname, = struct.unpack_from("<Q", data, entries[DT_SONAME] + 8)
++    symbols, = struct.unpack_from("<Q", data, entries[6] + 8)
++    hashes, = struct.unpack_from("<Q", data, entries[4] + 8)
++    base = first[4] - first[3]  # address of the file's start
++    count, = struct.unpack_from("<I", data, hashes - base + 4)  # nchain: the number of symbols
++    assert symbols and dynamic[3] >= second[3]
++
++    text = data[names + soname - base:].split(b"\0", 1)[0]
++    value = 0
++    for c in text:  # the hash of the System V ABI
++        value = (value << 4) + c
++        value = (value ^ (value >> 24 & 0xF0)) & 0x0FFFFFFF
++    verdef = struct.pack("<HHHHIII", 1, 1, 1, 1, value, 20, 0) + struct.pack("<II", soname, 0)
++    versym = struct.pack(f"<{count}H", 0, *[1] * (count - 1))
++    offset = (first[3] + first[6] + 7) & ~7  # behind the first segment, whose page has room
++    table = verdef + versym
++    assert offset + len(table) <= second[3] and not any(data[offset:offset + len(table)])
++    data[offset:offset + len(table)] = table
++    size = offset + len(table) - first[3]
++    struct.pack_into("<QQ", data, first[0] + 32, size, size)
++    # its flags say only that symbols are bound at once, which it has none of
++    struct.pack_into("<QQ", data, entries[DT_FLAGS], DT_VERDEF, base + offset)
++    struct.pack_into("<QQ", data, entries[DT_FLAGS_1], DT_VERSYM, base + offset + len(verdef))
++    open(path, "wb").write(data)
++
++
++main(sys.argv[1])
+diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
+index 941636b..9e789a5 100644
+--- a/io.github.Jimbambuli.ApkStarter.yml
++++ b/io.github.Jimbambuli.ApkStarter.yml
+@@ -295,12 +295,15 @@ modules:
+       # as for x86_64 apps and on Android before the library existed (TFLite's NNAPI probe then runs on the CPU).
+       - rm /app/lib/digitalis/system/lib64/arm64/libneuralnetworks.so /app/lib/digitalis/system/lib64/libberberis_proxy_libneuralnetworks.so
+       - rm /app/lib/digitalis/system/lib64/arm64/libwebviewchromium_plat_support.so /app/lib/digitalis/system/lib64/libberberis_proxy_libwebviewchromium_plat_support.so
++      - python3 vdso_versions.py /app/lib/digitalis/system/lib64/arm64/libnative_bridge_vdso.so  # for programs written in Go
+       - cp LICENSE NOTICE BUILD-INFO README.md /app/share/licenses/digitalis/
+       - cp -r NOTICES /app/share/licenses/digitalis/
+     sources:
+       - type: archive
+         url: https://github.com/Jimbambuli/digitalis/releases/download/atl-bundle-d6cbcdb/digitalis-bundle-d6cbcdb.tar.gz
+         sha256: 7dbdc00bbc072df817503bb8cb77a1ed4ebb812c3fdc6d4283f8c7383c1652c0
++      - type: file
++        path: build-aux/digitalis/vdso_versions.py
+ 
+   - name: android_translation_layer
+     buildsystem: meson

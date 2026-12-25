@@ -1,0 +1,273 @@
+From 905bb2654b2ba4732cfba389cc42ecf4bb995b47 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 05:19:53 +0000
+Subject: [PATCH] Draw children in z order when their elevation changes,
+ Porter-Duff modes on surfaces
+
+- a changed elevation or translationZ moves the view above or below its siblings
+  (a title bar that gets its elevation later was hidden behind a SurfaceView);
+  bringChildToFront() moved nothing when the child was the last but one
+- the canvas of a SurfaceView draws with Porter-Duff modes, and what the app
+  left saved or clipped is closed; SurfaceHolder.setFormat() reports the change
+- the text of a Button wraps at its width
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../views/android_view_ViewGroup.c            | 12 ++--
+ .../widgets/android_widget_Button.c           |  1 +
+ .../widgets/android_widget_TextView.c         |  7 ++-
+ src/api-impl/android/graphics/Canvas.java     |  4 ++
+ src/api-impl/android/view/Surface.java        |  2 +
+ src/api-impl/android/view/SurfaceView.java    |  7 +++
+ src/api-impl/android/view/View.java           |  6 ++
+ src/api-impl/android/view/ViewGroup.java      | 62 +++++++++----------
+ 8 files changed, 63 insertions(+), 38 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_ViewGroup.c b/src/api-impl-jni/views/android_view_ViewGroup.c
+index 6879db0..f9df29a 100644
+--- a/src/api-impl-jni/views/android_view_ViewGroup.c
++++ b/src/api-impl-jni/views/android_view_ViewGroup.c
+@@ -33,14 +33,16 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1addView(JNIEnv *env,
+ 		}*/
+ 	}
+ 	GtkWidget *parent = _PTR(widget);
++	GtkWidget *child_wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(child)));
++	/* the index counts the siblings below the child, which can be a child of this parent already (new z) */
+ 	GtkWidget *iter = gtk_widget_get_first_child(parent);
+-	for (int i = 0; i < index; i++) {
++	while (iter && (iter == child_wrapper || index > 0)) {
++		if (iter != child_wrapper)
++			index--;
+ 		iter = gtk_widget_get_next_sibling(iter);
+-		if (iter == NULL)
+-			break;
+ 	}
+-
+-	GtkWidget *child_wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(child)));
++	if (gtk_widget_get_parent(child_wrapper) == parent && gtk_widget_get_next_sibling(child_wrapper) == iter)
++		return;
+ 	gtk_widget_insert_before(child_wrapper, parent, iter);
+ 	/* GTK only adds the parent's INSENSITIVE state on reparenting, it never clears it. A view moved
+ 	 * out of an insensitive (INVISIBLE) container would stay untouchable, so recompute the state. */
+diff --git a/src/api-impl-jni/widgets/android_widget_Button.c b/src/api-impl-jni/widgets/android_widget_Button.c
+index 349f57a..c855039 100644
+--- a/src/api-impl-jni/widgets/android_widget_Button.c
++++ b/src/api-impl-jni/widgets/android_widget_Button.c
+@@ -24,6 +24,7 @@ JNIEXPORT jlong JNICALL Java_android_widget_Button_native_1constructor(JNIEnv *e
+ 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+ 	gtk_button_set_child(GTK_BUTTON(button), box);
+ 	GtkWidget *label = gtk_label_new(text);
++	gtk_label_set_wrap(GTK_LABEL(label), TRUE); // like any TextView, up to maxWidth or the parent's width
+ 	/* the text is centered in the space next to the compound drawable, as on Android */
+ 	gtk_widget_set_hexpand(label, TRUE);
+ 	gtk_box_append(GTK_BOX(box), label);
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 22c766a..b5fbfc2 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -163,7 +163,9 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setPaintFlags(JNIEnv
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setWrap(JNIEnv *env, jobject this, jboolean wrap)
+ {
+ 	GtkWidget *box = _PTR(_GET_LONG_FIELD(this, "widget"));
+-	if (!GTK_IS_BOX(box)) // EditText (GtkText) and Button have widgets of their own
++	if (GTK_IS_BUTTON(box)) // the box of its label is in the GtkButton
++		box = gtk_button_get_child(GTK_BUTTON(box));
++	if (!GTK_IS_BOX(box)) // EditText (GtkText) has a widget of its own
+ 		return;
+ 	GtkLabel *label = box_get_label(env, box);
+ 	if (label)
+@@ -172,7 +174,8 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setWrap(JNIEnv *env,
+ 
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLines(JNIEnv *env, jobject this, jint lines, jint ellipsize_mode)
+ {
+-	GtkLabel *label = box_get_label(env, _PTR(_GET_LONG_FIELD(this, "widget")));
++	GtkWidget *widget = _PTR(_GET_LONG_FIELD(this, "widget"));
++	GtkLabel *label = box_get_label(env, GTK_IS_BUTTON(widget) ? gtk_button_get_child(GTK_BUTTON(widget)) : widget);
+ 	if (!label)
+ 		return;
+ 	gtk_label_set_lines(label, lines);
+diff --git a/src/api-impl/android/graphics/Canvas.java b/src/api-impl/android/graphics/Canvas.java
+index c9e7446..20939fd 100644
+--- a/src/api-impl/android/graphics/Canvas.java
++++ b/src/api-impl/android/graphics/Canvas.java
+@@ -768,6 +768,10 @@ public class Canvas {
+ 	}
+ 
+ 	public void drawColor(int color, PorterDuff.Mode mode) {
++		if (mode == PorterDuff.Mode.SRC && Color.alpha(color) == 255) { // the same, without composing
++			drawColor(color);
++			return;
++		}
+ 		Paint paint = new Paint();
+ 		paint.setColor(color);
+ 		paint.setXfermode(new PorterDuffXfermode(mode));
+diff --git a/src/api-impl/android/view/Surface.java b/src/api-impl/android/view/Surface.java
+index 1afe7b4..fe5cab5 100644
+--- a/src/api-impl/android/view/Surface.java
++++ b/src/api-impl/android/view/Surface.java
+@@ -191,6 +191,7 @@ public class Surface implements android.os.Parcelable {
+ 		android.atl.GskCanvas canvas = new android.atl.GskCanvas(SurfaceView.native_createSnapshot());
+ 		canvas.width = atl_width;
+ 		canvas.height = atl_height;
++		canvas.offscreen = true; // its picture is rendered on its own: Porter-Duff modes see only the surface
+ 		return canvas;
+ 	}
+ 
+@@ -241,6 +242,7 @@ public class Surface implements android.os.Parcelable {
+ 			throw new IllegalArgumentException("canvas object must be the same instance that was previously returned by lockCanvas");
+ 		if (!isValid())
+ 			throw new IllegalStateException("Surface has no native object.");
++		((android.atl.GskCanvas)canvas).finishRecording(this); // what the app left saved or clipped
+ 		SurfaceView.native_postSnapshot(widget, ((android.atl.GskCanvas)canvas).snapshot);
+ 	}
+ 
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index fe5904b..ddd2bec 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -204,8 +204,13 @@ public class SurfaceView extends View {
+ 			// for backward compatibility reason, OPAQUE always means 565 for SurfaceView (AOSP)
+ 			if (format == PixelFormat.OPAQUE)
+ 				format = PixelFormat.RGB_565;
++			boolean changed = format != mRequestedFormat;
+ 			mRequestedFormat = format;
+ 			mSurface.atl_format = format;
++			/* AOSP updateSurface(): a new format of an existing surface is reported at once, also from within
++			 * surfaceCreated() (Pocket Paint computes its scale in the second surfaceChanged()) */
++			if (changed && mSurfaceCreated && getWidth() > 0 && getHeight() > 0)
++				SurfaceView.this.surfaceChanged(format, surfaceWidth(), surfaceHeight());
+ 		}
+ 
+ 
+@@ -299,6 +304,7 @@ public class SurfaceView extends View {
+ 			GskCanvas canvas = new GskCanvas(native_createSnapshot());
+ 			canvas.width = surfaceWidth();
+ 			canvas.height = surfaceHeight();
++			canvas.offscreen = true; // as in Surface.lockCanvas()
+ 			return canvas;
+ 		}
+ 
+@@ -310,6 +316,7 @@ public class SurfaceView extends View {
+ 		 */
+ 		@Override
+ 		public void unlockCanvasAndPost(Canvas canvas) {
++			((GskCanvas)canvas).finishRecording(SurfaceView.this); // what the app left saved or clipped
+ 			native_postSnapshot(widget, ((GskCanvas)canvas).snapshot);
+ 			//		mSurface.unlockCanvasAndPost(canvas);
+ 			//		mSurfaceLock.unlock();
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index d351219..191d7f5 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -4461,8 +4461,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	private boolean has_shadow;
+ 	public void setElevation(float elevation) {
+ 		if (elevation != this.elevation) {
++			float oldZ = getZ();
+ 			this.elevation = elevation;
+ 			invalidateOutline();
++			if (parent instanceof ViewGroup)
++				((ViewGroup)parent).onChildZChanged(this, oldZ);
+ 		}
+ 	}
+ 	public float getElevation() {
+@@ -5346,8 +5349,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	public void setTranslationZ(float translationZ) {
+ 		if (translationZ != translation_z) {
++			float oldZ = getZ();
+ 			translation_z = translationZ;
+ 			invalidateOutline();
++			if (parent instanceof ViewGroup)
++				((ViewGroup)parent).onChildZChanged(this, oldZ);
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 7d6db8e..6bf6f91 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -205,22 +205,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		if (index < 0)
+ 			index = children.size();
+ 		children.add(index, child);
+-		int sortedIndex = index;
+-		for (View v : children) {
+-			if (v.getZ() != 0.0f) {
+-				// sort children by z-order
+-				ArrayList<View> sortedChildren = new ArrayList<View>(children);
+-				sortedChildren.sort(new Comparator<View>() {
+-					@Override
+-					public int compare(View o1, View o2) {
+-						return (int)(o1.getZ() - o2.getZ());
+-					}
+-				});
+-				sortedIndex = sortedChildren.indexOf(child);
+-				break;
+-			}
+-		}
+-		final int gtkIndex = sortedIndex;
++		final int gtkIndex = drawingPosition(child, child.getZ());
+ 		final LayoutParams gtkParams = params;
+ 		gtk(() -> {
+ 			native_addView(widget, child.gtkWidget(), gtkIndex, gtkParams);
+@@ -1000,6 +985,35 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		return p;
+ 	}
+ 
++	/* AOSP ViewGroup.buildOrderedChildList(): children are drawn in the order of their z, those of the same z in the
++	 * order in which they were added. The place of the child among its siblings if its z were this one */
++	private int drawingPosition(View child, float z) {
++		int position = 0;
++		boolean before = true;
++		for (int i = 0; i < children.size(); i++) {
++			View v = children.get(i);
++			if (v == child)
++				before = false;
++			else if (before ? v.getZ() <= z : v.getZ() < z)
++				position++;
++		}
++		return position;
++	}
++
++	/* the elevation or translationZ of the child changed, so it may now be drawn above or below other siblings */
++	void onChildZChanged(View child, float oldZ) {
++		if (children.size() < 2)
++			return;
++		final int position = drawingPosition(child, child.getZ());
++		if (position == drawingPosition(child, oldZ))
++			return;
++		gtk(() -> {
++			if (child.parent == this)
++				native_addView(widget, child.gtkWidget(), position, null);
++		});
++		invalidate();
++	}
++
+ 	/* AOSP ViewGroup.bringChildToFront(): the child becomes the last one, drawn above and picked before its siblings
+ 	 * (in GTK's order of the children as addView() sorts them by z) */
+ 	public void bringChildToFront(View child) {
+@@ -1008,21 +1022,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			return;
+ 		children.remove(index);
+ 		children.add(child);
+-		int sortedIndex = children.size() - 1;
+-		for (View v : children) {
+-			if (v.getZ() != 0.0f) {
+-				ArrayList<View> sortedChildren = new ArrayList<View>(children);
+-				sortedChildren.sort(new Comparator<View>() {
+-					@Override
+-					public int compare(View o1, View o2) {
+-						return (int)(o1.getZ() - o2.getZ());
+-					}
+-				});
+-				sortedIndex = sortedChildren.indexOf(child);
+-				break;
+-			}
+-		}
+-		final int gtkIndex = sortedIndex;
++		final int gtkIndex = drawingPosition(child, child.getZ());
+ 		gtk(() -> native_addView(widget, child.gtkWidget(), gtkIndex, null));
+ 		requestLayout();
+ 		invalidate();

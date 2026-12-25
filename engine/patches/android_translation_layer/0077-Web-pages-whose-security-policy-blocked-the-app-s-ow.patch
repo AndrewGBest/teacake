@@ -1,0 +1,201 @@
+From e59bb1275cb08cda01463927be17f179f5d4702f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 04:50:45 +0000
+Subject: [PATCH] Web pages whose security policy blocked the app's own
+ answers; ARM code when the x86_64 part of an app is only a rest;
+ Activity.getApplication() before attaching
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_webkit_WebView.c          | 59 ++++++++++++++++++-
+ src/api-impl/android/app/Activity.java        |  3 +-
+ src/main-executable/apk_abi.c                 | 27 +++++++++
+ src/main-executable/apk_abi.h                 |  1 +
+ src/main-executable/main.c                    |  6 +-
+ 5 files changed, 91 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index ade49b5..ff42e5c 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -391,6 +391,50 @@ static GBytes *intercept_absolute_style(GBytes *body, const char *url)
+ 	return changed == body ? intercept_absolute_urls(body, url, regex, "@import") : g_steal_pointer(&changed);
+ }
+ 
++/* A Content-Security-Policy that also lets the page load the app's answers: WebKit checks what a page preloads or a
++ * style sheet names once more at the atl-intercept: URL, which "script-src 'self'" does not cover. That scheme only
++ * ever serves what the app itself answers. */
++static char *intercept_policy(const char *policy)
++{
++	g_auto(GStrv) directives = g_strsplit(policy, ";", -1);
++	for (char **directive = directives; *directive; directive++) {
++		const char *name = *directive + strspn(*directive, " \t\r\n");
++		size_t length = strcspn(name, " \t\r\n");
++		if (!g_strstr_len(name, length, "-src") || strstr(name + length, "'none'"))
++			continue;
++		char *extended = g_strdup_printf("%s " INTERCEPT_SCHEME ":", *directive);
++		g_free(*directive);
++		*directive = extended;
++	}
++	return g_strjoinv(";", directives);
++}
++
++static gboolean intercept_policy_meta(const GMatchInfo *match, GString *result, gpointer user_data)
++{
++	g_autofree char *before = g_match_info_fetch_named(match, "before");
++	g_autofree char *policy = g_match_info_fetch_named(match, "policy");
++	g_autofree char *quote = g_match_info_fetch_named(match, "quote");
++	g_autofree char *extended = intercept_policy(policy);
++	g_string_append_printf(result, "%s%s%s", before, extended, quote);
++	return FALSE;
++}
++
++// the same for the policies in an HTML document's <meta> elements
++static GBytes *intercept_document(GBytes *body)
++{
++	static GRegex *regex = NULL;
++	gsize size;
++	const char *data = g_bytes_get_data(body, &size);
++	if (g_once_init_enter_pointer(&regex)) {
++		g_once_init_leave_pointer(&regex, g_regex_new("(?<before><meta\\b(?=[^>]*\\bcontent-security-policy\\b)[^>]*?\\bcontent\\s*=\\s*(?<quote>[\"']))(?<policy>.*?)\\g{quote}",
++		                                                G_REGEX_RAW | G_REGEX_CASELESS | G_REGEX_DOTALL | G_REGEX_OPTIMIZE, 0, NULL));
++	}
++	if (!size || size > G_MAXINT || !g_regex_match_full(regex, data, size, 0, 0, NULL, NULL))
++		return g_bytes_ref(body);
++	char *document = g_regex_replace_eval(regex, data, size, 0, 0, intercept_policy_meta, NULL, NULL);
++	return document ? g_bytes_new_take(document, strlen(document)) : g_bytes_ref(body);
++}
++
+ static bool is_javascript(const char *type, const char *url)
+ {
+ 	g_autofree char *path = NULL;
+@@ -424,6 +468,10 @@ static void intercept_respond(WebKitURISchemeRequest *request, GBytes *bytes)
+ 		GBytes *style = intercept_absolute_style(body, url);
+ 		g_bytes_unref(body);
+ 		body = style;
++	} else if (g_strv_length(line) >= 3 && strstr(line[2], "text/html")) {
++		GBytes *document = intercept_document(body);
++		g_bytes_unref(body);
++		body = document;
+ 	}
+ 	g_autoptr(GInputStream) stream = g_memory_input_stream_new_from_bytes(body);
+ 	g_autoptr(WebKitURISchemeResponse) response = webkit_uri_scheme_response_new(stream, g_bytes_get_size(body));
+@@ -438,7 +486,8 @@ static void intercept_respond(WebKitURISchemeRequest *request, GBytes *bytes)
+ 				*colon = '\0';
+ 				if (!g_ascii_strcasecmp(*header, "Content-Length")) // the stream has the length, and scripts are changed
+ 					continue;
+-				soup_message_headers_append(headers, *header, g_strstrip(colon + 1));
++				g_autofree char *policy = g_ascii_strcasecmp(*header, "Content-Security-Policy") ? NULL : intercept_policy(colon + 1);
++				soup_message_headers_append(headers, *header, g_strstrip(policy ? policy : colon + 1));
+ 			}
+ 		}
+ 		/* on Android the response belongs to the URL the page asked for; here the scheme is another origin, which
+@@ -727,6 +776,11 @@ static void main_frame_answered(GObject *source, GAsyncResult *result, gpointer
+ 			charset = g_strstrip(g_strdup(charset_start + strlen("charset=")));
+ 	}
+ 	g_strfreev(line);
++	if (!mime_type || !strcmp(mime_type, "text/html")) {
++		GBytes *document = intercept_document(body);
++		g_bytes_unref(body);
++		body = document;
++	}
+ 	webkit_web_view_load_bytes(load->web_view, body, mime_type ? mime_type : "text/html", charset, webkit_uri_request_get_uri(load->request));
+ }
+ 
+@@ -806,8 +860,9 @@ static struct data_load *data_load_shown(WebKitWebView *web_view)
+ static void data_load_start(WebKitWebView *web_view, struct data_load *load)
+ {
+ 	g_object_set_data_full(G_OBJECT(web_view), "atl-data-pending", load, load ? (GDestroyNotify)data_load_free : NULL);
++	g_autoptr(GBytes) document = load && !g_strcmp0(load->mime_type, "text/html") ? intercept_document(load->data) : NULL;
+ 	if (load)
+-		webkit_web_view_load_bytes(web_view, load->data, load->mime_type, "utf-8", load->base_url);
++		webkit_web_view_load_bytes(web_view, document ? document : load->data, load->mime_type, "utf-8", load->base_url);
+ }
+ 
+ static void web_view_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_event, gpointer user_data)
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index fbf49f9..941ad0c 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -335,7 +335,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	}
+ 
+ 	public final Application getApplication() {
+-		return (Application)getApplicationContext();
++		/* AOSP attach(): not yet known in attachBaseContext() */
++		return getBaseContext() != null ? (Application)getApplicationContext() : null;
+ 	}
+ 
+ 	/* AOSP: one window manager for the life of the activity. Apps compare them (Tauri's wry finds the activity
+diff --git a/src/main-executable/apk_abi.c b/src/main-executable/apk_abi.c
+index 8e2a641..499d2cf 100644
+--- a/src/main-executable/apk_abi.c
++++ b/src/main-executable/apk_abi.c
+@@ -142,3 +142,30 @@ int apk_find_supported_abi(const char *apk_paths, const char *const *abis, int n
+ 	free(paths);
+ 	return best;
+ }
++
++/* Whether the app's native code for abi lacks most of the libraries that it has for other: APKs hold such a rest when
++ * one of the app's dependencies ships more ABIs than the app itself was built for (Flutter apps with package:jni). */
++int apk_abi_is_rest(const char *apk_paths, const char *abi, const char *other)
++{
++	int missing = 0, total = 0;
++	char *paths = strdup(apk_paths), *save = NULL;
++	for (char *path = strtok_r(paths, ":", &save); path; path = strtok_r(NULL, ":", &save)) {
++		uint64_t cd_size, pos = 0;
++		uint8_t *cd = read_central_directory(path, &cd_size);
++		char prefix[64], file[512];
++		size_t prefix_len = snprintf(prefix, sizeof(prefix), "lib/%s/", other);
++		const char *name;
++		uint16_t name_len;
++		while (cd && (name = next_entry(cd, cd_size, &pos, &name_len))) {
++			if (name_len < prefix_len + 3 || memcmp(name, prefix, prefix_len) || memcmp(name + name_len - 3, ".so", 3))
++				continue;
++			if (snprintf(file, sizeof(file), "lib/%s/%.*s", abi, (int)(name_len - prefix_len), name + prefix_len) >= (int)sizeof(file))
++				continue;
++			total++;
++			missing += !apk_has_file(apk_paths, file);
++		}
++		free(cd);
++	}
++	free(paths);
++	return missing * 2 > total;
++}
+diff --git a/src/main-executable/apk_abi.h b/src/main-executable/apk_abi.h
+index 6013e20..7bed506 100644
+--- a/src/main-executable/apk_abi.h
++++ b/src/main-executable/apk_abi.h
+@@ -6,6 +6,7 @@
+  * files (`apk_paths`, separated by ':') has a library for (lib/<abi>/<file>); -1 if none has one, -2 if an
+  * APK cannot be read. */
+ int apk_find_supported_abi(const char *apk_paths, const char *const *abis, int n_abis);
++int apk_abi_is_rest(const char *apk_paths, const char *abi, const char *other);
+ 
+ /* whether any of the APK files has the entry `file` */
+ int apk_has_file(const char *apk_paths, const char *file);
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 5bd3cb3..60dfed6 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -122,8 +122,8 @@ static const char *abi_to_instruction_set(const char *abi)
+ }
+ 
+ /* the ABI of the app's native code, as PackageManager picks it from the device's ABI list (host ABI first, then the
+- * bridged one): x86_64 code is used whenever the app has any, the bridge only for an app without; NULL: no native
+- * code of a listed ABI */
++ * bridged one): x86_64 code is used whenever the app has any, the bridge only for an app without, or with no more
++ * than a rest that cannot work alone; NULL: no native code of a listed ABI */
+ static const char *app_abi;
+ /* where the app's native libraries are, in its data dir */
+ static char *app_lib_target;
+@@ -132,6 +132,8 @@ static void choose_app_abi(const char *apk_classpath)
+ {
+ 	const char *abis[] = {NATIVE_ARCH, ATL_NATIVE_BRIDGE_ABI};
+ 	int index = apk_find_supported_abi(apk_classpath, abis, native_bridge() ? 2 : 1);
++	if (index == 0 && native_bridge() && apk_abi_is_rest(apk_classpath, abis[0], abis[1]))
++		index = 1;
+ 	app_abi = index >= 0 ? abis[index] : NULL;
+ }
+ 
