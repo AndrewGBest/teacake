@@ -1,0 +1,1763 @@
+From d11203124cc4c9fb37cfdea77161079575d400b6 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 02:06:47 +0000
+Subject: [PATCH] Hardware buffers for pictures from one drawing system to
+ another, drawing of views into bitmaps, SlidingDrawer, thread-safe
+ JobScheduler
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |   1 +
+ .../android_hardware_HardwareBuffer.c         |  51 +
+ .../media/android_media_ImageReader.c         |  27 +
+ .../android/app/job/JobScheduler.java         |  11 +-
+ src/api-impl/android/atl/GskCanvas.java       |   5 +
+ src/api-impl/android/atl/GtkDrawing.java      |  28 +
+ src/api-impl/android/graphics/Canvas.java     |  10 +
+ .../android/hardware/HardwareBuffer.java      |  67 +-
+ src/api-impl/android/media/ImageReader.java   |  27 +
+ src/api-impl/android/view/Surface.java        |  11 +-
+ src/api-impl/android/view/SurfaceView.java    |   6 +-
+ src/api-impl/android/view/View.java           |  13 +-
+ src/api-impl/android/view/ViewGroup.java      |   6 +-
+ .../android/widget/SlidingDrawer.java         | 987 ++++++++++++++++++
+ src/api-impl/meson.build                      |   2 +
+ src/libandroid/egl.c                          |  44 +-
+ src/libandroid/hardware_buffer.c              |  21 +
+ src/libandroid/native_window.c                |   4 +-
+ src/libandroid/unsupported_ndk.c              |   3 -
+ src/libandroid/vulkan_swapchain.c             |  32 +
+ 20 files changed, 1307 insertions(+), 49 deletions(-)
+ create mode 100644 src/api-impl-jni/hardware/android_hardware_HardwareBuffer.c
+ create mode 100644 src/api-impl/android/atl/GtkDrawing.java
+ create mode 100644 src/api-impl/android/widget/SlidingDrawer.java
+
+diff --git a/meson.build b/meson.build
+index 6a2663d..4ea6882 100644
+--- a/meson.build
++++ b/meson.build
+@@ -292,6 +292,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/location/com_android_server_location_provider_DesktopLocationProvider.c',
+                                                                   	'src/api-impl-jni/bluetooth/com_android_bluetooth_bluez_BluezBus.c',
+                                                                   	'src/api-impl-jni/telephony/com_android_internal_telephony_ModemManagerPhone.c',
++                                                                  	'src/api-impl-jni/hardware/android_hardware_HardwareBuffer.c',
+                                                                   	'src/api-impl-jni/hardware/android_hardware_camera2_impl_ExternalCameraDevice.c',
+                                                                   	'src/api-impl-jni/media/android_media_ImageReader.c',
+                                                                   	'src/api-impl-jni/media/android_media_MediaCodec.c',
+diff --git a/src/api-impl-jni/hardware/android_hardware_HardwareBuffer.c b/src/api-impl-jni/hardware/android_hardware_HardwareBuffer.c
+new file mode 100644
+index 0000000..4f80296
+--- /dev/null
++++ b/src/api-impl-jni/hardware/android_hardware_HardwareBuffer.c
+@@ -0,0 +1,51 @@
++#include <stdint.h>
++
++#include "../defines.h"
++#include "../generated_headers/android_hardware_HardwareBuffer.h"
++#include "../../libandroid/hardware_buffer.h"
++
++/* android_hardware_HardwareBuffer.cpp on the AHardwareBuffers of libandroid */
++
++int AHardwareBuffer_allocate(const AHardwareBuffer_Desc *desc, struct AHardwareBuffer **outBuffer);
++int AHardwareBuffer_isSupported(const AHardwareBuffer_Desc *desc);
++void AHardwareBuffer_acquire(struct AHardwareBuffer *buffer);
++void AHardwareBuffer_release(struct AHardwareBuffer *buffer);
++int AHardwareBuffer_getId(const struct AHardwareBuffer *buffer, uint64_t *outId);
++
++static AHardwareBuffer_Desc description(jint width, jint height, jint format, jint layers, jlong usage)
++{
++	return (AHardwareBuffer_Desc){.width = width, .height = height, .format = format, .layers = layers, .usage = usage};
++}
++
++JNIEXPORT jlong JNICALL Java_android_hardware_HardwareBuffer_nativeCreate(JNIEnv *env, jclass class, jint width, jint height, jint format, jint layers, jlong usage)
++{
++	AHardwareBuffer_Desc desc = description(width, height, format, layers, usage);
++	struct AHardwareBuffer *buffer;
++	return AHardwareBuffer_allocate(&desc, &buffer) ? 0 : _INTPTR(buffer);
++}
++
++JNIEXPORT jboolean JNICALL Java_android_hardware_HardwareBuffer_nativeIsSupported(JNIEnv *env, jclass class, jint width, jint height, jint format, jint layers, jlong usage)
++{
++	AHardwareBuffer_Desc desc = description(width, height, format, layers, usage);
++	return AHardwareBuffer_isSupported(&desc) != 0;
++}
++
++/* width, height, format, layers, usage, id */
++JNIEXPORT void JNICALL Java_android_hardware_HardwareBuffer_nativeDescribe(JNIEnv *env, jclass class, jlong buffer_ptr, jlongArray out)
++{
++	struct AHardwareBuffer *buffer = _PTR(buffer_ptr);
++	uint64_t id = 0;
++	AHardwareBuffer_getId(buffer, &id);
++	jlong values[] = {buffer->desc.width, buffer->desc.height, buffer->desc.format, buffer->desc.layers, buffer->desc.usage, id};
++	(*env)->SetLongArrayRegion(env, out, 0, 6, values);
++}
++
++JNIEXPORT void JNICALL Java_android_hardware_HardwareBuffer_nativeAcquire(JNIEnv *env, jclass class, jlong buffer)
++{
++	AHardwareBuffer_acquire(_PTR(buffer));
++}
++
++JNIEXPORT void JNICALL Java_android_hardware_HardwareBuffer_nativeRelease(JNIEnv *env, jclass class, jlong buffer)
++{
++	AHardwareBuffer_release(_PTR(buffer));
++}
+diff --git a/src/api-impl-jni/media/android_media_ImageReader.c b/src/api-impl-jni/media/android_media_ImageReader.c
+index 4320630..0eae22a 100644
+--- a/src/api-impl-jni/media/android_media_ImageReader.c
++++ b/src/api-impl-jni/media/android_media_ImageReader.c
+@@ -1,4 +1,5 @@
+ #include <stdint.h>
++#include <string.h>
+ 
+ #include "../defines.h"
+ #include "../generated_headers/android_media_ImageReader.h"
+@@ -6,6 +7,7 @@
+ 
+ /* the AHardwareBuffers of ImageReader images of a hardware producer (ImageReader.queueHardwareBuffer()) */
+ 
++int AHardwareBuffer_allocate(const AHardwareBuffer_Desc *desc, struct AHardwareBuffer **outBuffer);
+ int AHardwareBuffer_lockPlanes(struct AHardwareBuffer *buffer, uint64_t usage, int32_t fence, const ARect *rect, AHardwareBuffer_Planes *outPlanes);
+ int AHardwareBuffer_unlock(struct AHardwareBuffer *buffer, int32_t *fence);
+ void AHardwareBuffer_release(struct AHardwareBuffer *buffer);
+@@ -55,3 +57,28 @@ JNIEXPORT void JNICALL Java_android_media_ImageReader_nativeUnlock(JNIEnv *env,
+ {
+ 	AHardwareBuffer_unlock(_PTR(buffer), NULL);
+ }
++
++/* a new AHardwareBuffer with the pixels of Surface.lockCanvas(), 0 if there is no memory. Without a render node GBM has
++ * none for the GPU: then the buffer is one of the CPU, which eglCreateImage() copies into a texture (egl.c) */
++JNIEXPORT jlong JNICALL Java_android_media_ImageReader_nativeCreateBuffer(JNIEnv *env, jclass class, jobject pixels, jint row_stride, jint width, jint height, jint format, jlong usage)
++{
++	const uint64_t cpu = 3 | 3 << 4; /* AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, _WRITE_OFTEN */
++	AHardwareBuffer_Desc desc = {.width = width, .height = height, .layers = 1, .format = format, .usage = usage | cpu};
++	struct AHardwareBuffer *buffer;
++	if (AHardwareBuffer_allocate(&desc, &buffer)) {
++		desc.usage = cpu;
++		if (AHardwareBuffer_allocate(&desc, &buffer))
++			return 0;
++		buffer->desc.usage = usage | cpu;
++	}
++	AHardwareBuffer_Planes planes;
++	if (AHardwareBuffer_lockPlanes(buffer, 3 << 4, -1, NULL, &planes)) {
++		AHardwareBuffer_release(buffer);
++		return 0;
++	}
++	const char *from = (*env)->GetDirectBufferAddress(env, pixels);
++	for (int y = 0; y < height; y++)
++		memcpy((char *)planes.planes[0].data + (size_t)y * planes.planes[0].rowStride, from + (size_t)y * row_stride, (size_t)width * 4);
++	AHardwareBuffer_unlock(buffer, NULL);
++	return _INTPTR(buffer);
++}
+diff --git a/src/api-impl/android/app/job/JobScheduler.java b/src/api-impl/android/app/job/JobScheduler.java
+index 9bb5af5..5cf1db1 100644
+--- a/src/api-impl/android/app/job/JobScheduler.java
++++ b/src/api-impl/android/app/job/JobScheduler.java
+@@ -7,6 +7,7 @@ import android.os.Handler;
+ import android.os.Looper;
+ import android.util.Slog;
+ import java.util.*;
++import java.util.concurrent.ConcurrentHashMap;
+ 
+ public class JobScheduler {
+ 	// constants of API 36 that native code and reflection look up by name
+@@ -34,8 +35,8 @@ public class JobScheduler {
+ 
+ 	private static final String TAG = "JobScheduler";
+ 
+-	/* pending jobs per namespace, the default namespace is null like in AOSP */
+-	private static Map<String, Map<Integer, JobInfo>> namespaces = new HashMap<>();
++	/* pending jobs per namespace, the default namespace is null like in AOSP; apps ask from any thread */
++	private static Map<String, Map<Integer, JobInfo>> namespaces = Collections.synchronizedMap(new HashMap<>());
+ 	private static IdentityHashMap<Class<? extends JobService>, JobService> runningServices = new IdentityHashMap<>();
+ 
+ 	private final Context context;
+@@ -57,10 +58,10 @@ public class JobScheduler {
+ 		this.pendingJobs = pendingJobs(namespace);
+ 	}
+ 
+-	static Map<Integer, JobInfo> pendingJobs(String namespace) {
++	static synchronized Map<Integer, JobInfo> pendingJobs(String namespace) {
+ 		Map<Integer, JobInfo> jobs = namespaces.get(namespace);
+ 		if (jobs == null) {
+-			jobs = new HashMap<>();
++			jobs = new ConcurrentHashMap<>();
+ 			namespaces.put(namespace, jobs);
+ 		}
+ 		return jobs;
+@@ -103,7 +104,7 @@ public class JobScheduler {
+ 	};
+ 
+ 	/* the services that run jobs through a JobServiceEngine (AOSP binds them; here they live on like a JobService) */
+-	private static Map<String, JobServiceEngine> engines = new HashMap<>();
++	private static Map<String, JobServiceEngine> engines = new ConcurrentHashMap<>();
+ 
+ 	/* AOSP JobScheduler.enqueue(): the work goes to the job with this id that is running, else the job is started with
+ 	 * it; the service takes it with JobParameters.dequeueWork() */
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index f44797b..95ceee0 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -656,6 +656,11 @@ public class GskCanvas extends DisplayListCanvas {
+ 		drawRenderNodeOfView(node);
+ 	}
+ 
++	@Override
++	public void atl_drawRenderNode(android.graphics.RenderNode node) {
++		drawRenderNodeOfView(node);
++	}
++
+ 	@Override
+ 	public void drawRenderNode(android.graphics.RenderNode node) {
+ 		drawRenderNodeOfView(node);
+diff --git a/src/api-impl/android/atl/GtkDrawing.java b/src/api-impl/android/atl/GtkDrawing.java
+new file mode 100644
+index 0000000..aeee37f
+--- /dev/null
++++ b/src/api-impl/android/atl/GtkDrawing.java
+@@ -0,0 +1,28 @@
++package android.atl;
++
++import android.graphics.Canvas;
++import android.graphics.RenderNode;
++import android.os.Looper;
++import java.util.function.LongConsumer;
++
++/** What GTK draws of a view (its widget, the widgets of its children) on any canvas. A view's own canvas is a GtkSnapshot,
++ * which takes it as it is; the canvas of a bitmap or of an ImageReader draws with cairo and gets it as a render node. */
++public final class GtkDrawing {
++	private GtkDrawing() {}
++
++	public static void draw(Canvas canvas, int width, int height, LongConsumer drawing) {
++		if (canvas instanceof GskCanvas && !(canvas instanceof CairoCanvas)) {
++			drawing.accept(((GskCanvas)canvas).snapshot);
++			return;
++		}
++		if (!Looper.getMainLooper().isCurrentThread())
++			return; // GTK draws on the main thread only
++		RenderNode node = new RenderNode("GtkDrawing");
++		node.setPosition(0, 0, width, height);
++		node.setClipToBounds(false);
++		drawing.accept(node.beginRecording(width, height).snapshot);
++		node.endRecording();
++		canvas.atl_drawRenderNode(node);
++		node.discardDisplayList();
++	}
++}
+diff --git a/src/api-impl/android/graphics/Canvas.java b/src/api-impl/android/graphics/Canvas.java
+index d8a4b6e..c9e7446 100644
+--- a/src/api-impl/android/graphics/Canvas.java
++++ b/src/api-impl/android/graphics/Canvas.java
+@@ -947,6 +947,16 @@ public class Canvas {
+ 		throw new IllegalArgumentException("Software rendering doesn't support drawRenderNode");
+ 	}
+ 
++	/** @hide what GTK draws of a view, into the bitmap (GtkDrawing) */
++	public void atl_drawRenderNode(RenderNode node) {
++		if (bitmap == null)
++			return;
++		synchronized (bitmap) {
++			bind();
++			gsk_canvas.drawRenderNode(node);
++		}
++	}
++
+ 	public void disableZ() {}
+ 
+ 	public void drawColor(long color) {
+diff --git a/src/api-impl/android/hardware/HardwareBuffer.java b/src/api-impl/android/hardware/HardwareBuffer.java
+index 21093ba..7134f3b 100644
+--- a/src/api-impl/android/hardware/HardwareBuffer.java
++++ b/src/api-impl/android/hardware/HardwareBuffer.java
+@@ -4,10 +4,8 @@ import android.os.BadParcelableException;
+ import android.os.Parcel;
+ import android.os.Parcelable;
+ 
+-/* AOSP core/java/android/hardware/HardwareBuffer.java (android-16), Java side only. ATL has no gralloc /
+- * AHardwareBuffer allocator, so nCreateHardwareBuffer() and nReadHardwareBufferFromParcel() always yield 0
+- * and nIsSupported() false: create() and createFromParcel() take AOSP's failure paths, and no live buffer
+- * exists (mNativeObject stays 0, every instance reads as closed). */
++/* AOSP core/java/android/hardware/HardwareBuffer.java (android-16): the Java side of an AHardwareBuffer
++ * (libandroid/hardware_buffer.c). A buffer cannot travel in a Parcel: ATL's binder has no gralloc handles. */
+ public final class HardwareBuffer implements Parcelable, AutoCloseable {
+ 	public static final int RGBA_8888 = 1;
+ 	public static final int RGBX_8888 = 2;
+@@ -55,9 +53,17 @@ public final class HardwareBuffer implements Parcelable, AutoCloseable {
+ 	/** @hide AOSP: @Retention(SOURCE) @LongDef(flag = true, value = {USAGE_*}) */
+ 	public @interface Usage {};
+ 
+-	private long mNativeObject;
++	private long mNativeObject; /* one reference to an AHardwareBuffer; also read by AHardwareBuffer_fromHardwareBuffer() */
+ 
+-	private HardwareBuffer() {
++	/** @hide takes over a reference to the AHardwareBuffer */
++	public HardwareBuffer(long nativeObject) {
++		mNativeObject = nativeObject;
++	}
++
++	/** @hide the HardwareBuffer of an AHardwareBuffer that belongs to somebody else */
++	public static HardwareBuffer atl_of(long nativeObject) {
++		nativeAcquire(nativeObject);
++		return new HardwareBuffer(nativeObject);
+ 	}
+ 
+ 	private static void checkArguments(int width, int height, int format, int layers) {
+@@ -77,6 +83,9 @@ public final class HardwareBuffer implements Parcelable, AutoCloseable {
+ 
+ 	public static HardwareBuffer create(int width, int height, int format, int layers, long usage) {
+ 		checkArguments(width, height, format, layers);
++		long buffer = nativeCreate(width, height, format, layers, usage);
++		if (buffer != 0)
++			return new HardwareBuffer(buffer);
+ 		throw new IllegalArgumentException("Unable to create a HardwareBuffer, either the " +
+ 				"dimensions passed were too large, too many image layers were requested, " +
+ 				"or an invalid set of usage flags or invalid format was passed");
+@@ -84,39 +93,46 @@ public final class HardwareBuffer implements Parcelable, AutoCloseable {
+ 
+ 	public static boolean isSupported(int width, int height, int format, int layers, long usage) {
+ 		checkArguments(width, height, format, layers);
+-		return false;
++		return nativeIsSupported(width, height, format, layers, usage);
+ 	}
+ 
+ 	public int getWidth() {
+-		checkClosed("width");
+-		return 0;
++		return (int)describe("width", 0);
+ 	}
+ 
+ 	public int getHeight() {
+-		checkClosed("height");
+-		return 0;
++		return (int)describe("height", 1);
+ 	}
+ 
+ 	public int getFormat() {
+-		checkClosed("format");
+-		return 0;
++		return (int)describe("format", 2);
+ 	}
+ 
+ 	public int getLayers() {
+-		checkClosed("layer count");
+-		return 0;
++		return (int)describe("layer count", 3);
+ 	}
+ 
+ 	public long getUsage() {
+-		checkClosed("usage");
+-		return 0;
++		return describe("usage", 4);
+ 	}
+ 
+ 	public long getId() {
+-		checkClosed("id");
+-		return 0;
++		return describe("id", 5);
+ 	}
+ 
++	private synchronized long describe(String name, int index) {
++		checkClosed(name);
++		long[] description = new long[6];
++		nativeDescribe(mNativeObject, description);
++		return description[index];
++	}
++
++	private static native long nativeCreate(int width, int height, int format, int layers, long usage);
++	private static native boolean nativeIsSupported(int width, int height, int format, int layers, long usage);
++	private static native void nativeDescribe(long buffer, long[] description);
++	private static native void nativeAcquire(long buffer);
++	private static native void nativeRelease(long buffer);
++
+ 	private void checkClosed(String name) {
+ 		if (isClosed()) {
+ 			throw new IllegalStateException("This HardwareBuffer has been closed and its "
+@@ -125,10 +141,21 @@ public final class HardwareBuffer implements Parcelable, AutoCloseable {
+ 	}
+ 
+ 	@Override
+-	public void close() {
++	public synchronized void close() {
++		if (mNativeObject != 0)
++			nativeRelease(mNativeObject);
+ 		mNativeObject = 0;
+ 	}
+ 
++	@Override
++	protected void finalize() throws Throwable {
++		try {
++			close();
++		} finally {
++			super.finalize();
++		}
++	}
++
+ 	public boolean isClosed() {
+ 		return mNativeObject == 0;
+ 	}
+diff --git a/src/api-impl/android/media/ImageReader.java b/src/api-impl/android/media/ImageReader.java
+index 8adda80..be61438 100644
+--- a/src/api-impl/android/media/ImageReader.java
++++ b/src/api-impl/android/media/ImageReader.java
+@@ -3,6 +3,7 @@ package android.media;
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+ import android.graphics.ImageFormat;
++import android.graphics.PixelFormat;
+ import android.hardware.DataSpace;
+ import android.hardware.HardwareBuffer;
+ import android.os.Handler;
+@@ -284,6 +285,25 @@ public class ImageReader implements AutoCloseable {
+ 		return true;
+ 	}
+ 
++	/** @hide whether Surface.lockCanvas() can draw for this reader: RGBA, or PRIVATE, where the producer chooses */
++	public boolean atl_takesBitmap() {
++		return mFormat == PixelFormat.RGBA_8888 || mFormat == PixelFormat.RGBX_8888 || mFormat == ImageFormat.PRIVATE;
++	}
++
++	/** @hide queue what Surface.lockCanvas() drew: in a hardware buffer for the GPU or if the reader has no planes */
++	public void queuePixels(long timestampNs, java.nio.ByteBuffer pixels, int rowStride) {
++		if (mFormat != ImageFormat.PRIVATE && (mUsage & HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE) == 0) {
++			queueImage(timestampNs, new java.nio.ByteBuffer[] {pixels}, new int[] {rowStride}, new int[] {4});
++			return;
++		}
++		int format = mFormat == PixelFormat.RGBX_8888 ? HardwareBuffer.RGBX_8888 : HardwareBuffer.RGBA_8888;
++		long buffer = nativeCreateBuffer(pixels, rowStride, mWidth, mHeight, format, mUsage);
++		if (buffer != 0)
++			queueHardwareBuffer(timestampNs, buffer, mWidth, mHeight);
++	}
++
++	private static native long nativeCreateBuffer(java.nio.ByteBuffer pixels, int rowStride, int width, int height, int format, long usage);
++
+ 	/** @hide the producer side for a hardware buffer (an AHardwareBuffer, of which the reader takes over one
+ 	 * reference) of a producer such as MediaCodec, its size being the buffer's (AOSP: the consumer's default size
+ 	 * only applies to a producer that sets none); false, and the buffer released, while the reader is full or
+@@ -470,6 +490,13 @@ public class ImageReader implements AutoCloseable {
+ 			return mPlanes.clone();
+ 		}
+ 
++		/* AOSP: the buffer that the image is in; null for an image of a producer without one (the camera) */
++		@Override
++		public HardwareBuffer getHardwareBuffer() {
++			throwISEIfImageIsInvalid();
++			return mBuffer == 0 ? null : HardwareBuffer.atl_of(mBuffer);
++		}
++
+ 		/* AImage_getHardwareBuffer() */
+ 		private long atl_getHardwareBuffer() {
+ 			return mIsImageValid ? mBuffer : 0;
+diff --git a/src/api-impl/android/view/Surface.java b/src/api-impl/android/view/Surface.java
+index 06aa0ae..1afe7b4 100644
+--- a/src/api-impl/android/view/Surface.java
++++ b/src/api-impl/android/view/Surface.java
+@@ -199,11 +199,10 @@ public class Surface implements android.os.Parcelable {
+ 	volatile int atl_height;
+ 
+ 	/* the Surface of an ImageReader: a buffer of the reader's size, which unlockCanvasAndPost() queues as an image;
+-	 * only the 4-byte RGBA formats can be drawn into here */
++	 * only the 4-byte RGBA formats and PRIVATE, which becomes one, can be drawn into here */
+ 	private void lockReaderBuffer() {
+-		int format = atl_imageReader.getImageFormat();
+-		if (format != android.graphics.PixelFormat.RGBA_8888 && format != android.graphics.PixelFormat.RGBX_8888)
+-			throw new UnsupportedOperationException("drawing into an ImageReader of format " + format + " is not implemented");
++		if (!atl_imageReader.atl_takesBitmap())
++			throw new UnsupportedOperationException("drawing into an ImageReader of format " + atl_imageReader.getImageFormat() + " is not implemented");
+ 		lockedBitmap = android.graphics.Bitmap.createBitmap(atl_imageReader.getWidth(), atl_imageReader.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+ 	}
+ 
+@@ -226,11 +225,11 @@ public class Surface implements android.os.Parcelable {
+ 		if (widget == 0 && lockedBitmap != null) {
+ 			if (!isValid())
+ 				throw new IllegalStateException("Surface has no native object.");
+-			if (atl_imageReader != null) { // one plane of RGBA bytes, as a reader of these formats has
++			if (atl_imageReader != null) { // RGBA bytes
+ 				java.nio.ByteBuffer pixels = java.nio.ByteBuffer.allocateDirect(lockedBitmap.getByteCount());
+ 				lockedBitmap.copyPixelsToBuffer(pixels);
+ 				pixels.rewind();
+-				atl_imageReader.queueImage(System.nanoTime(), new java.nio.ByteBuffer[] {pixels}, new int[] {lockedBitmap.getRowBytes()}, new int[] {4});
++				atl_imageReader.queuePixels(System.nanoTime(), pixels, lockedBitmap.getRowBytes());
+ 				lockedBitmap.recycle();
+ 			} else {
+ 				surfaceTexture.queueBitmap(lockedBitmap, System.nanoTime());
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index aa02e18..12ac2aa 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -364,12 +364,12 @@ public class SurfaceView extends View {
+ 	public void draw(android.graphics.Canvas canvas) {
+ 		/* a render thread that draws the view into the surface's own canvas (a common mistake that works on Android)
+ 		 * gets only what the view draws */
+-		boolean surface = canvas instanceof android.atl.GskCanvas && android.os.Looper.getMainLooper().isCurrentThread();
++		boolean surface = canvas instanceof android.atl.GskCanvas && widget != 0 && android.os.Looper.getMainLooper().isCurrentThread();
+ 		if (surface && !isAboveParent())
+-			native_drawContent(widget, ((android.atl.GskCanvas)canvas).snapshot);
++			android.atl.GtkDrawing.draw(canvas, getWidth(), getHeight(), snapshot -> native_drawContent(widget, snapshot));
+ 		super.draw(canvas);
+ 		if (surface && isAboveParent())
+-			native_drawContent(widget, ((android.atl.GskCanvas)canvas).snapshot);
++			android.atl.GtkDrawing.draw(canvas, getWidth(), getHeight(), snapshot -> native_drawContent(widget, snapshot));
+ 	}
+ 
+ 	/* AOSP: View.onDraw() draws nothing; the surface is drawn in draw() */
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 43a51f6..73b0829 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -13,6 +13,7 @@ import android.animation.ValueAnimator;
+ import android.annotation.NonNull;
+ import android.annotation.Nullable;
+ import android.atl.GskCanvas;
++import android.atl.GtkDrawing;
+ import android.atl.InputTrace;
+ import android.atl.annotation.Export;
+ import android.content.Context;
+@@ -1673,20 +1674,20 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	@Export
+ 	public void onDraw(Canvas canvas) {
+-		if (canvas instanceof GskCanvas)
+-			native_drawContent(widget, ((GskCanvas)canvas).snapshot);
++		if (widget != 0)
++			GtkDrawing.draw(canvas, getWidth(), getHeight(), snapshot -> native_drawContent(widget, snapshot));
+ 	}
+ 
+ 	@Export
+ 	protected void dispatchDraw(Canvas canvas) {
+-		if (canvas instanceof GskCanvas)
+-			native_drawChildren(widget, ((GskCanvas)canvas).snapshot);
++		if (widget != 0)
++			GtkDrawing.draw(canvas, getWidth(), getHeight(), snapshot -> native_drawChildren(widget, snapshot));
+ 	}
+ 
+ 	@Export
+ 	public void draw(Canvas canvas) {
+-		if (canvas instanceof GskCanvas)
+-			native_drawBackground(widget, ((GskCanvas)canvas).snapshot);
++		if (widget != 0)
++			GtkDrawing.draw(canvas, getWidth(), getHeight(), snapshot -> native_drawBackground(widget, snapshot));
+ 		onDraw(canvas);
+ 		// HACK: catch non critical exceptions happening in some composeUI apps
+ 		try {
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 3ccfe44..fdaa35e 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -8,7 +8,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
+ import android.view.animation.Animation;
+ import android.view.animation.LayoutAnimationController;
+ import android.annotation.UnsupportedAppUsage;
+-import android.atl.GskCanvas;
++import android.atl.GtkDrawing;
+ import android.atl.annotation.Export;
+ import android.content.Context;
+ import android.content.res.TypedArray;
+@@ -1810,8 +1810,8 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	}
+ 
+ 	public boolean drawChild(Canvas canvas, View child, long drawingTime) {
+-		if (canvas instanceof GskCanvas && child.widget != 0) // a child built on another thread gets its widget when added
+-			native_drawChild(widget, child.widget, ((GskCanvas)canvas).snapshot);
++		if (widget != 0 && child.widget != 0) // a child built on another thread gets its widget when added
++			GtkDrawing.draw(canvas, getWidth(), getHeight(), snapshot -> native_drawChild(widget, child.widget, snapshot));
+ 		return false;
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/SlidingDrawer.java b/src/api-impl/android/widget/SlidingDrawer.java
+new file mode 100644
+index 0000000..2fa5270
+--- /dev/null
++++ b/src/api-impl/android/widget/SlidingDrawer.java
+@@ -0,0 +1,987 @@
++/*
++ * Copyright (C) 2008 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.widget;
++
++import com.android.internal.R;
++import android.content.Context;
++import android.content.res.TypedArray;
++import android.graphics.Bitmap;
++import android.graphics.Canvas;
++import android.graphics.Rect;
++import android.os.SystemClock;
++import android.util.AttributeSet;
++import android.view.MotionEvent;
++import android.view.SoundEffectConstants;
++import android.view.VelocityTracker;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.accessibility.AccessibilityEvent;
++
++/**
++ * SlidingDrawer hides content out of the screen and allows the user to drag a handle
++ * to bring the content on screen. SlidingDrawer can be used vertically or horizontally.
++ *
++ * A special widget composed of two children views: the handle, that the users drags,
++ * and the content, attached to the handle and dragged with it.
++ *
++ * SlidingDrawer should be used as an overlay inside layouts. This means SlidingDrawer
++ * should only be used inside of a FrameLayout or a RelativeLayout for instance. The
++ * size of the SlidingDrawer defines how much space the content will occupy once slid
++ * out so SlidingDrawer should usually use match_parent for both its dimensions.
++ *
++ * Inside an XML layout, SlidingDrawer must define the id of the handle and of the
++ * content:
++ *
++ * <pre class="prettyprint">
++ * &lt;SlidingDrawer
++ *     android:id="@+id/drawer"
++ *     android:layout_width="match_parent"
++ *     android:layout_height="match_parent"
++ *
++ *     android:handle="@+id/handle"
++ *     android:content="@+id/content"&gt;
++ *
++ *     &lt;ImageView
++ *         android:id="@id/handle"
++ *         android:layout_width="88dip"
++ *         android:layout_height="44dip" /&gt;
++ *
++ *     &lt;GridView
++ *         android:id="@id/content"
++ *         android:layout_width="match_parent"
++ *         android:layout_height="match_parent" /&gt;
++ *
++ * &lt;/SlidingDrawer&gt;
++ * </pre>
++ *
++ * @attr ref android.R.styleable#SlidingDrawer_content
++ * @attr ref android.R.styleable#SlidingDrawer_handle
++ * @attr ref android.R.styleable#SlidingDrawer_topOffset
++ * @attr ref android.R.styleable#SlidingDrawer_bottomOffset
++ * @attr ref android.R.styleable#SlidingDrawer_orientation
++ * @attr ref android.R.styleable#SlidingDrawer_allowSingleTap
++ * @attr ref android.R.styleable#SlidingDrawer_animateOnClick
++ * 
++ * @deprecated This class is not supported anymore. It is recommended you
++ * base your own implementation on the source code for the Android Open
++ * Source Project if you must use it in your application.
++ */
++@Deprecated
++public class SlidingDrawer extends ViewGroup {
++    public static final int ORIENTATION_HORIZONTAL = 0;
++    public static final int ORIENTATION_VERTICAL = 1;
++
++    private static final int TAP_THRESHOLD = 6;
++    private static final float MAXIMUM_TAP_VELOCITY = 100.0f;
++    private static final float MAXIMUM_MINOR_VELOCITY = 150.0f;
++    private static final float MAXIMUM_MAJOR_VELOCITY = 200.0f;
++    private static final float MAXIMUM_ACCELERATION = 2000.0f;
++    private static final int VELOCITY_UNITS = 1000;
++    private static final int ANIMATION_FRAME_DURATION = 1000 / 60;
++
++    private static final int EXPANDED_FULL_OPEN = -10001;
++    private static final int COLLAPSED_FULL_CLOSED = -10002;
++
++    private final int mHandleId;
++    private final int mContentId;
++
++    private View mHandle;
++    private View mContent;
++
++    private final Rect mFrame = new Rect();
++    private final Rect mInvalidate = new Rect();
++    
++    private boolean mTracking;
++    private boolean mLocked;
++
++    
++    private VelocityTracker mVelocityTracker;
++
++    private boolean mVertical;
++    private boolean mExpanded;
++    private int mBottomOffset;
++    
++    private int mTopOffset;
++    private int mHandleHeight;
++    private int mHandleWidth;
++
++    private OnDrawerOpenListener mOnDrawerOpenListener;
++    private OnDrawerCloseListener mOnDrawerCloseListener;
++    private OnDrawerScrollListener mOnDrawerScrollListener;
++
++    private float mAnimatedAcceleration;
++    private float mAnimatedVelocity;
++    private float mAnimationPosition;
++    private long mAnimationLastTime;
++    private long mCurrentAnimationTime;
++    
++    private int mTouchDelta;
++    private boolean mAnimating;
++    private boolean mAllowSingleTap;
++    private boolean mAnimateOnClick;
++
++    private final int mTapThreshold;
++    private final int mMaximumTapVelocity;
++    private final int mMaximumMinorVelocity;
++    private final int mMaximumMajorVelocity;
++    private final int mMaximumAcceleration;
++    private final int mVelocityUnits;
++
++    /**
++     * Callback invoked when the drawer is opened.
++     */
++    public static interface OnDrawerOpenListener {
++        /**
++         * Invoked when the drawer becomes fully open.
++         */
++        public void onDrawerOpened();
++    }
++
++    /**
++     * Callback invoked when the drawer is closed.
++     */
++    public static interface OnDrawerCloseListener {
++        /**
++         * Invoked when the drawer becomes fully closed.
++         */
++        public void onDrawerClosed();
++    }
++
++    /**
++     * Callback invoked when the drawer is scrolled.
++     */
++    public static interface OnDrawerScrollListener {
++        /**
++         * Invoked when the user starts dragging/flinging the drawer's handle.
++         */
++        public void onScrollStarted();
++
++        /**
++         * Invoked when the user stops dragging/flinging the drawer's handle.
++         */
++        public void onScrollEnded();
++    }
++
++    /**
++     * Creates a new SlidingDrawer from a specified set of attributes defined in XML.
++     *
++     * @param context The application's environment.
++     * @param attrs The attributes defined in XML.
++     */
++    public SlidingDrawer(Context context, AttributeSet attrs) {
++        this(context, attrs, 0);
++    }
++
++    /**
++     * Creates a new SlidingDrawer from a specified set of attributes defined in XML.
++     *
++     * @param context The application's environment.
++     * @param attrs The attributes defined in XML.
++     * @param defStyleAttr An attribute in the current theme that contains a
++     *        reference to a style resource that supplies default values for
++     *        the view. Can be 0 to not look for defaults.
++     */
++    public SlidingDrawer(Context context, AttributeSet attrs, int defStyleAttr) {
++        this(context, attrs, defStyleAttr, 0);
++    }
++
++    /**
++     * Creates a new SlidingDrawer from a specified set of attributes defined in XML.
++     *
++     * @param context The application's environment.
++     * @param attrs The attributes defined in XML.
++     * @param defStyleAttr An attribute in the current theme that contains a
++     *        reference to a style resource that supplies default values for
++     *        the view. Can be 0 to not look for defaults.
++     * @param defStyleRes A resource identifier of a style resource that
++     *        supplies default values for the view, used only if
++     *        defStyleAttr is 0 or can not be found in the theme. Can be 0
++     *        to not look for defaults.
++     */
++    public SlidingDrawer(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
++        super(context, attrs, defStyleAttr, defStyleRes);
++
++        final TypedArray a = context.obtainStyledAttributes(
++                attrs, R.styleable.SlidingDrawer, defStyleAttr, defStyleRes);
++        saveAttributeDataForStyleable(context, R.styleable.SlidingDrawer,
++                attrs, a, defStyleAttr, defStyleRes);
++
++        int orientation = a.getInt(R.styleable.SlidingDrawer_orientation, ORIENTATION_VERTICAL);
++        mVertical = orientation == ORIENTATION_VERTICAL;
++        mBottomOffset = (int) a.getDimension(R.styleable.SlidingDrawer_bottomOffset, 0.0f);
++        mTopOffset = (int) a.getDimension(R.styleable.SlidingDrawer_topOffset, 0.0f);
++        mAllowSingleTap = a.getBoolean(R.styleable.SlidingDrawer_allowSingleTap, true);
++        mAnimateOnClick = a.getBoolean(R.styleable.SlidingDrawer_animateOnClick, true);
++
++        int handleId = a.getResourceId(R.styleable.SlidingDrawer_handle, 0);
++        if (handleId == 0) {
++            throw new IllegalArgumentException("The handle attribute is required and must refer "
++                    + "to a valid child.");
++        }
++
++        int contentId = a.getResourceId(R.styleable.SlidingDrawer_content, 0);
++        if (contentId == 0) {
++            throw new IllegalArgumentException("The content attribute is required and must refer "
++                    + "to a valid child.");
++        }
++
++        if (handleId == contentId) {
++            throw new IllegalArgumentException("The content and handle attributes must refer "
++                    + "to different children.");
++        }
++
++        mHandleId = handleId;
++        mContentId = contentId;
++
++        final float density = getResources().getDisplayMetrics().density;
++        mTapThreshold = (int) (TAP_THRESHOLD * density + 0.5f);
++        mMaximumTapVelocity = (int) (MAXIMUM_TAP_VELOCITY * density + 0.5f);
++        mMaximumMinorVelocity = (int) (MAXIMUM_MINOR_VELOCITY * density + 0.5f);
++        mMaximumMajorVelocity = (int) (MAXIMUM_MAJOR_VELOCITY * density + 0.5f);
++        mMaximumAcceleration = (int) (MAXIMUM_ACCELERATION * density + 0.5f);
++        mVelocityUnits = (int) (VELOCITY_UNITS * density + 0.5f);
++
++        a.recycle();
++
++        setAlwaysDrawnWithCacheEnabled(false);
++    }
++
++    @Override
++    protected void onFinishInflate() {
++        mHandle = findViewById(mHandleId);
++        if (mHandle == null) {
++            throw new IllegalArgumentException("The handle attribute is must refer to an"
++                    + " existing child.");
++        }
++        mHandle.setOnClickListener(new DrawerToggler());
++
++        mContent = findViewById(mContentId);
++        if (mContent == null) {
++            throw new IllegalArgumentException("The content attribute is must refer to an" 
++                    + " existing child.");
++        }
++        mContent.setVisibility(View.GONE);
++    }
++
++    @Override
++    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++        int widthSpecMode = MeasureSpec.getMode(widthMeasureSpec);
++        int widthSpecSize =  MeasureSpec.getSize(widthMeasureSpec);
++
++        int heightSpecMode = MeasureSpec.getMode(heightMeasureSpec);
++        int heightSpecSize =  MeasureSpec.getSize(heightMeasureSpec);
++
++        if (widthSpecMode == MeasureSpec.UNSPECIFIED || heightSpecMode == MeasureSpec.UNSPECIFIED) {
++            throw new RuntimeException("SlidingDrawer cannot have UNSPECIFIED dimensions");
++        }
++
++        final View handle = mHandle;
++        measureChild(handle, widthMeasureSpec, heightMeasureSpec);
++
++        if (mVertical) {
++            int height = heightSpecSize - handle.getMeasuredHeight() - mTopOffset;
++            mContent.measure(MeasureSpec.makeMeasureSpec(widthSpecSize, MeasureSpec.EXACTLY),
++                    MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
++        } else {
++            int width = widthSpecSize - handle.getMeasuredWidth() - mTopOffset;
++            mContent.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
++                    MeasureSpec.makeMeasureSpec(heightSpecSize, MeasureSpec.EXACTLY));
++        }
++
++        setMeasuredDimension(widthSpecSize, heightSpecSize);
++    }
++
++    @Override
++    protected void dispatchDraw(Canvas canvas) {
++        final long drawingTime = getDrawingTime();
++        final View handle = mHandle;
++        final boolean isVertical = mVertical;
++
++        drawChild(canvas, handle, drawingTime);
++
++        if (mTracking || mAnimating) {
++            final Bitmap cache = mContent.getDrawingCache();
++            if (cache != null) {
++                if (isVertical) {
++                    canvas.drawBitmap(cache, 0, handle.getBottom(), null);
++                } else {
++                    canvas.drawBitmap(cache, handle.getRight(), 0, null);                    
++                }
++            } else {
++                canvas.save();
++                canvas.translate(isVertical ? 0 : handle.getLeft() - mTopOffset,
++                        isVertical ? handle.getTop() - mTopOffset : 0);
++                drawChild(canvas, mContent, drawingTime);
++                canvas.restore();
++            }
++        } else if (mExpanded) {
++            drawChild(canvas, mContent, drawingTime);
++        }
++    }
++
++    @Override
++    protected void onLayout(boolean changed, int l, int t, int r, int b) {
++        if (mTracking) {
++            return;
++        }
++
++        final int width = r - l;
++        final int height = b - t;
++
++        final View handle = mHandle;
++
++        int childWidth = handle.getMeasuredWidth();
++        int childHeight = handle.getMeasuredHeight();
++
++        int childLeft;
++        int childTop;
++
++        final View content = mContent;
++
++        if (mVertical) {
++            childLeft = (width - childWidth) / 2;
++            childTop = mExpanded ? mTopOffset : height - childHeight + mBottomOffset;
++
++            content.layout(0, mTopOffset + childHeight, content.getMeasuredWidth(),
++                    mTopOffset + childHeight + content.getMeasuredHeight());
++        } else {
++            childLeft = mExpanded ? mTopOffset : width - childWidth + mBottomOffset;
++            childTop = (height - childHeight) / 2;
++
++            content.layout(mTopOffset + childWidth, 0,
++                    mTopOffset + childWidth + content.getMeasuredWidth(),
++                    content.getMeasuredHeight());            
++        }
++
++        handle.layout(childLeft, childTop, childLeft + childWidth, childTop + childHeight);
++        mHandleHeight = handle.getHeight();
++        mHandleWidth = handle.getWidth();
++    }
++
++    @Override
++    public boolean onInterceptTouchEvent(MotionEvent event) {
++        if (mLocked) {
++            return false;
++        }
++
++        final int action = event.getAction();
++
++        float x = event.getX();
++        float y = event.getY();
++
++        final Rect frame = mFrame;
++        final View handle = mHandle;
++
++        handle.getHitRect(frame);
++        if (!mTracking && !frame.contains((int) x, (int) y)) {
++            return false;
++        }
++
++        if (action == MotionEvent.ACTION_DOWN) {
++            mTracking = true;
++
++            handle.setPressed(true);
++            // Must be called before prepareTracking()
++            prepareContent();
++
++            // Must be called after prepareContent()
++            if (mOnDrawerScrollListener != null) {
++                mOnDrawerScrollListener.onScrollStarted();
++            }
++
++            if (mVertical) {
++                final int top = mHandle.getTop();
++                mTouchDelta = (int) y - top;
++                prepareTracking(top);
++            } else {
++                final int left = mHandle.getLeft();
++                mTouchDelta = (int) x - left;
++                prepareTracking(left);
++            }
++            mVelocityTracker.addMovement(event);
++        }
++
++        return true;
++    }
++
++    @Override
++    public boolean onTouchEvent(MotionEvent event) {
++        if (mLocked) {
++            return true;
++        }
++
++        if (mTracking) {
++            mVelocityTracker.addMovement(event);
++            final int action = event.getAction();
++            switch (action) {
++                case MotionEvent.ACTION_MOVE:
++                    moveHandle((int) (mVertical ? event.getY() : event.getX()) - mTouchDelta);
++                    break;
++                case MotionEvent.ACTION_UP:
++                case MotionEvent.ACTION_CANCEL: {
++                    final VelocityTracker velocityTracker = mVelocityTracker;
++                    velocityTracker.computeCurrentVelocity(mVelocityUnits);
++
++                    float yVelocity = velocityTracker.getYVelocity();
++                    float xVelocity = velocityTracker.getXVelocity();
++                    boolean negative;
++
++                    final boolean vertical = mVertical;
++                    if (vertical) {
++                        negative = yVelocity < 0;
++                        if (xVelocity < 0) {
++                            xVelocity = -xVelocity;
++                        }
++                        if (xVelocity > mMaximumMinorVelocity) {
++                            xVelocity = mMaximumMinorVelocity;
++                        }
++                    } else {
++                        negative = xVelocity < 0;
++                        if (yVelocity < 0) {
++                            yVelocity = -yVelocity;
++                        }
++                        if (yVelocity > mMaximumMinorVelocity) {
++                            yVelocity = mMaximumMinorVelocity;
++                        }
++                    }
++
++                    float velocity = (float) Math.hypot(xVelocity, yVelocity);
++                    if (negative) {
++                        velocity = -velocity;
++                    }
++
++                    final int top = mHandle.getTop();
++                    final int left = mHandle.getLeft();
++
++                    if (Math.abs(velocity) < mMaximumTapVelocity) {
++                        if (vertical ? (mExpanded && top < mTapThreshold + mTopOffset) ||
++                                (!mExpanded && top > mBottomOffset + getBottom() - getTop() -
++                                        mHandleHeight - mTapThreshold) :
++                                (mExpanded && left < mTapThreshold + mTopOffset) ||
++                                (!mExpanded && left > mBottomOffset + getRight() - getLeft() -
++                                        mHandleWidth - mTapThreshold)) {
++
++                            if (mAllowSingleTap) {
++                                playSoundEffect(SoundEffectConstants.CLICK);
++
++                                if (mExpanded) {
++                                    animateClose(vertical ? top : left, true);
++                                } else {
++                                    animateOpen(vertical ? top : left, true);
++                                }
++                            } else {
++                                performFling(vertical ? top : left, velocity, false, true);
++                            }
++
++                        } else {
++                            performFling(vertical ? top : left, velocity, false, true);
++                        }
++                    } else {
++                        performFling(vertical ? top : left, velocity, false, true);
++                    }
++                }
++                break;
++            }
++        }
++
++        return mTracking || mAnimating || super.onTouchEvent(event);
++    }
++
++    private void animateClose(int position, boolean notifyScrollListener) {
++        prepareTracking(position);
++        performFling(position, mMaximumAcceleration, true, notifyScrollListener);
++    }
++
++    private void animateOpen(int position, boolean notifyScrollListener) {
++        prepareTracking(position);
++        performFling(position, -mMaximumAcceleration, true, notifyScrollListener);
++    }
++
++    private void performFling(int position, float velocity, boolean always,
++            boolean notifyScrollListener) {
++        mAnimationPosition = position;
++        mAnimatedVelocity = velocity;
++
++        if (mExpanded) {
++            if (always || (velocity > mMaximumMajorVelocity ||
++                    (position > mTopOffset + (mVertical ? mHandleHeight : mHandleWidth) &&
++                            velocity > -mMaximumMajorVelocity))) {
++                // We are expanded, but they didn't move sufficiently to cause
++                // us to retract.  Animate back to the expanded position.
++                mAnimatedAcceleration = mMaximumAcceleration;
++                if (velocity < 0) {
++                    mAnimatedVelocity = 0;
++                }
++            } else {
++                // We are expanded and are now going to animate away.
++                mAnimatedAcceleration = -mMaximumAcceleration;
++                if (velocity > 0) {
++                    mAnimatedVelocity = 0;
++                }
++            }
++        } else {
++            if (!always && (velocity > mMaximumMajorVelocity ||
++                    (position > (mVertical ? getHeight() : getWidth()) / 2 &&
++                            velocity > -mMaximumMajorVelocity))) {
++                // We are collapsed, and they moved enough to allow us to expand.
++                mAnimatedAcceleration = mMaximumAcceleration;
++                if (velocity < 0) {
++                    mAnimatedVelocity = 0;
++                }
++            } else {
++                // We are collapsed, but they didn't move sufficiently to cause
++                // us to retract.  Animate back to the collapsed position.
++                mAnimatedAcceleration = -mMaximumAcceleration;
++                if (velocity > 0) {
++                    mAnimatedVelocity = 0;
++                }
++            }
++        }
++
++        long now = SystemClock.uptimeMillis();
++        mAnimationLastTime = now;
++        mCurrentAnimationTime = now + ANIMATION_FRAME_DURATION;
++        mAnimating = true;
++        removeCallbacks(mSlidingRunnable);
++        postDelayed(mSlidingRunnable, ANIMATION_FRAME_DURATION);
++        stopTracking(notifyScrollListener);
++    }
++
++    
++    private void prepareTracking(int position) {
++        mTracking = true;
++        mVelocityTracker = VelocityTracker.obtain();
++        boolean opening = !mExpanded;
++        if (opening) {
++            mAnimatedAcceleration = mMaximumAcceleration;
++            mAnimatedVelocity = mMaximumMajorVelocity;
++            mAnimationPosition = mBottomOffset +
++                    (mVertical ? getHeight() - mHandleHeight : getWidth() - mHandleWidth);
++            moveHandle((int) mAnimationPosition);
++            mAnimating = true;
++            removeCallbacks(mSlidingRunnable);
++            long now = SystemClock.uptimeMillis();
++            mAnimationLastTime = now;
++            mCurrentAnimationTime = now + ANIMATION_FRAME_DURATION;
++            mAnimating = true;
++        } else {
++            if (mAnimating) {
++                mAnimating = false;
++                removeCallbacks(mSlidingRunnable);
++            }
++            moveHandle(position);
++        }
++    }
++
++    private void moveHandle(int position) {
++        final View handle = mHandle;
++
++        if (mVertical) {
++            if (position == EXPANDED_FULL_OPEN) {
++                handle.offsetTopAndBottom(mTopOffset - handle.getTop());
++                invalidate();
++            } else if (position == COLLAPSED_FULL_CLOSED) {
++                handle.offsetTopAndBottom(mBottomOffset + getBottom() - getTop() -
++                        mHandleHeight - handle.getTop());
++                invalidate();
++            } else {
++                final int top = handle.getTop();
++                int deltaY = position - top;
++                if (position < mTopOffset) {
++                    deltaY = mTopOffset - top;
++                } else if (deltaY > mBottomOffset + getBottom() - getTop() - mHandleHeight - top) {
++                    deltaY = mBottomOffset + getBottom() - getTop() - mHandleHeight - top;
++                }
++                handle.offsetTopAndBottom(deltaY);
++
++                final Rect frame = mFrame;
++                final Rect region = mInvalidate;
++
++                handle.getHitRect(frame);
++                region.set(frame);
++
++                region.union(frame.left, frame.top - deltaY, frame.right, frame.bottom - deltaY);
++                region.union(0, frame.bottom - deltaY, getWidth(),
++                        frame.bottom - deltaY + mContent.getHeight());
++
++                invalidate(region);
++            }
++        } else {
++            if (position == EXPANDED_FULL_OPEN) {
++                handle.offsetLeftAndRight(mTopOffset - handle.getLeft());
++                invalidate();
++            } else if (position == COLLAPSED_FULL_CLOSED) {
++                handle.offsetLeftAndRight(mBottomOffset + getRight() - getLeft() -
++                        mHandleWidth - handle.getLeft());
++                invalidate();
++            } else {
++                final int left = handle.getLeft();
++                int deltaX = position - left;
++                if (position < mTopOffset) {
++                    deltaX = mTopOffset - left;
++                } else if (deltaX > mBottomOffset + getRight() - getLeft() - mHandleWidth - left) {
++                    deltaX = mBottomOffset + getRight() - getLeft() - mHandleWidth - left;
++                }
++                handle.offsetLeftAndRight(deltaX);
++
++                final Rect frame = mFrame;
++                final Rect region = mInvalidate;
++
++                handle.getHitRect(frame);
++                region.set(frame);
++
++                region.union(frame.left - deltaX, frame.top, frame.right - deltaX, frame.bottom);
++                region.union(frame.right - deltaX, 0,
++                        frame.right - deltaX + mContent.getWidth(), getHeight());
++
++                invalidate(region);
++            }
++        }
++    }
++
++    
++    private void prepareContent() {
++        if (mAnimating) {
++            return;
++        }
++
++        // Something changed in the content, we need to honor the layout request
++        // before creating the cached bitmap
++        final View content = mContent;
++        if (content.isLayoutRequested()) {
++            if (mVertical) {
++                final int childHeight = mHandleHeight;
++                int height = getBottom() - getTop() - childHeight - mTopOffset;
++                content.measure(MeasureSpec.makeMeasureSpec(getRight() - getLeft(), MeasureSpec.EXACTLY),
++                        MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
++                content.layout(0, mTopOffset + childHeight, content.getMeasuredWidth(),
++                        mTopOffset + childHeight + content.getMeasuredHeight());
++            } else {
++                final int childWidth = mHandle.getWidth();
++                int width = getRight() - getLeft() - childWidth - mTopOffset;
++                content.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
++                        MeasureSpec.makeMeasureSpec(getBottom() - getTop(), MeasureSpec.EXACTLY));
++                content.layout(childWidth + mTopOffset, 0,
++                        mTopOffset + childWidth + content.getMeasuredWidth(),
++                        content.getMeasuredHeight());
++            }
++        }
++        // Try only once... we should really loop but it's not a big deal
++        // if the draw was cancelled, it will only be temporary anyway
++        content.getViewTreeObserver().dispatchOnPreDraw();
++        if (!content.isHardwareAccelerated()) content.buildDrawingCache();
++
++        content.setVisibility(View.GONE);        
++    }
++
++    private void stopTracking(boolean notifyScrollListener) {
++        mHandle.setPressed(false);
++        mTracking = false;
++
++        if (notifyScrollListener && mOnDrawerScrollListener != null) {
++            mOnDrawerScrollListener.onScrollEnded();
++        }
++
++        if (mVelocityTracker != null) {
++            mVelocityTracker.recycle();
++            mVelocityTracker = null;
++        }
++    }
++
++    private void doAnimation() {
++        if (mAnimating) {
++            incrementAnimation();
++            if (mAnimationPosition >= mBottomOffset + (mVertical ? getHeight() : getWidth()) - 1) {
++                mAnimating = false;
++                closeDrawer();
++            } else if (mAnimationPosition < mTopOffset) {
++                mAnimating = false;
++                openDrawer();
++            } else {
++                moveHandle((int) mAnimationPosition);
++                mCurrentAnimationTime += ANIMATION_FRAME_DURATION;
++                postDelayed(mSlidingRunnable, ANIMATION_FRAME_DURATION);
++            }
++        }
++    }
++
++    private void incrementAnimation() {
++        long now = SystemClock.uptimeMillis();
++        float t = (now - mAnimationLastTime) / 1000.0f;                   // ms -> s
++        final float position = mAnimationPosition;
++        final float v = mAnimatedVelocity;                                // px/s
++        final float a = mAnimatedAcceleration;                            // px/s/s
++        mAnimationPosition = position + (v * t) + (0.5f * a * t * t);     // px
++        mAnimatedVelocity = v + (a * t);                                  // px/s
++        mAnimationLastTime = now;                                         // ms
++    }
++
++    /**
++     * Toggles the drawer open and close. Takes effect immediately.
++     *
++     * @see #open()
++     * @see #close()
++     * @see #animateClose()
++     * @see #animateOpen()
++     * @see #animateToggle()
++     */
++    public void toggle() {
++        if (!mExpanded) {
++            openDrawer();
++        } else {
++            closeDrawer();
++        }
++        invalidate();
++        requestLayout();
++    }
++
++    /**
++     * Toggles the drawer open and close with an animation.
++     *
++     * @see #open()
++     * @see #close()
++     * @see #animateClose()
++     * @see #animateOpen()
++     * @see #toggle()
++     */
++    public void animateToggle() {
++        if (!mExpanded) {
++            animateOpen();
++        } else {
++            animateClose();
++        }
++    }
++
++    /**
++     * Opens the drawer immediately.
++     *
++     * @see #toggle()
++     * @see #close()
++     * @see #animateOpen()
++     */
++    public void open() {
++        openDrawer();
++        invalidate();
++        requestLayout();
++
++        sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED);
++    }
++
++    /**
++     * Closes the drawer immediately.
++     *
++     * @see #toggle()
++     * @see #open()
++     * @see #animateClose()
++     */
++    public void close() {
++        closeDrawer();
++        invalidate();
++        requestLayout();
++    }
++
++    /**
++     * Closes the drawer with an animation.
++     *
++     * @see #close()
++     * @see #open()
++     * @see #animateOpen()
++     * @see #animateToggle()
++     * @see #toggle()
++     */
++    public void animateClose() {
++        prepareContent();
++        final OnDrawerScrollListener scrollListener = mOnDrawerScrollListener;
++        if (scrollListener != null) {
++            scrollListener.onScrollStarted();
++        }
++        animateClose(mVertical ? mHandle.getTop() : mHandle.getLeft(), false);
++
++        if (scrollListener != null) {
++            scrollListener.onScrollEnded();
++        }
++    }
++
++    /**
++     * Opens the drawer with an animation.
++     *
++     * @see #close()
++     * @see #open()
++     * @see #animateClose()
++     * @see #animateToggle()
++     * @see #toggle()
++     */
++    public void animateOpen() {
++        prepareContent();
++        final OnDrawerScrollListener scrollListener = mOnDrawerScrollListener;
++        if (scrollListener != null) {
++            scrollListener.onScrollStarted();
++        }
++        animateOpen(mVertical ? mHandle.getTop() : mHandle.getLeft(), false);
++
++        sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED);
++
++        if (scrollListener != null) {
++            scrollListener.onScrollEnded();
++        }
++    }
++
++    @Override
++    public CharSequence getAccessibilityClassName() {
++        return SlidingDrawer.class.getName();
++    }
++
++    private void closeDrawer() {
++        moveHandle(COLLAPSED_FULL_CLOSED);
++        mContent.setVisibility(View.GONE);
++        mContent.destroyDrawingCache();
++
++        if (!mExpanded) {
++            return;
++        }
++
++        mExpanded = false;
++        if (mOnDrawerCloseListener != null) {
++            mOnDrawerCloseListener.onDrawerClosed();
++        }
++    }
++
++    private void openDrawer() {
++        moveHandle(EXPANDED_FULL_OPEN);
++        mContent.setVisibility(View.VISIBLE);
++
++        if (mExpanded) {
++            return;
++        }
++
++        mExpanded = true;
++
++        if (mOnDrawerOpenListener != null) {
++            mOnDrawerOpenListener.onDrawerOpened();
++        }
++    }
++
++    /**
++     * Sets the listener that receives a notification when the drawer becomes open.
++     *
++     * @param onDrawerOpenListener The listener to be notified when the drawer is opened.
++     */
++    public void setOnDrawerOpenListener(OnDrawerOpenListener onDrawerOpenListener) {
++        mOnDrawerOpenListener = onDrawerOpenListener;
++    }
++
++    /**
++     * Sets the listener that receives a notification when the drawer becomes close.
++     *
++     * @param onDrawerCloseListener The listener to be notified when the drawer is closed.
++     */
++    public void setOnDrawerCloseListener(OnDrawerCloseListener onDrawerCloseListener) {
++        mOnDrawerCloseListener = onDrawerCloseListener;
++    }
++
++    /**
++     * Sets the listener that receives a notification when the drawer starts or ends
++     * a scroll. A fling is considered as a scroll. A fling will also trigger a
++     * drawer opened or drawer closed event.
++     *
++     * @param onDrawerScrollListener The listener to be notified when scrolling
++     *        starts or stops.
++     */
++    public void setOnDrawerScrollListener(OnDrawerScrollListener onDrawerScrollListener) {
++        mOnDrawerScrollListener = onDrawerScrollListener;
++    }
++
++    /**
++     * Returns the handle of the drawer.
++     *
++     * @return The View reprenseting the handle of the drawer, identified by
++     *         the "handle" id in XML.
++     */
++    public View getHandle() {
++        return mHandle;
++    }
++
++    /**
++     * Returns the content of the drawer.
++     *
++     * @return The View reprenseting the content of the drawer, identified by
++     *         the "content" id in XML.
++     */
++    public View getContent() {
++        return mContent;
++    }
++
++    /**
++     * Unlocks the SlidingDrawer so that touch events are processed.
++     *
++     * @see #lock() 
++     */
++    public void unlock() {
++        mLocked = false;
++    }
++
++    /**
++     * Locks the SlidingDrawer so that touch events are ignores.
++     *
++     * @see #unlock()
++     */
++    public void lock() {
++        mLocked = true;
++    }
++
++    /**
++     * Indicates whether the drawer is currently fully opened.
++     *
++     * @return True if the drawer is opened, false otherwise.
++     */
++    public boolean isOpened() {
++        return mExpanded;
++    }
++
++    /**
++     * Indicates whether the drawer is scrolling or flinging.
++     *
++     * @return True if the drawer is scroller or flinging, false otherwise.
++     */
++    public boolean isMoving() {
++        return mTracking || mAnimating;
++    }
++
++    private class DrawerToggler implements OnClickListener {
++        public void onClick(View v) {
++            if (mLocked) {
++                return;
++            }
++            // mAllowSingleTap isn't relevant here; you're *always*
++            // allowed to open/close the drawer by clicking with the
++            // trackball.
++
++            if (mAnimateOnClick) {
++                animateToggle();
++            } else {
++                toggle();
++            }
++        }
++    }
++
++    private final Runnable mSlidingRunnable = new Runnable() {
++        @Override
++        public void run() {
++            doAnimation();
++        }
++    };
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 6ed5371..67a50b4 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -469,6 +469,7 @@ srcs = [
+ 	'android/atl/crypto/OpenSSLRandom.java',
+ 	'android/atl/CairoCanvas.java',
+ 	'android/atl/GskCanvas.java',
++	'android/atl/GtkDrawing.java',
+ 	'android/atl/GVariantBuilderParcel.java',
+ 	'android/atl/GVariantIterParcel.java',
+ 	'android/bluetooth/BluetoothAdapter.java',
+@@ -2474,6 +2475,7 @@ srcs = [
+ 	'android/widget/SimpleCursorAdapter.java',
+ 	'android/widget/SimpleExpandableListAdapter.java',
+ 	'android/widget/ShareActionProvider.java',
++	'android/widget/SlidingDrawer.java',
+ 	'android/widget/Space.java',
+ 	'android/widget/Spinner.java',
+ 	'android/widget/SpinnerAdapter.java',
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 8552d7f..5557d25 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -28,6 +28,8 @@
+ 
+ void AHardwareBuffer_acquire(struct AHardwareBuffer *buffer);
+ void AHardwareBuffer_release(struct AHardwareBuffer *buffer);
++int AHardwareBuffer_lock(struct AHardwareBuffer *buffer, uint64_t usage, int32_t fence, const ARect *rect, void **outVirtualAddress);
++int AHardwareBuffer_unlock(struct AHardwareBuffer *buffer, int32_t *fence);
+ int AHardwareBuffer_allocate(const AHardwareBuffer_Desc *desc, struct AHardwareBuffer **out);
+ 
+ /* The tables below are used by every app thread with a GL context (EGL: any thread), so they go under one lock. */
+@@ -576,6 +578,44 @@ G_DEFINE_TYPE(ATLSurface, atl_surface, G_TYPE_OBJECT)
+ #ifndef EGL_NATIVE_BUFFER_ANDROID
+ #define EGL_NATIVE_BUFFER_ANDROID 0x3140
+ #endif
++
++/* the image of a buffer in the CPU's memory (no render node): a copy of its pixels in a texture of the current context */
++static EGLImage image_of_pixels(EGLDisplay dpy, struct AHardwareBuffer *ahb)
++{
++	EGLContext context = eglGetCurrentContext();
++	void *pixels;
++	if (context == EGL_NO_CONTEXT || (ahb->desc.format != 1 && ahb->desc.format != 2) /* RGBA, RGBX */ ||
++	    AHardwareBuffer_lock(ahb, 3 /* AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN */, -1, NULL, &pixels))
++		return EGL_NO_IMAGE;
++	GLuint texture;
++	GLint bound, row_length, alignment, skip_pixels, skip_rows, unpack_buffer;
++	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
++	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
++	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
++	glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
++	glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
++	glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack_buffer);
++	glGenTextures(1, &texture);
++	glBindTexture(GL_TEXTURE_2D, texture);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++	glPixelStorei(GL_UNPACK_ROW_LENGTH, ahb->strides[0] / 4);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
++	glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ahb->desc.width, ahb->desc.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++	glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
++	glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
++	glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
++	glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
++	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack_buffer);
++	glBindTexture(GL_TEXTURE_2D, bound);
++	AHardwareBuffer_unlock(ahb, NULL);
++	EGLImage image = eglCreateImage(dpy, context, EGL_GL_TEXTURE_2D, (EGLClientBuffer)(uintptr_t)texture, NULL);
++	glDeleteTextures(1, &texture); /* the image keeps the pixels */
++	return image;
++}
++
+ EGLImage bionic_eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib *attrib_list)
+ {
+ 	EGLAttrib attribs[64];
+@@ -583,8 +623,10 @@ EGLImage bionic_eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, E
+ 	bool native = target == EGL_NATIVE_BUFFER_ANDROID;
+ 	if (native) {
+ 		struct AHardwareBuffer *ahb = ahb_from_client_buffer(buffer);
+-		if (!ahb || !ahb->dmabuf)
++		if (!ahb)
+ 			return EGL_NO_IMAGE;
++		if (!ahb->dmabuf)
++			return image_of_pixels(dpy, ahb);
+ 		static const EGLAttrib plane_attribs[3][5] = {
+ 			{EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT},
+ 			{EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT},
+diff --git a/src/libandroid/hardware_buffer.c b/src/libandroid/hardware_buffer.c
+index 2f6ac6c..1c9f8da 100644
+--- a/src/libandroid/hardware_buffer.c
++++ b/src/libandroid/hardware_buffer.c
+@@ -739,3 +739,24 @@ const struct native_handle *AHardwareBuffer_getNativeHandle(const struct AHardwa
+ {
+ 	return buffer ? buffer->native_handle : NULL;
+ }
++
++/* hardware_buffer_jni.cpp: the buffer of an android.hardware.HardwareBuffer, which keeps its reference */
++struct AHardwareBuffer *AHardwareBuffer_fromHardwareBuffer(JNIEnv *env, jobject hardware_buffer)
++{
++	jclass class = (*env)->GetObjectClass(env, hardware_buffer);
++	jfieldID field = (*env)->GetFieldID(env, class, "mNativeObject", "J");
++	(*env)->DeleteLocalRef(env, class);
++	return field ? (struct AHardwareBuffer *)(intptr_t)(*env)->GetLongField(env, hardware_buffer, field) : NULL;
++}
++
++jobject AHardwareBuffer_toHardwareBuffer(JNIEnv *env, struct AHardwareBuffer *buffer)
++{
++	jclass class = (*env)->FindClass(env, "android/hardware/HardwareBuffer");
++	jmethodID constructor = class ? (*env)->GetMethodID(env, class, "<init>", "(J)V") : NULL;
++	if (!constructor || !buffer)
++		return NULL;
++	AHardwareBuffer_acquire(buffer);
++	jobject hardware_buffer = (*env)->NewObject(env, class, constructor, (jlong)(intptr_t)buffer);
++	(*env)->DeleteLocalRef(env, class);
++	return hardware_buffer;
++}
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 414ab87..e1bec95 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -1210,8 +1210,8 @@ XrResult bionic_xrGetInstanceProcAddr(XrInstance instance, const char *name, PFN
+ 	return xr_lazy_call("xrGetInstanceProcAddr", instance, name, func);
+ }
+ 
+-/* VK_ANDROID_external_memory_android_hardware_buffer: ATL has no AHardwareBuffer (AHardwareBuffer_allocate()
+- * fails, unsupported_ndk.c), so a buffer given here can only be invalid */
++/* VK_ANDROID_external_memory_android_hardware_buffer is not offered (vulkan_swapchain.c), but AOSP's libvulkan
++ * exports its functions */
+ VkResult bionic_vkGetAndroidHardwareBufferPropertiesANDROID(VkDevice device, const struct AHardwareBuffer *buffer,
+                                                             VkAndroidHardwareBufferPropertiesANDROID *pProperties)
+ {
+diff --git a/src/libandroid/unsupported_ndk.c b/src/libandroid/unsupported_ndk.c
+index 80b3076..5489755 100644
+--- a/src/libandroid/unsupported_ndk.c
++++ b/src/libandroid/unsupported_ndk.c
+@@ -41,9 +41,6 @@ int AHardwareBuffer_readFromParcel(const void *parcel, void **outBuffer)
+ 	return STATUS_INVALID_OPERATION;
+ }
+ int AHardwareBuffer_writeToParcel(const void *buffer, void *parcel) { return STATUS_BAD_VALUE; }
+-/* hardware_buffer_jni.cpp: an android.hardware.HardwareBuffer in ATL never holds a native buffer */
+-void *AHardwareBuffer_fromHardwareBuffer(JNIEnv *env, jobject hardwareBufferObj) { return NULL; }
+-jobject AHardwareBuffer_toHardwareBuffer(JNIEnv *env, void *hardwareBuffer) { return NULL; }
+ 
+ /* display_luts.cpp: ADisplayLuts(Entry) are plain data, refcounted like the AOSP RefBase objects */
+ #define ADISPLAYLUTS_ONE_DIMENSION 1
+diff --git a/src/libandroid/vulkan_swapchain.c b/src/libandroid/vulkan_swapchain.c
+index 068e385..bd652d7 100644
+--- a/src/libandroid/vulkan_swapchain.c
++++ b/src/libandroid/vulkan_swapchain.c
+@@ -246,6 +246,36 @@ static const char *const sync_extensions[] = {
+ 	"VK_KHR_external_semaphore", "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence", "VK_KHR_external_fence_fd",
+ };
+ 
++/* Mesa's lavapipe announces VK_ANDROID_external_memory_android_hardware_buffer on every system, without the functions
++ * that belong to it. An app that finds it calls them (Flutter for each web view, video or camera picture), and one
++ * that does not uses OpenGL ES, where ATL's hardware buffers work (egl.c). */
++static VkResult atl_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pdev, const char *layer, uint32_t *count, VkExtensionProperties *properties)
++{
++	uint32_t all_count = 0;
++	VkResult ret = vkEnumerateDeviceExtensionProperties(pdev, layer, &all_count, NULL);
++	if (ret != VK_SUCCESS)
++		return ret;
++	VkExtensionProperties *all = g_new(VkExtensionProperties, all_count);
++	ret = vkEnumerateDeviceExtensionProperties(pdev, layer, &all_count, all);
++	if (ret != VK_SUCCESS) {
++		g_free(all);
++		return ret;
++	}
++	uint32_t kept = 0;
++	for (uint32_t i = 0; i < all_count; i++) {
++		if (!strcmp(all[i].extensionName, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME))
++			continue;
++		if (properties && kept < *count)
++			properties[kept] = all[i];
++		kept++;
++	}
++	g_free(all);
++	if (properties && kept > *count)
++		return VK_INCOMPLETE;
++	*count = kept;
++	return VK_SUCCESS;
++}
++
+ static VkResult atl_vkCreateDevice(VkPhysicalDevice pdev, const VkDeviceCreateInfo *create_info, const VkAllocationCallbacks *allocator, VkDevice *device)
+ {
+ 	uint32_t available_count = 0;
+@@ -670,6 +700,7 @@ PFN_vkVoidFunction atl_vk_remote_proc(VkInstance instance, const char *name)
+ 	if (!instance || !vkGetInstanceProcAddr(instance, name))
+ 		return NULL;
+ 	PROC(vkCreateDevice)
++	PROC(vkEnumerateDeviceExtensionProperties)
+ 	PROC(vkGetPhysicalDeviceSurfaceSupportKHR)
+ 	PROC(vkGetPhysicalDeviceSurfaceCapabilities2KHR)
+ 	PROC(vkGetPhysicalDeviceSurfaceFormatsKHR)
+@@ -684,6 +715,7 @@ PFN_vkVoidFunction atl_vk_remote_proc(VkInstance instance, const char *name)
+ #define EXPORT(ret, fn, params, args) \
+ 	ret bionic_##fn params { return atl_##fn args; }
+ EXPORT(VkResult, vkCreateDevice, (VkPhysicalDevice p, const VkDeviceCreateInfo *c, const VkAllocationCallbacks *a, VkDevice *d), (p, c, a, d))
++EXPORT(VkResult, vkEnumerateDeviceExtensionProperties, (VkPhysicalDevice p, const char *l, uint32_t *n, VkExtensionProperties *e), (p, l, n, e))
+ EXPORT(void, vkDestroyDevice, (VkDevice d, const VkAllocationCallbacks *a), (d, a))
+ EXPORT(PFN_vkVoidFunction, vkGetDeviceProcAddr, (VkDevice d, const char *n), (d, n))
+ EXPORT(VkResult, vkGetPhysicalDeviceSurfaceSupportKHR, (VkPhysicalDevice p, uint32_t q, VkSurfaceKHR s, VkBool32 *r), (p, q, s, r))

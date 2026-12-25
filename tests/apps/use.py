@@ -351,17 +351,18 @@ def use(app, shots, downloads, look):
 
 
 def engine_log(path):
-    """What the engine and the app said about problems, their last words, and what the
-    main thread did if it was still running (use() asks for that)."""
+    """What the engine and the app said about problems, their last words, and what the main thread and
+    those that draw did if the app was still running (use() asks for that)."""
     text = path.read_text(errors="replace") if path.exists() else ""
     text, _, threads = text.partition("reacting to signal 3")
     lines = [line for line in text.splitlines() if "packed reloc" not in line]
     problem = r"bionic_linker|Exception|Error|FATAL|[Ff]atal|SIG[A-Z]|Caused|^\s+at |#\d\d pc "
-    _, main, stack = threads.partition('"main"')
+    stacks = re.split(r'^.*?(?="[^"]+" (?:daemon )?prio=)', threads, flags=re.MULTILINE)
+    wanted = [stack for name in ("main", "SDL", "GL", "Thread-") for stack in stacks if stack.startswith(f'"{name}')]
     problems = [line for line in lines if re.search(problem, line)]
     if len(problems) > 100:                             # the first one is often the cause of all the others
         problems = problems[:50] + ["…"] + problems[-50:]
-    chosen = problems + ["…"] + lines[-15:] + (main + stack).splitlines()[:40]
+    chosen = problems + ["…"] + lines[-15:] + [line for stack in wanted[:6] for line in stack.splitlines()[:40]]
     return [f"LOG {line[:600]}" for line in chosen]
 
 
