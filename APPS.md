@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 116 of 118 on x86 and 114 of 115 on ARM.
+Working now: 117 of 118 on x86 and 114 of 115 on ARM.
 
 ## Tools
 
@@ -181,4 +181,4 @@ Working now: 116 of 118 on x86 and 114 of 115 on ARM.
 | Exfilac | 1.1.4 | works | works |
 | Grocy | 3.8.3 | works | works |
 | IsMyWebsiteUp | 0.1.1 | works | works |
-| SyncUp | 1.1.19 | **fails**: “Goroutines” did not appear | works |
+| SyncUp | 1.1.19 | works | works |

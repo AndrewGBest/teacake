@@ -124,27 +124,27 @@ In APK Starter with Teacake's fixes, on Linux 5.19 or newer, every app has an
 area of its own that the Linux kernel guards (Landlock and seccomp):
 
 - It cannot read the data of other apps, or your home folder.
-- Pictures, Videos, Music and Documents are open to it (read only), and
-  Downloads, only if its manifest names Android's permission for them. An app
-  without it gets a folder of its own in Downloads. What an app saves in Music,
-  Pictures, Movies or Documents goes to that folder too, so apps never change
-  your files there.
+- Your files are closed to it until you allow them. An app that wants them asks,
+  as on Android, and APK Starter shows the question, so the app cannot answer it
+  itself. After a yes it can read Pictures, Videos, Music and Documents and use
+  Downloads. Without it, it has a folder of its own in Downloads. What an app
+  saves in Music, Pictures, Movies or Documents goes to that folder too, so apps
+  never change your files there.
 - An app that asks for the calendar or the contacts gets a calendar and a contact
   list of its own, empty at first. It sees neither those of your desktop nor
   those of other apps, and other apps do not see what it saves there.
 - It is offline unless its manifest asks for the internet.
+- It cannot start programs outside of its area. The desktop offers that to
+  Flatpak apps; APK Starter keeps it from the Android apps by looking at every
+  connection that they make (from Linux 7.1 on, the kernel does that itself).
 - For the webcam and the location the desktop asks you first, for the
   microphone the app's window does, when the app wants to record.
 
 What this does not do yet:
 
-- Android asks you when an app wants a permission. Here, what the manifest names
-  is granted, except for the three above; you can switch permissions off for
-  each app in APK Starter's window.
-- Before Linux 7.1, an app that is made to break out still has a way: it can ask
-  the desktop to start another program in APK Starter's Flatpak, which can read
-  the data of the other Android apps there. From Linux 7.1 on, that
-  way is closed too (tried on Linux 7.3).
+- Bluetooth, notifications and, on computers with a modem, text messages are
+  granted when the manifest names them. You can switch them off for each app in
+  APK Starter's window.
 - On X11, any program can watch the keyboard. Wayland does not have this fault.
 - The question for the microphone does not stop an app that is made to break
   out: it can reach the desktop's sound server directly.

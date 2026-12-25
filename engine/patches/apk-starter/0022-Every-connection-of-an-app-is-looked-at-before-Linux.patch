@@ -1,0 +1,699 @@
+From 28ba7977d134f4a3d679c78e0ffcc6f198771d79 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 11:04:30 +0000
+Subject: [PATCH] Every connection of an app is looked at before Linux 7.1, a
+ bus filter that works behind every Flatpak
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ build-aux/xdg-dbus-proxy-serials.patch | 223 +++++++++++++++++++++++++
+ io.github.Jimbambuli.ApkStarter.yml    |  11 +-
+ src/apk_starter/confine.py             |  64 ++++---
+ src/apk_starter/guard.py               | 165 ++++++++++++++++++
+ tests/test_confine.py                  |  94 ++++++++++-
+ 5 files changed, 530 insertions(+), 27 deletions(-)
+ create mode 100644 build-aux/xdg-dbus-proxy-serials.patch
+ create mode 100644 src/apk_starter/guard.py
+
+diff --git a/build-aux/xdg-dbus-proxy-serials.patch b/build-aux/xdg-dbus-proxy-serials.patch
+new file mode 100644
+index 0000000..75e23b3
+--- /dev/null
++++ b/build-aux/xdg-dbus-proxy-serials.patch
+@@ -0,0 +1,223 @@
++--- a/flatpak-proxy.c
+++++ b/flatpak-proxy.c
++@@ -125,19 +125,17 @@
++  * This means we trust the bus to do message format validation, etc.
++  * (because we don't parse the body).
++  *
++- * Serial numbers larger than MAX_CLIENT_SERIAL reserved for messages created by the
++- * proxy itself (fake messages). This limits the possible values of serials
++- * available to the client to the value of MAX_CLIENT_SERIAL. Versions
++- * older than 0.1.6 required monotonically increasing serials instead. This
++- * mechanism was dropped since it caused regular issues with multiple D-Bus
++- * clients.
+++ * All messages to the bus are numbered anew, in one rising sequence for the
+++ * client's messages and those created by the proxy itself (fake messages),
+++ * and replies get the client's own number back. So the bus side may be another
+++ * xdg-dbus-proxy of any version: those before 0.1.6 only take rising serials,
+++ * later ones none of the last 65536.
++  *
++  * In order to track the ownership of the allowed names we hijack the
++  * connection after the initial Hello message, sending AddMatch,
++  * ListNames and GetNameOwner messages to get a proper view of who
++  * owns the names atm. Then we listen to NameOwnerChanged events for
++- * further updates. This causes some serials abow MAX_CLIENT_SERIAL to be
++- * used for "fake messages".
+++ * further updates.
++  *
++  * After that the filter is strictly passive, in that we never
++  * construct our own requests. For each message received from the
++@@ -193,9 +191,6 @@
++ #define AUTH_LINE_SENTINEL "\r\n"
++ #define AUTH_BEGIN "BEGIN"
++ 
++-// Use a relatively hight number since there are not a lot of fake requests we need to do
++-#define MAX_CLIENT_SERIAL (G_MAXUINT32 - 65536)
++-
++ typedef enum {
++   /* The client has not sent BEGIN yet */
++   AUTH_WAITING_FOR_BEGIN,
++@@ -251,6 +246,7 @@
++   const char *sender;
++   const char *signature;
++   guint32     reply_serial;
+++  guint32     reply_serial_pos;
++   guint32     unix_fds;
++ } Header;
++ 
++@@ -392,7 +388,11 @@
++ 
++   /* Filtering data: */
++   guint32     hello_serial;
++-  guint32     last_fake_serial;
+++  /* The number of the last message to the bus */
+++  guint32     last_serial;
+++  /* (element-type guint guint)
+++   * Map from these numbers to the client's own, for the replies */
+++  GHashTable *client_serials;
++   GHashTable *rewrite_reply;
++   GHashTable *get_owner_reply;
++ 
++@@ -504,6 +504,7 @@
++   g_byte_array_free (client->auth_buffer, TRUE);
++   g_hash_table_destroy (client->rewrite_reply);
++   g_hash_table_destroy (client->get_owner_reply);
+++  g_hash_table_destroy (client->client_serials);
++   g_hash_table_destroy (client->unique_id_policy);
++   g_hash_table_destroy (client->unique_id_owned_names);
++   g_hash_table_destroy (client->expected_replies_from_bus);
++@@ -539,7 +540,7 @@
++   init_side (client, &client->client_side);
++   init_side (client, &client->bus_side);
++ 
++-  client->last_fake_serial = MAX_CLIENT_SERIAL;
+++  client->client_serials = g_hash_table_new (g_direct_hash, g_direct_equal);
++   client->auth_buffer = g_byte_array_new ();
++   client->rewrite_reply = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_object_unref);
++   client->get_owner_reply = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
++@@ -1259,6 +1260,15 @@
++   side->buffers = g_list_append (side->buffers, buffer);
++ }
++ 
+++static void
+++write_uint32 (Header *header, guint8 *ptr, guint32 val)
+++{
+++  if (header->big_endian)
+++    *(guint32 *) ptr = GUINT32_TO_BE (val);
+++  else
+++    *(guint32 *) ptr = GUINT32_TO_LE (val);
+++}
+++
++ static guint32
++ read_uint32 (Header *header, guint8 *ptr)
++ {
++@@ -1625,6 +1635,7 @@
++ 
++           has_reply_serial = TRUE;
++           header->reply_serial = read_uint32 (header, &buffer->data[offset]);
+++          header->reply_serial_pos = offset;
++           offset += 4;
++           break;
++ 
++@@ -2527,14 +2538,13 @@
++ {
++   Buffer *buffer;
++ 
++-  client->last_fake_serial++;
++-  g_assert (client->last_fake_serial > MAX_CLIENT_SERIAL);
++-  g_dbus_message_set_serial (message, client->last_fake_serial);
+++  client->last_serial++;
+++  g_dbus_message_set_serial (message, client->last_serial);
++   buffer = message_to_buffer (message);
++   g_object_unref (message);
++ 
++   queue_outgoing_buffer (&client->bus_side, buffer);
++-  queue_expected_reply_from_bus (client, client->last_fake_serial, reply_type);
+++  queue_expected_reply_from_bus (client, client->last_serial, reply_type);
++ }
++ 
++ /* After the first Hello message we need to synthesize a bunch of messages to synchronize the
++@@ -2580,7 +2590,7 @@
++       queue_fake_message (client, message, EXPECTED_REPLY_FILTER);
++ 
++       if (client->proxy->log_messages)
++-        g_print ("C%d: -> org.freedesktop.DBus fake %sAddMatch for %s\n", client->last_fake_serial, name_needs_subtree ? "wildcarded " : "", name);
+++        g_print ("C%d: -> org.freedesktop.DBus fake %sAddMatch for %s\n", client->last_serial, name_needs_subtree ? "wildcarded " : "", name);
++ 
++       if (!name_needs_subtree)
++         {
++@@ -2588,10 +2598,10 @@
++           message = g_dbus_message_new_method_call ("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "GetNameOwner");
++           g_dbus_message_set_body (message, g_variant_new ("(s)", name));
++           queue_fake_message (client, message, EXPECTED_REPLY_FAKE_GET_NAME_OWNER);
++-          g_hash_table_replace (client->get_owner_reply, GINT_TO_POINTER (client->last_fake_serial), g_strdup (name));
+++          g_hash_table_replace (client->get_owner_reply, GINT_TO_POINTER (client->last_serial), g_strdup (name));
++ 
++           if (client->proxy->log_messages)
++-            g_print ("C%d: -> org.freedesktop.DBus fake GetNameOwner for %s\n", client->last_fake_serial, name);
+++            g_print ("C%d: -> org.freedesktop.DBus fake GetNameOwner for %s\n", client->last_serial, name);
++         }
++       else
++         has_wildcards = TRUE; /* Send ListNames below */
++@@ -2609,7 +2619,7 @@
++       queue_fake_message (client, message, EXPECTED_REPLY_FAKE_LIST_NAMES);
++ 
++       if (client->proxy->log_messages)
++-        g_print ("C%d: -> org.freedesktop.DBus fake ListNames\n", client->last_fake_serial);
+++        g_print ("C%d: -> org.freedesktop.DBus fake ListNames\n", client->last_serial);
++ 
++       /* Stop reading from the client, to avoid incoming messages fighting with the ListNames roundtrip.
++          We will start it again once we have handled the ListNames reply */
++@@ -2651,10 +2661,10 @@
++           GDBusMessage *message = g_dbus_message_new_method_call ("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "GetNameOwner");
++           g_dbus_message_set_body (message, g_variant_new ("(s)", name));
++           queue_fake_message (client, message, EXPECTED_REPLY_FAKE_GET_NAME_OWNER);
++-          g_hash_table_replace (client->get_owner_reply, GINT_TO_POINTER (client->last_fake_serial), g_strdup (name));
+++          g_hash_table_replace (client->get_owner_reply, GINT_TO_POINTER (client->last_serial), g_strdup (name));
++ 
++           if (client->proxy->log_messages)
++-            g_print ("C%d: -> org.freedesktop.DBus fake GetNameOwner for %s\n", client->last_fake_serial, name);
+++            g_print ("C%d: -> org.freedesktop.DBus fake GetNameOwner for %s\n", client->last_serial, name);
++         }
++     }
++ }
++@@ -2691,13 +2701,11 @@
++       if (!update_socket_messages (&client->client_side, buffer, header))
++         return;
++ 
++-      if (header->serial > MAX_CLIENT_SERIAL)
++-        {
++-          g_warning ("Invalid client serial: Exceeds maximum value of %u", MAX_CLIENT_SERIAL);
++-          side_closed (&client->client_side);
++-          buffer_unref (buffer);
++-          return;
++-        }
+++      client->last_serial++;
+++      if (client_message_generates_reply (header))
+++        g_hash_table_insert (client->client_serials, GUINT_TO_POINTER (client->last_serial), GUINT_TO_POINTER (header->serial));
+++      header->serial = client->last_serial;
+++      write_uint32 (header, &buffer->data[8], header->serial);
++ 
++       if (client->proxy->log_messages)
++         print_outgoing_header (header);
++@@ -2830,8 +2838,6 @@
++   if (buffer)
++     queue_outgoing_buffer (&client->bus_side, buffer);
++ 
++-  if (buffer != NULL && expecting_reply == EXPECTED_REPLY_HELLO)
++-    queue_initial_name_ops (client);
++ }
++ 
++ /*
++@@ -2871,6 +2877,14 @@
++ 
++       if (is_reply (header))
++         {
+++          gpointer client_serial = g_hash_table_lookup (client->client_serials, GUINT_TO_POINTER (header->reply_serial));
+++
+++          if (client_serial != NULL)
+++            {
+++              write_uint32 (header, &buffer->data[header->reply_serial_pos], GPOINTER_TO_UINT (client_serial));
+++              g_hash_table_remove (client->client_serials, GUINT_TO_POINTER (header->reply_serial));
+++            }
+++
++           /* If the client previously made a method call out to the bus
++            * with serial number n, we allow one reply to come from
++            * the bus "in reply to: n" back to the client.
++@@ -2896,6 +2910,9 @@
++                 {
++                   g_autofree char *my_id = get_arg0_string (buffer);
++                   flatpak_proxy_client_update_unique_id_policy (client, my_id, FLATPAK_POLICY_TALK);
+++                  /* Only now, as any client waits for this reply: versions before 0.1.6
+++                   * mix up the replies to what comes while they set up their names */
+++                  queue_initial_name_ops (client);
++                 }
++               /* ... else it's an ERROR or something. Either way, pass it
++                * through to the client unedited. */
++@@ -2911,6 +2928,7 @@
++                 g_print ("*REWRITTEN*\n");
++ 
++               g_dbus_message_set_serial (rewritten, header->serial);
+++              g_dbus_message_set_reply_serial (rewritten, GPOINTER_TO_UINT (client_serial));
++               g_clear_pointer (&buffer, buffer_unref);
++               buffer = message_to_buffer (rewritten);
++ 
+diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
+index 9e789a5..3b8a709 100644
+--- a/io.github.Jimbambuli.ApkStarter.yml
++++ b/io.github.Jimbambuli.ApkStarter.yml
+@@ -347,9 +347,8 @@ modules:
+         commit: 28d3e5486465e018d6e6e8ac7e5d5755753dd71b
+         dest: atl-src
+ 
+-  # The filter of an app's session bus (confine.py). It gives its own messages the last 65536 serial numbers, and closes
+-  # the connection of a client that uses them. Flatpak's proxy stands in front of it and does the same, so this copy
+-  # takes the 65536 before them.
++  # The filter of an app's session bus (confine.py). Flatpak's own proxy stands in front of it, of the version that the
++  # system has, and that one only takes certain serial numbers from its client: the patch makes them fit for all.
+   - name: xdg-dbus-proxy
+     buildsystem: meson
+     config-opts:
+@@ -362,10 +361,8 @@ modules:
+       - type: archive
+         url: https://github.com/flatpak/xdg-dbus-proxy/releases/download/0.1.9/xdg-dbus-proxy-0.1.9.tar.xz
+         sha256: 5450dda586ec3bb3ca709d311e845487883faa3b09cf562608d7e84f4311dced
+-      - type: shell
+-        commands:
+-          - sed -i 's/G_MAXUINT32 - 65536/G_MAXUINT32 - 131072/' flatpak-proxy.c
+-          - grep -q 'G_MAXUINT32 - 131072' flatpak-proxy.c
++      - type: patch
++        path: build-aux/xdg-dbus-proxy-serials.patch
+ 
+   - name: apk-starter
+     buildsystem: simple
+diff --git a/src/apk_starter/confine.py b/src/apk_starter/confine.py
+index 12aee38..138054d 100644
+--- a/src/apk_starter/confine.py
++++ b/src/apk_starter/confine.py
+@@ -15,9 +15,10 @@ An app can use:
+ 
+ Install, uninstall and starting another app go over a socket to the Starter, which stays outside (isolation.py).
+ 
+-From Linux 7.1 on Landlock also guards sockets. There the app reaches the session bus through a filter (as in isolation.py)
+-that leaves out org.freedesktop.portal.Flatpak, which would start a process outside of all this; WebKit's processes are
+-started by the Starter (webproc.py). On an older kernel a program made to break out can use it.
++The app reaches the session bus through a filter (as in isolation.py) that leaves out org.freedesktop.portal.Flatpak,
++which would start a process outside of all this; WebKit's processes are started by the Starter (webproc.py). From Linux
++7.1 on Landlock also guards sockets, before that the Starter looks at every connection (guard.py), so that there is no way
++around the filter.
+ 
+ What it does not close: what a display server or sound server lets every program do."""
+ import configparser
+@@ -36,7 +37,7 @@ import threading
+ from collections.abc import Callable, Iterable, Mapping
+ from pathlib import Path
+ 
+-from . import androidroot, isolation, shaders, webproc
++from . import androidroot, guard, isolation, shaders, webproc
+ from .apkinfo import ApkInfo
+ from .paths import Paths
+ 
+@@ -114,14 +115,26 @@ def _ruleset(rules: list[tuple[Path, int]], sockets: bool = False) -> int:
+     return ruleset
+ 
+ 
+-def _filter(internet: bool) -> bytes:
+-    """seccomp-bpf: no sockets of the internet protocols (Android's kernel answers EACCES as well)."""
++def _program(code: bytes) -> tuple[ctypes.Array, ctypes.Array]:
++    """The instructions, and the struct sock_fprog that points to them."""
++    buffer = ctypes.create_string_buffer(code, len(code))
++    return buffer, ctypes.create_string_buffer(struct.pack("HP", len(code) // 8, ctypes.addressof(buffer)))
++
++
++def _filter(internet: bool, guarded: bool = False) -> bytes:
++    """seccomp-bpf: no sockets of the internet protocols (Android's kernel answers EACCES as well). `guarded`: connect()
++    goes to the Starter (guard.py), which must be able to look into the process, so that stays allowed."""
+     arch, sys_socket = ARCH[platform.machine()]
+     load, equal, answer = 0x20, 0x15, 0x06                      # BPF_LD|W|ABS, BPF_JMP|JEQ|K, BPF_RET|K
+     allow, refuse = 0x7FFF0000, 0x00050000                      # SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO
+     program = [(load, 0, 0, 4), (equal, 1, 0, arch), (answer, 0, 0, refuse | errno.ENOSYS),
+                (load, 0, 0, 0), (0x35, 0, 1, 0x40000000), (answer, 0, 0, refuse | errno.ENOSYS),    # JGE: x32's calls
+                (equal, 0, 1, IO_URING_SETUP), (answer, 0, 0, refuse | errno.ENOSYS)]
++    if guarded:
++        machine = platform.machine()
++        program += [(equal, 0, 1, guard.CONNECT[machine]), (answer, 0, 0, guard.USER_NOTIF),
++                    (equal, 0, 4, guard.PRCTL[machine]), (load, 0, 0, 16), (equal, 0, 1, guard.PR_SET_DUMPABLE),
++                    (answer, 0, 0, refuse), (load, 0, 0, 0)]
+     if not internet:
+         program += [(equal, 0, 4, sys_socket), (load, 0, 0, 16), (equal, 1, 0, socket.AF_INET),
+                     (equal, 0, 1, socket.AF_INET6), (answer, 0, 0, refuse | errno.EACCES)]
+@@ -162,6 +175,7 @@ class Confined(isolation.Sandbox):
+         self.saved: Path | None = None          # the app's folder in Downloads
+         self.apply: Callable[[], None] | None = None
+         self._asking = threading.Lock()
++        self._guard: guard.Guard | None = None
+ 
+     def open(self) -> None:
+         self.sockets.mkdir(parents=True, exist_ok=True)
+@@ -177,9 +191,10 @@ class Confined(isolation.Sandbox):
+             shutil.rmtree(cache, ignore_errors=True)
+         isolation._link(cache, shared)
+         shaders.copy_to(self.paths, self.graphics, self.home / "cache")
+-        if landlock_version() >= SOCKETS:
+-            self._start_proxy()
++        self._start_proxy()
+         self._start_relay()
++        if self._proxy is not None and landlock_version() < SOCKETS:
++            self._guard = guard.Guard([self._real_bus()], self.sockets, (self.bus, self.relay))
+         self.apply = self._prepare(self._rules())
+ 
+     def renew(self, denied: Iterable[str]) -> None:
+@@ -228,6 +243,9 @@ class Confined(isolation.Sandbox):
+             for fd in (*exposed[0], *exposed[1]):
+                 os.close(fd)
+ 
++    def _real_bus(self) -> Path:
++        return Path(self.env["DBUS_SESSION_BUS_ADDRESS"].partition("path=")[2].partition(",")[0])
++
+     def _user_dirs(self) -> dict[str, Path]:
+         home = Path(self.env.get("HOME", "/"))
+         return isolation.user_dirs(Path(self.env.get("XDG_CONFIG_HOME") or home / ".config"), home)
+@@ -251,10 +269,9 @@ class Confined(isolation.Sandbox):
+         # GLib and GTK read what the Flatpak may do; without it GLib says that there is no network
+         ro.append(Path("/.flatpak-info"))
+         rules += [(p, READ) for p in [*ro, code, *self.files]] + [(p, ALL) for p in rw]
+-        if self._proxy is not None:
+-            real = Path(self.env["DBUS_SESSION_BUS_ADDRESS"].partition("path=")[2].partition(",")[0])
++        if self._proxy is not None and self._guard is None:
+             rules += [(p, CONNECT) for p in (self.bus, self.relay, Path("/tmp/.X11-unix"),
+-                                             *_sockets((Path("/run"), Path(self.env.get("XDG_RUNTIME_DIR", "/run"))), (real,)))]
++                                             *_sockets((Path("/run"), Path(self.env.get("XDG_RUNTIME_DIR", "/run"))), (self._real_bus(),)))]
+         for name, folder in self._user_dirs().items():
+             if name not in MEDIA or not folder.is_dir():
+                 continue
+@@ -272,18 +289,24 @@ class Confined(isolation.Sandbox):
+ 
+     def _prepare(self, rules: list[tuple[Path, int]]) -> Callable[[], None]:
+         """Everything is made here: between fork() and exec() only the three calls remain."""
+-        ruleset = _ruleset(rules, self._proxy is not None)
++        ruleset = _ruleset(rules, self._proxy is not None and self._guard is None)
+         self._ruleset_fd = ruleset
+-        code = _filter(has(self.info, (), ("INTERNET",)))
+-        buffer = ctypes.create_string_buffer(code, len(code))
+-        program = ctypes.create_string_buffer(struct.pack("HP", len(code) // 8, ctypes.addressof(buffer)))
+-        prctl, syscall, zero = _libc.prctl, _libc.syscall, ctypes.c_ulong(0)
++        internet = has(self.info, (), ("INTERNET",))
++        buffer, program = _program(_filter(internet))
++        guarded, guarded_program = _program(_filter(internet, True))
++        prctl, syscall, zero, watch = _libc.prctl, _libc.syscall, ctypes.c_ulong(0), self._guard
++        seccomp, flags = guard.SECCOMP[platform.machine()], ctypes.c_ulong(guard.NEW_LISTENER | guard.WAIT_KILLABLE)
+ 
+         def apply() -> None:
+-            keep = buffer                                       # `program` points into it
++            keep = buffer, guarded                              # the programs point into them
+             if (prctl(PR_SET_NO_NEW_PRIVS, ctypes.c_ulong(1), zero, zero, zero)
+-                    or syscall(RESTRICT_SELF, ruleset, 0)
+-                    or prctl(PR_SET_SECCOMP, ctypes.c_ulong(2), program, zero, zero)):
++                    or syscall(RESTRICT_SELF, ruleset, 0)):
++                raise OSError(ctypes.get_errno(), "the app cannot be confined")
++            listener = -1 if watch is None else syscall(seccomp, guard.SET_MODE_FILTER, flags, guarded_program)
++            if listener >= 0:
++                watch.hand_over(listener)
++            # without a guard, or where a container around the Flatpak has one already: there can only be one
++            elif prctl(PR_SET_SECCOMP, ctypes.c_ulong(2), program, zero, zero):
+                 raise OSError(ctypes.get_errno(), "the app cannot be confined")
+             del keep
+         return apply
+@@ -299,6 +322,9 @@ class Confined(isolation.Sandbox):
+ 
+     def close(self) -> None:
+         super().close()
++        if self._guard is not None:
++            self._guard.close()
++            self._guard = None
+         if self.apply is not None:
+             os.close(self._ruleset_fd)
+             self.apply = None
+diff --git a/src/apk_starter/guard.py b/src/apk_starter/guard.py
+new file mode 100644
+index 0000000..6a1e8a1
+--- /dev/null
++++ b/src/apk_starter/guard.py
+@@ -0,0 +1,165 @@
++"""Before Linux 7.1 Landlock lets a process connect to any socket it can name, also to the Flatpak's own session bus,
++where org.freedesktop.portal.Flatpak starts programs outside of the app's area (confine.py). So there the kernel hands
++each connect() of the app to the Starter (seccomp's user notification), which makes the connection itself, on the app's
++socket, or refuses it. The app cannot exchange the address after the check, since the Starter works with its own copy.
++
++A connection takes some 0.1 ms longer; nothing else gets slower. For the other side the Starter is the one that connects
++(SO_PEERCRED): the same user, the same Flatpak, another process ID."""
++import array
++import ctypes
++import errno
++import os
++import re
++import select
++import socket
++import stat
++import struct
++import threading
++from collections.abc import Iterable
++from pathlib import Path
++
++# linux/seccomp.h
++SECCOMP = {"x86_64": 317, "aarch64": 277}                           # the system call
++CONNECT = {"x86_64": 42, "aarch64": 203}
++PRCTL = {"x86_64": 157, "aarch64": 167}
++PR_SET_DUMPABLE = 4
++SET_MODE_FILTER, NEW_LISTENER, WAIT_KILLABLE = 1, 1 << 3, 1 << 5    # the last one from Linux 5.19 on
++USER_NOTIF = 0x7FC00000                                             # SECCOMP_RET_USER_NOTIF
++RECV, SEND, ID_VALID = 0xC0502100, 0xC0182101, 0x40082102           # SECCOMP_IOCTL_NOTIF_...
++REQUEST, REPLY = "=QIIiIQ6Q", "=QqiI"                               # struct seccomp_notif, seccomp_notif_resp
++PIDFD_OPEN, PIDFD_GETFD = 434, 438
++ADDRESS_MAX = 128                                                   # sizeof(struct sockaddr_storage)
++X11 = b"/tmp/.X11-unix/X"
++
++_libc = ctypes.CDLL(None, use_errno=True)
++
++
++def _call(result: int) -> int:
++    if result < 0:
++        error = ctypes.get_errno()
++        raise OSError(error, os.strerror(error))
++    return result
++
++
++class Guard:
++    """`closed`: the sockets the app must not reach. `private`: a folder with sockets of which it may use `own` only."""
++
++    def __init__(self, closed: Iterable[Path], private: Path, own: Iterable[Path]):
++        self.closed = {(s.st_dev, s.st_ino) for s in (os.stat(p) for p in closed if p.exists())}
++        self.private, self.own = private.resolve(), {private.resolve() / p.name for p in own}
++        self._ours, self.childs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
++        threading.Thread(target=self._listeners, daemon=True).start()
++
++    def close(self) -> None:
++        self.childs.close()
++        self._ours.shutdown(socket.SHUT_RDWR)
++
++    def hand_over(self, listener: int) -> None:
++        """In the app's process, before exec()."""
++        self.childs.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", listener))])
++
++    def _listeners(self) -> None:
++        with self._ours:
++            while True:                                             # one for each start of the app (run.EXIT_RESTART)
++                fds = array.array("i")
++                data, extra, _flags, _from = self._ours.recvmsg(1, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
++                if not data:
++                    return
++                for _level, _type, content in extra:
++                    fds.frombytes(content)
++                for fd in fds:
++                    threading.Thread(target=self._watch, args=(fd,), daemon=True).start()
++
++    def _watch(self, listener: int) -> None:
++        poll = select.poll()
++        poll.register(listener, select.POLLIN)
++        try:
++            while True:
++                if not poll.poll()[0][1] & select.POLLIN:
++                    return                                          # the last process with the filter has ended
++                request = ctypes.create_string_buffer(struct.calcsize(REQUEST))
++                if _libc.ioctl(listener, ctypes.c_ulong(RECV), request) < 0:
++                    continue                                        # it has ended meanwhile
++                own = os.dup(listener)
++                # connect() may take minutes
++                threading.Thread(target=self._answer, args=(own, struct.unpack(REQUEST, request.raw)), daemon=True).start()
++        finally:
++            os.close(listener)
++
++    def _answer(self, listener: int, request: tuple) -> None:
++        number, tid = request[0], request[1]
++        fd, address, length = (request[6 + i] for i in range(3))
++        try:
++            try:
++                self._connect(listener, number, tid, ctypes.c_int(fd & 0xFFFFFFFF).value, address, length & 0xFFFFFFFF)
++                error = 0
++            except OSError as e:
++                error = e.errno or errno.EACCES
++            _libc.ioctl(listener, ctypes.c_ulong(SEND), struct.pack(REPLY, number, 0, -error, 0))
++        finally:
++            os.close(listener)
++
++    def _connect(self, listener: int, number: int, tid: int, fd: int, address: int, length: int) -> None:
++        if not 2 <= length <= ADDRESS_MAX:
++            raise OSError(errno.EINVAL, "address length")
++        memory = os.open(f"/proc/{tid}/mem", os.O_RDONLY | os.O_CLOEXEC)
++        try:
++            content = os.pread(memory, length, address)
++        except OSError:
++            raise OSError(errno.EFAULT, "address") from None
++        finally:
++            os.close(memory)
++        with open(f"/proc/{tid}/status", encoding="ascii", errors="replace") as f:
++            pid = int(re.search(r"^Tgid:\s*(\d+)", f.read(), re.M)[1])
++        process = _call(_libc.syscall(PIDFD_OPEN, pid, 0))
++        try:
++            # still the process that asked, and not another one that got its number?
++            _call(_libc.ioctl(listener, ctypes.c_ulong(ID_VALID), struct.pack("Q", number)))
++            its_socket = _call(_libc.syscall(PIDFD_GETFD, process, fd, 0))
++        finally:
++            os.close(process)
++        try:
++            if len(content) == length and content[:2] == struct.pack("H", socket.AF_UNIX) and length > 2:
++                self._connect_unix(its_socket, content, pid, tid)
++            else:
++                _call(_libc.connect(its_socket, content, len(content)))
++        finally:
++            os.close(its_socket)
++
++    def _connect_unix(self, its_socket: int, content: bytes, pid: int, tid: int) -> None:
++        if content[2] == 0:                                         # a name instead of a file
++            self._check_name(its_socket, content)
++            _call(_libc.connect(its_socket, content, len(content)))
++            return
++        path = content[2:].partition(b"\0")[0]
++        # as the app sees it
++        for own, its in ((b"/proc/self/", b"/proc/%d/" % pid), (b"/proc/thread-self/", b"/proc/%d/task/%d/" % (pid, tid))):
++            if path.startswith(own):
++                path = its + path[len(own):]
++        if not path.startswith(b"/"):
++            path = b"/proc/%d/cwd/" % tid + path
++        target = os.open(path, os.O_PATH | os.O_CLOEXEC)
++        try:
++            found = os.fstat(target)
++            real = Path(os.readlink(f"/proc/self/fd/{target}"))
++            if (found.st_dev, found.st_ino) in self.closed or real.parent == self.private and real not in self.own:
++                raise OSError(errno.EACCES, "closed to the app")
++            if not stat.S_ISSOCK(found.st_mode):
++                raise OSError(errno.ECONNREFUSED, "no socket")
++            checked = struct.pack("H", socket.AF_UNIX) + b"/proc/self/fd/%d\0" % target
++            _call(_libc.connect(its_socket, checked, len(checked)))
++        finally:
++            os.close(target)
++
++    @staticmethod
++    def _check_name(its_socket: int, content: bytes) -> None:
++        """The names of sockets are the whole computer's where the Flatpak has its network: from outside of the
++        Flatpak only X11 is for the app, as on the file system."""
++        if content[3:].startswith(X11):
++            return
++        with socket.socket(fileno=os.dup(its_socket)) as like, socket.socket(socket.AF_UNIX, like.type) as probe:
++            _call(_libc.connect(probe.fileno(), content, len(content)))
++            if like.type != socket.SOCK_DGRAM:
++                pid = struct.unpack("3i", probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
++                if pid == 0:                                        # not one of this Flatpak's processes
++                    raise OSError(errno.EACCES, "outside of the Flatpak")
+diff --git a/tests/test_confine.py b/tests/test_confine.py
+index fbd1cea..c55e8b3 100644
+--- a/tests/test_confine.py
++++ b/tests/test_confine.py
+@@ -147,7 +147,6 @@ def test_webkit_sees_only_what_the_app_may_use(tmp_path):
+         os.close(fd)
+ 
+ 
+-@pytest.mark.skipif(confine.landlock_version() < confine.SOCKETS, reason="needs Linux 7.1")
+ def test_only_the_filtered_bus(home, monkeypatch):
+     """The Flatpak's own session bus, where org.freedesktop.portal.Flatpak would start anything, is out of reach."""
+     with socket.socket(socket.AF_UNIX) as bus:
+@@ -166,3 +165,96 @@ def test_only_the_filtered_bus(home, monkeypatch):
+             done = subprocess.run([sys.executable, "-c", script], env=confined.child_env(env), cwd="/",
+                                   preexec_fn=confined.apply, capture_output=True, text=True)
+     assert done.stdout == "filtered\n" and "PermissionError" in done.stderr
++
++
++@pytest.mark.skipif(confine.landlock_version() >= confine.SOCKETS, reason="Landlock does it from Linux 7.1 on")
++def test_every_connection_is_looked_at(home, monkeypatch):
++    """guard.py: no name leads to the real bus, and all other connections are as they were."""
++    monkeypatch.setattr(confine.isolation.Sandbox, "_start_proxy",
++                        lambda self: setattr(self, "_proxy", subprocess.Popen(["true"])))
++    with socket.socket(socket.AF_UNIX) as bus, socket.create_server(("127.0.0.1", 0)) as server, \
++            socket.socket(socket.AF_UNIX) as named:
++        bus.bind(str(home / "bus"))
++        bus.listen()
++        named.bind("\0apk-starter-test-" + home.parent.name)
++        named.listen()
++        own = home / "data/data/org.example.notes"
++        port = server.getsockname()[1]
++        script = f"""
++import ctypes, os, socket, subprocess, sys, threading
++def go(address, family=socket.AF_UNIX, block=True):
++    s = socket.socket(family)
++    s.setblocking(block)
++    try:
++        s.connect(address)
++        return "open"
++    except OSError as e:
++        return type(e).__name__
++bus, own = {str(home / 'bus')!r}, {str(own)!r}
++os.symlink(bus, own + "/link")
++here = os.open({str(home)!r}, os.O_PATH)
++print(go(bus), go(own + "/link"), go("/proc/self/root" + bus), go(f"/proc/self/fd/{{here}}/bus"), go(own + "/../../../bus"))
++os.chdir({str(home)!r})
++print(go("bus"), go("./bus"), go("/proc/self/cwd/bus"), go("/proc/thread-self/cwd/bus"))
++mine = socket.socket(socket.AF_UNIX); mine.bind(own + "/mine"); mine.listen()
++name = socket.socket(socket.AF_UNIX); name.bind("\\0mine-" + str(os.getpid())); name.listen()
++os.chdir(own)
++print(go(own + "/mine"), go("mine"), go("/proc/self/cwd/mine"), go("\\0mine-" + str(os.getpid())), go(own + "/none"))
++print(go(("127.0.0.1", {port}), socket.AF_INET), go(("127.0.0.1", {port}), socket.AF_INET, False), go(("127.0.0.1", 1), socket.AF_INET))
++child = "import socket; socket.socket(socket.AF_UNIX).connect(" + repr(bus) + ")"
++print("PermissionError" in subprocess.run([sys.executable, "-c", child], capture_output=True, text=True).stderr)
++l = ctypes.CDLL(None)
++print(l.prctl(4, 0, 0, 0, 0), l.prctl(3, 0, 0, 0, 0), go("mine"))
++"""
++        app = info("INTERNET")
++        paths = Paths(home / "data", home / "cache", Path("/app"))
++        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={home / 'bus'}"}
++        with confine.Confined(paths, app, "id", env, ()) as confined:
++            for _again in range(2):                                 # as when the app starts itself again
++                done = subprocess.run([sys.executable, "-c", script], env=confined.child_env(env), cwd="/",
++                                      preexec_fn=confined.apply, capture_output=True, text=True)
++                (own / "link").unlink()
++                (own / "mine").unlink()
++                assert done.stderr == "" and done.stdout.splitlines() == [
++                    "PermissionError " * 4 + "PermissionError", "PermissionError " * 3 + "PermissionError",
++                    "open open open open FileNotFoundError", "open BlockingIOError ConnectionRefusedError", "True", "0 1 open"]
++
++
++def test_a_changing_address_does_not_help(home, monkeypatch):
++    """The Starter connects to the address that it has read, whatever the app writes there meanwhile."""
++    monkeypatch.setattr(confine.isolation.Sandbox, "_start_proxy",
++                        lambda self: setattr(self, "_proxy", subprocess.Popen(["true"])))
++    with socket.socket(socket.AF_UNIX) as bus:
++        bus.bind(str(home / "bus"))
++        bus.listen(500)
++        bus.setblocking(False)
++        own = home / "data/data/org.example.notes/mine"
++        script = f"""
++import ctypes, socket, struct, threading, time
++l = ctypes.CDLL(None, use_errno=True)
++good, bad = (struct.pack("H108s", 1, p.encode()) for p in ({str(own)!r}, {str(home / 'bus')!r}))
++mine = socket.socket(socket.AF_UNIX); mine.bind({str(own)!r}); mine.listen(4000)
++where = ctypes.create_string_buffer(good, 110)
++stop = False
++def change():
++    while not stop:
++        where[:110] = bad
++        where[:110] = good
++threads = [threading.Thread(target=change) for _ in range(2)]
++[t.start() for t in threads]
++results = set()
++end = time.time() + 2
++while time.time() < end:
++    s = socket.socket(socket.AF_UNIX)
++    results.add(0 if l.connect(s.fileno(), where, 110) == 0 else ctypes.get_errno())
++stop = True
++print(sorted(results - {{2, 111}}))
++"""
++        paths = Paths(home / "data", home / "cache", Path("/app"))
++        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={home / 'bus'}"}
++        with confine.Confined(paths, info(), "id", env, ()) as confined:
++            done = subprocess.run([sys.executable, "-c", script], env=confined.child_env(env), cwd="/",
++                                  preexec_fn=confined.apply, capture_output=True, text=True)
++        assert done.stderr == "" and done.stdout.strip() in ("[0, 13]", "[0]", "[13]")
++        with pytest.raises(BlockingIOError):                        # nobody has come through
++            bus.accept()

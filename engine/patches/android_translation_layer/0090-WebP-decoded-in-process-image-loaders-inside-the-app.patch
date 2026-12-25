@@ -1,0 +1,810 @@
+From 73b1d1235212662608387ed76a68ee9b2d48ccac Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 11:04:30 +0000
+Subject: [PATCH] WebP decoded in process, image loaders inside the app's area,
+ AndroidKeyStore tells about its keys, bitmap pixels keep their address
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../graphics/android_graphics_Bitmap.c        |   6 +
+ .../graphics/android_graphics_BitmapFactory.c |  61 +++++
+ src/api-impl/android/content/Context.java     |   4 +
+ src/api-impl/android/graphics/Bitmap.java     |  12 +
+ .../security/keystore/AndroidKeyStore.java    |  63 +++++-
+ .../keystore/AndroidKeyStoreECPrivateKey.java |   4 +-
+ .../keystore/AndroidKeyStoreKeyInfo.java      | 209 ++++++++++++++++++
+ .../AndroidKeyStoreKeyPairGeneratorSpi.java   |   5 +-
+ .../keystore/AndroidKeyStorePrivateKey.java   |   4 +-
+ .../AndroidKeyStoreRSAPrivateKey.java         |   4 +-
+ .../keystore/AndroidKeyStoreSecretKey.java    |   5 +-
+ .../security/keystore/KeyGenerator.java       |   3 +-
+ src/api-impl/meson.build                      |   1 +
+ src/libandroid/bitmap.c                       | 102 ++++++++-
+ 14 files changed, 453 insertions(+), 30 deletions(-)
+ create mode 100644 src/api-impl/android/security/keystore/AndroidKeyStoreKeyInfo.java
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index 993cd1a..aa7523d 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -202,6 +202,12 @@ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1erase_1color(JNIEnv
+ 	cairo_surface_mark_dirty(surface);
+ }
+ 
++/* the copy of AndroidBitmap_lockPixels() */
++JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1free_1pixels(JNIEnv *env, jclass class, jlong bytes)
++{
++	g_bytes_unref(_PTR(bytes));
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_Bitmap_native_1recycle(JNIEnv *env, jclass class, jlong texture_ptr, jlong surface_ptr)
+ {
+ 	if (texture_ptr)
+diff --git a/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c b/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
+index 3a59fa4..9f461cf 100644
+--- a/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
++++ b/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
+@@ -1,6 +1,8 @@
+ #include <gtk/gtk.h>
+ #include <arpa/inet.h>
++#include <dlfcn.h>
+ #include <string.h>
++#include <webp/decode.h>
+ 
+ #include "../defines.h"
+ #include "../util.h"
+@@ -179,6 +181,59 @@ static GdkTexture *gray_to_alpha(GdkTexture *gray, int factor)
+ 	return alpha;
+ }
+ 
++/* gdk-pixbuf's image loader (glycin) starts a process for each image, in a Flatpak through
++ * org.freedesktop.portal.Flatpak. APK Starter keeps that portal from an app, since it starts processes outside of what the
++ * app may do; there the loaders run with the rights of the app, like Android's decoders. This stands before the
++ * library's function, for all that decodes images here. GlySandboxSelector: 3 is GLY_SANDBOX_SELECTOR_NOT_SANDBOXED. */
++__attribute__((visibility("default"))) void gly_loader_set_sandbox_selector(void *loader, int selector)
++{
++	static void (*original)(void *, int) = NULL;
++	if (!original)
++		original = dlsym(RTLD_NEXT, "gly_loader_set_sandbox_selector");
++	if (original)
++		original(loader, getenv("APK_STARTER_RELAY") ? 3 : selector);
++}
++
++/* Most images in today's apps are WebP. Decoded in process like PNG and JPEG, and to the sampled size at once.
++ * NULL for anything else, also for an animation. */
++static GdkTexture *decode_webp(GBytes *bytes, int sample)
++{
++	gsize size;
++	const uint8_t *data = g_bytes_get_data(bytes, &size);
++	WebPDecoderConfig config;
++	if (!data || !WebPInitDecoderConfig(&config) || WebPGetFeatures(data, size, &config.input) != VP8_STATUS_OK || config.input.has_animation)
++		return NULL;
++	int factor = 1;
++	while (factor * 2 <= sample) // round down to the nearest power of two, as AOSP's decoder does
++		factor *= 2;
++	int width = MAX(config.input.width / factor, 1), height = MAX(config.input.height / factor, 1);
++	if (factor > 1) {
++		config.options.use_scaling = 1;
++		config.options.scaled_width = width;
++		config.options.scaled_height = height;
++	}
++	gboolean alpha = config.input.has_alpha;
++	gsize stride = (gsize)width * (alpha ? 4 : 3);
++	guchar *pixels = g_try_malloc(stride * height);
++	if (!pixels)
++		return NULL;
++	config.output.colorspace = alpha ? MODE_rgbA : MODE_RGB; // rgbA: premultiplied
++	config.output.is_external_memory = 1;
++	config.output.u.RGBA.rgba = pixels;
++	config.output.u.RGBA.stride = stride;
++	config.output.u.RGBA.size = stride * height;
++	VP8StatusCode status = WebPDecode(data, size, &config);
++	WebPFreeDecBuffer(&config.output);
++	if (status != VP8_STATUS_OK) {
++		g_free(pixels);
++		return NULL;
++	}
++	GBytes *decoded = g_bytes_new_take(pixels, stride * height);
++	GdkTexture *texture = gdk_memory_texture_new(width, height, alpha ? GDK_MEMORY_R8G8B8A8_PREMULTIPLIED : GDK_MEMORY_R8G8B8, decoded, stride);
++	g_bytes_unref(decoded);
++	return texture;
++}
++
+ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(JNIEnv *env, jclass, jobject is, jbyteArray storage, jobject outPadding, jobject opts, jobjectArray outNinePatchChunk)
+ {
+ 	GInputStream *stream = java_input_stream_new(env, is, storage);
+@@ -219,6 +274,12 @@ JNIEXPORT jlong JNICALL Java_android_graphics_BitmapFactory_nativeDecodeStream(J
+ 	if (outPadding && !bounds_only) // like AOSP, a decode of the bounds leaves the padding alone
+ 		set_padding(env, outPadding, chunk);
+ 
++	GdkTexture *webp = decode_webp(bytes, sample);
++	if (webp) {
++		g_bytes_unref(bytes);
++		return _INTPTR(webp);
++	}
++
+ 	/* GTK decodes PNG, JPEG and TIFF itself, in process. gdk-pixbuf may hand every image to a sandboxed
+ 	 * loader process (glycin), which costs about a millisecond even for a small icon, and apps decode
+ 	 * many of those while they inflate a layout. */
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index b95acd9..6f661d3 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -260,6 +260,10 @@ public abstract class Context {
+ 			provider.put("KeyGenerator." + hmac, "android.security.keystore.KeyGenerator$" + hmac);
+ 		provider.put("KeyPairGenerator.RSA", "android.security.keystore.AndroidKeyStoreKeyPairGeneratorSpi$RSA");
+ 		provider.put("KeyPairGenerator.EC", "android.security.keystore.AndroidKeyStoreKeyPairGeneratorSpi$EC");
++		for (String name : new String[] {"AES", "HmacSHA1", "HmacSHA224", "HmacSHA256", "HmacSHA384", "HmacSHA512"})
++			provider.put("SecretKeyFactory." + name, "android.security.keystore.AndroidKeyStoreKeyInfo$SecretKeyFactory");
++		provider.put("KeyFactory.RSA", "android.security.keystore.AndroidKeyStoreKeyInfo$KeyFactory");
++		provider.put("KeyFactory.EC", "android.security.keystore.AndroidKeyStoreKeyInfo$KeyFactory");
+ 		Security.addProvider(provider);
+ 		// like AndroidKeyStoreProvider.install(): ciphers for AndroidKeyStore keys come from their own provider,
+ 		// which takes only those keys (SupportedKeyClasses). AOSP puts it after Bouncy Castle, which cannot use
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index 98e0fd3..f126f78 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -103,6 +103,8 @@ public final class Bitmap implements Parcelable {
+ 	private Config config = Config.ARGB_8888;
+ 	private boolean hasAlpha = true;
+ 	long bytes = 0; // used by native function AndroidBitmap_lockPixels()
++	int pixel_locks = 0; // how many of its locks are not unlocked yet
++	boolean pixels_stay = false; // "bytes" stays after the last unlock, the app keeps its address
+ 	private boolean recycled = false;
+ 	boolean mutable = true;
+ 	private int density = DisplayMetrics.DENSITY_DEVICE;
+@@ -394,6 +396,8 @@ public final class Bitmap implements Parcelable {
+ 	@Export
+ 	public void recycle() {
+ 		synchronized (this) {
++			if (bytes != 0 && pixel_locks == 0)
++				freePixels();
+ 			native_recycle(texture, surface);
+ 			texture = 0;
+ 			surface = 0;
+@@ -949,6 +953,8 @@ public final class Bitmap implements Parcelable {
+ 	protected void finalize() throws Throwable {
+ 		try {
+ 			recycle();
++			if (bytes != 0)
++				freePixels();
+ 		} finally {
+ 			super.finalize();
+ 		}
+@@ -961,6 +967,12 @@ public final class Bitmap implements Parcelable {
+ 	private static native int native_get_height(long texture);
+ 	private static native void native_erase_color(long surface, int color);
+ 	private static native void native_recycle(long texture, long surface);
++	private static native void native_free_pixels(long bytes);
++
++	private void freePixels() {
++		native_free_pixels(bytes);
++		bytes = 0;
++	}
+ 	static native boolean native_is_opaque(long texture);
+ 	private static native void native_get_pixels(long surface, int[] pixels, int offset, int stride, int x, int y, int width, int height);
+ 	private static native void native_copy_to_buffer(long surface, Buffer buffer, int memory_format, int stride);
+diff --git a/src/api-impl/android/security/keystore/AndroidKeyStore.java b/src/api-impl/android/security/keystore/AndroidKeyStore.java
+index 29db1e6..da9d597 100644
+--- a/src/api-impl/android/security/keystore/AndroidKeyStore.java
++++ b/src/api-impl/android/security/keystore/AndroidKeyStore.java
+@@ -27,6 +27,7 @@ import java.security.cert.Certificate;
+ import java.security.cert.CertificateEncodingException;
+ import java.security.cert.CertificateException;
+ import java.security.cert.CertificateFactory;
++import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.Base64;
+ import java.util.Collections;
+@@ -58,6 +59,29 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 		return new File(key.getParentFile(), key.getName() + ".crt");
+ 	}
+ 
++	/* what KeyInfo tells about the key (AndroidKeyStoreKeyInfo) */
++	private static File infoFile(String alias) {
++		File key = keyFile(alias);
++		return new File(key.getParentFile(), key.getName() + ".inf");
++	}
++
++	static byte[] readInfo(String alias) {
++		File file = infoFile(alias);
++		try {
++			return file.exists() ? Files.readAllBytes(file.toPath()) : null;
++		} catch (IOException e) {
++			return null;
++		}
++	}
++
++	static void writeInfo(String alias, byte[] info) throws KeyStoreException {
++		try {
++			writeFile(infoFile(alias), info);
++		} catch (IOException e) {
++			throw new KeyStoreException("cannot store key " + alias, e);
++		}
++	}
++
+ 	private static byte[] readKey(String alias) {
+ 		File file = keyFile(alias);
+ 		if (file.exists()) {
+@@ -108,15 +132,15 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 			try {
+ 				PrivateKey key = KeyFactory.getInstance(algorithm).generatePrivate(new PKCS8EncodedKeySpec(keyBytes));
+ 				if (key instanceof RSAPrivateKey)
+-					return new AndroidKeyStoreRSAPrivateKey((RSAPrivateKey)key);
++					return new AndroidKeyStoreRSAPrivateKey(alias, (RSAPrivateKey)key);
+ 				if (key instanceof ECPrivateKey)
+-					return new AndroidKeyStoreECPrivateKey((ECPrivateKey)key);
+-				return new AndroidKeyStorePrivateKey(key);
++					return new AndroidKeyStoreECPrivateKey(alias, (ECPrivateKey)key);
++				return new AndroidKeyStorePrivateKey(alias, key);
+ 			} catch (InvalidKeySpecException e) {
+ 				throw (UnrecoverableKeyException)new UnrecoverableKeyException("cannot load key " + alias).initCause(e);
+ 			}
+ 		}
+-		return new AndroidKeyStoreSecretKey(keyBytes, algorithm);
++		return new AndroidKeyStoreSecretKey(alias, keyBytes, algorithm);
+ 	}
+ 
+ 	@Override
+@@ -141,8 +165,8 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 
+ 	@Override
+ 	public Date engineGetCreationDate(String alias) {
+-		// TODO Auto-generated method stub
+-		throw new UnsupportedOperationException("Unimplemented method 'engineGetCreationDate'");
++		File file = keyFile(alias);
++		return file.exists() ? new Date(file.lastModified()) : null;
+ 	}
+ 
+ 	@Override
+@@ -172,6 +196,7 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 				writeFile(certificateFile(alias), certificate);
+ 			else
+ 				Files.deleteIfExists(certificateFile(alias).toPath());
++			Files.deleteIfExists(infoFile(alias).toPath()); // of the key it replaces
+ 		} catch (IOException e) {
+ 			throw new KeyStoreException("cannot store key " + alias, e);
+ 		}
+@@ -195,6 +220,8 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 		} else {
+ 			throw new KeyStoreException("Entry must be a PrivateKeyEntry, SecretKeyEntry or TrustedCertificateEntry; was " + entry);
+ 		}
++		if (param != null)
++			writeInfo(alias, AndroidKeyStoreKeyInfo.describe((KeyProtection)param));
+ 	}
+ 
+ 	@Override
+@@ -215,6 +242,7 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 		try {
+ 			Files.deleteIfExists(keyFile(alias).toPath());
+ 			Files.deleteIfExists(certificateFile(alias).toPath());
++			Files.deleteIfExists(infoFile(alias).toPath());
+ 		} catch (IOException e) {
+ 			throw new KeyStoreException("Failed to delete entry: " + alias, e);
+ 		}
+@@ -226,7 +254,16 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 	@Override
+ 	public Enumeration<String> engineAliases() {
+ 		Slog.i(TAG, "engineAliases() called");
+-		return Collections.emptyEnumeration();
++		// keys of earlier versions that still are in the desktop's keyring show up once the app has asked for them
++		ArrayList<String> aliases = new ArrayList<>();
++		String[] names = keyFile("").getParentFile().list();
++		if (names != null) {
++			for (String name : names) {
++				if (name.indexOf('.') < 0) // a certificate or a description otherwise
++					aliases.add(new String(Base64.getUrlDecoder().decode(name), StandardCharsets.UTF_8));
++			}
++		}
++		return Collections.enumeration(aliases);
+ 	}
+ 
+ 	@Override
+@@ -237,8 +274,7 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 
+ 	@Override
+ 	public int engineSize() {
+-		// TODO Auto-generated method stub
+-		throw new UnsupportedOperationException("Unimplemented method 'engineSize'");
++		return Collections.list(engineAliases()).size();
+ 	}
+ 
+ 	@Override
+@@ -253,8 +289,13 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 
+ 	@Override
+ 	public String engineGetCertificateAlias(Certificate cert) {
+-		// TODO Auto-generated method stub
+-		throw new UnsupportedOperationException("Unimplemented method 'engineGetCertificateAlias'");
++		if (cert == null)
++			return null;
++		for (String alias : Collections.list(engineAliases())) {
++			if (cert.equals(engineGetCertificate(alias)))
++				return alias;
++		}
++		return null;
+ 	}
+ 
+ 	@Override
+diff --git a/src/api-impl/android/security/keystore/AndroidKeyStoreECPrivateKey.java b/src/api-impl/android/security/keystore/AndroidKeyStoreECPrivateKey.java
+index 2313ef1..cbf4e77 100644
+--- a/src/api-impl/android/security/keystore/AndroidKeyStoreECPrivateKey.java
++++ b/src/api-impl/android/security/keystore/AndroidKeyStoreECPrivateKey.java
+@@ -7,8 +7,8 @@ import java.security.spec.ECParameterSpec;
+ /** EC private key held by AndroidKeyStore, like android.security.keystore2.AndroidKeyStoreECPrivateKey */
+ public class AndroidKeyStoreECPrivateKey extends AndroidKeyStorePrivateKey implements ECKey {
+ 
+-	AndroidKeyStoreECPrivateKey(ECPrivateKey key) {
+-		super(key);
++	AndroidKeyStoreECPrivateKey(String alias, ECPrivateKey key) {
++		super(alias, key);
+ 	}
+ 
+ 	@Override
+diff --git a/src/api-impl/android/security/keystore/AndroidKeyStoreKeyInfo.java b/src/api-impl/android/security/keystore/AndroidKeyStoreKeyInfo.java
+new file mode 100644
+index 0000000..fe92f3c
+--- /dev/null
++++ b/src/api-impl/android/security/keystore/AndroidKeyStoreKeyInfo.java
+@@ -0,0 +1,209 @@
++package android.security.keystore;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.DataInputStream;
++import java.io.DataOutputStream;
++import java.io.IOException;
++import java.math.BigInteger;
++import java.security.InvalidKeyException;
++import java.security.Key;
++import java.security.KeyFactorySpi;
++import java.security.PrivateKey;
++import java.security.PublicKey;
++import java.security.interfaces.ECKey;
++import java.security.interfaces.RSAKey;
++import java.security.spec.InvalidKeySpecException;
++import java.security.spec.KeySpec;
++import java.util.Date;
++import javax.crypto.SecretKey;
++import javax.crypto.SecretKeyFactorySpi;
++
++/** What AndroidKeyStore tells about its keys: SecretKeyFactory and KeyFactory return a KeyInfo, like AOSP's
++ *  AndroidKeyStoreSecretKeyFactorySpi and AndroidKeyStoreKeyFactorySpi. The part of the KeyGenParameterSpec or
++ *  KeyProtection that KeyInfo repeats is kept beside the key. The keys live in files, so they never claim to be
++ *  inside secure hardware. */
++public final class AndroidKeyStoreKeyInfo {
++
++	private static final int VERSION = 1;
++
++	private AndroidKeyStoreKeyInfo() {}
++
++	static byte[] describe(KeyGenParameterSpec spec) {
++		return describe(KeyProperties.ORIGIN_GENERATED, spec.getPurposes(), spec.getEncryptionPaddings(), spec.getSignaturePaddings(),
++		                spec.isDigestsSpecified() ? spec.getDigests() : null, spec.getBlockModes(), spec.getKeyValidityStart(),
++		                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd(), spec.isUserAuthenticationRequired(),
++		                spec.getUserAuthenticationValidityDurationSeconds(), spec.getUserAuthenticationType(), spec.isInvalidatedByBiometricEnrollment());
++	}
++
++	static byte[] describe(KeyProtection spec) {
++		return describe(KeyProperties.ORIGIN_IMPORTED, spec.getPurposes(), spec.getEncryptionPaddings(), spec.getSignaturePaddings(),
++		                spec.isDigestsSpecified() ? spec.getDigests() : null, spec.getBlockModes(), spec.getKeyValidityStart(),
++		                spec.getKeyValidityForOriginationEnd(), spec.getKeyValidityForConsumptionEnd(), spec.isUserAuthenticationRequired(),
++		                spec.getUserAuthenticationValidityDurationSeconds(), spec.getUserAuthenticationType(), spec.isInvalidatedByBiometricEnrollment());
++	}
++
++	private static byte[] describe(int origin, int purposes, String[] encryptionPaddings, String[] signaturePaddings, String[] digests,
++	                               String[] blockModes, Date start, Date originationEnd, Date consumptionEnd, boolean authentication,
++	                               int authenticationSeconds, int authenticationType, boolean biometricEnrollment) {
++		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
++		try {
++			DataOutputStream out = new DataOutputStream(bytes);
++			out.writeInt(VERSION);
++			out.writeInt(origin);
++			out.writeInt(purposes);
++			write(out, encryptionPaddings);
++			write(out, signaturePaddings);
++			write(out, digests);
++			write(out, blockModes);
++			write(out, start);
++			write(out, originationEnd);
++			write(out, consumptionEnd);
++			out.writeBoolean(authentication);
++			out.writeInt(authenticationSeconds);
++			out.writeInt(authenticationType);
++			out.writeBoolean(biometricEnrollment);
++		} catch (IOException e) {
++			throw new AssertionError(e); // it writes to memory
++		}
++		return bytes.toByteArray();
++	}
++
++	private static void write(DataOutputStream out, String[] values) throws IOException {
++		out.writeInt(values != null ? values.length : 0);
++		if (values != null) {
++			for (String value : values)
++				out.writeUTF(value);
++		}
++	}
++
++	private static void write(DataOutputStream out, Date date) throws IOException {
++		out.writeLong(date != null ? date.getTime() : Long.MIN_VALUE);
++	}
++
++	private static String[] readStrings(DataInputStream in) throws IOException {
++		int count = in.readInt();
++		if (count < 0 || count > in.available())
++			throw new IOException("not a key's description");
++		String[] values = new String[count];
++		for (int i = 0; i < count; i++)
++			values[i] = in.readUTF();
++		return values;
++	}
++
++	private static Date readDate(DataInputStream in) throws IOException {
++		long time = in.readLong();
++		return time != Long.MIN_VALUE ? new Date(time) : null;
++	}
++
++	/** null for a key that is not in AndroidKeyStore (any more) */
++	static KeyInfo of(String alias, int keySize) {
++		if (alias == null || !new AndroidKeyStore().engineIsKeyEntry(alias))
++			return null;
++		// a key of an earlier version has no description
++		byte[] description = AndroidKeyStore.readInfo(alias);
++		if (description == null)
++			description = describe(KeyProperties.ORIGIN_UNKNOWN, 0, null, null, null, null, null, null, null, false, 0, 0, false);
++		try {
++			DataInputStream in = new DataInputStream(new ByteArrayInputStream(description));
++			if (in.readInt() != VERSION)
++				return null;
++			int origin = in.readInt();
++			int purposes = in.readInt();
++			String[] encryptionPaddings = readStrings(in);
++			String[] signaturePaddings = readStrings(in);
++			String[] digests = readStrings(in);
++			String[] blockModes = readStrings(in);
++			Date start = readDate(in);
++			Date originationEnd = readDate(in);
++			Date consumptionEnd = readDate(in);
++			boolean authentication = in.readBoolean();
++			int authenticationSeconds = in.readInt();
++			int authenticationType = in.readInt();
++			boolean biometricEnrollment = in.readBoolean();
++			return new KeyInfo(alias, false, origin, keySize, start, originationEnd, consumptionEnd, purposes, encryptionPaddings,
++			                   signaturePaddings, digests, blockModes, authentication, authenticationSeconds, authenticationType, false, false,
++			                   false, false, biometricEnrollment, false, KeyProperties.SECURITY_LEVEL_SOFTWARE,
++			                   KeyProperties.UNRESTRICTED_USAGE_COUNT);
++		} catch (IOException e) {
++			return null;
++		}
++	}
++
++	public static class SecretKeyFactory extends SecretKeyFactorySpi {
++
++		@Override
++		protected KeySpec engineGetKeySpec(SecretKey key, Class keySpecClass) throws InvalidKeySpecException {
++			if (keySpecClass == null)
++				throw new InvalidKeySpecException("keySpecClass == null");
++			if (!(key instanceof AndroidKeyStoreSecretKey))
++				throw new InvalidKeySpecException("Only Android KeyStore secret keys supported: " + (key != null ? key.getClass().getName() : "null"));
++			if (!KeyInfo.class.equals(keySpecClass))
++				throw new InvalidKeySpecException("Unsupported key spec: " + keySpecClass.getName());
++			KeyInfo info = of(((AndroidKeyStoreSecretKey)key).alias, key.getEncoded().length * 8);
++			if (info == null)
++				throw new InvalidKeySpecException("The key is not in Android KeyStore any more");
++			return info;
++		}
++
++		@Override
++		protected SecretKey engineGenerateSecret(KeySpec keySpec) throws InvalidKeySpecException {
++			throw new InvalidKeySpecException("To generate secret key in Android Keystore, use KeyGenerator initialized with "
++			                                  + KeyGenParameterSpec.class.getName());
++		}
++
++		@Override
++		protected SecretKey engineTranslateKey(SecretKey key) throws InvalidKeyException {
++			if (!(key instanceof AndroidKeyStoreSecretKey))
++				throw new InvalidKeyException("To import a secret key into Android Keystore, use KeyStore.setEntry");
++			return key;
++		}
++	}
++
++	public static class KeyFactory extends KeyFactorySpi {
++
++		@Override
++		protected <T extends KeySpec> T engineGetKeySpec(Key key, Class<T> keySpecClass) throws InvalidKeySpecException {
++			if (key == null)
++				throw new InvalidKeySpecException("key == null");
++			if (keySpecClass == null)
++				throw new InvalidKeySpecException("keySpecClass == null");
++			if (key instanceof PublicKey) {
++				try {
++					return java.security.KeyFactory.getInstance(key.getAlgorithm()).getKeySpec(key, keySpecClass);
++				} catch (java.security.NoSuchAlgorithmException e) {
++					throw new InvalidKeySpecException(e);
++				}
++			}
++			if (!(key instanceof AndroidKeyStorePrivateKey))
++				throw new InvalidKeySpecException("Unsupported key type: " + key.getClass().getName());
++			if (!KeyInfo.class.equals(keySpecClass))
++				throw new InvalidKeySpecException("Unsupported key spec: " + keySpecClass.getName()
++				                                  + ". Key material of Android Keystore keys is not exported");
++			BigInteger size = key instanceof ECKey ? ((ECKey)key).getParams().getOrder() : key instanceof RSAKey ? ((RSAKey)key).getModulus() : null;
++			KeyInfo info = of(((AndroidKeyStorePrivateKey)key).alias, size != null ? size.bitLength() : -1);
++			if (info == null)
++				throw new InvalidKeySpecException("The key is not in Android KeyStore any more");
++			return keySpecClass.cast(info);
++		}
++
++		@Override
++		protected PrivateKey engineGeneratePrivate(KeySpec spec) throws InvalidKeySpecException {
++			throw new InvalidKeySpecException("To generate a key pair in Android Keystore, use KeyPairGenerator initialized with "
++			                                  + KeyGenParameterSpec.class.getName());
++		}
++
++		@Override
++		protected PublicKey engineGeneratePublic(KeySpec spec) throws InvalidKeySpecException {
++			throw new InvalidKeySpecException("To generate a key pair in Android Keystore, use KeyPairGenerator initialized with "
++			                                  + KeyGenParameterSpec.class.getName());
++		}
++
++		@Override
++		protected Key engineTranslateKey(Key key) throws InvalidKeyException {
++			if (!(key instanceof AndroidKeyStorePrivateKey))
++				throw new InvalidKeyException("To import a key into Android Keystore, use KeyStore.setEntry");
++			return key;
++		}
++	}
++}
+diff --git a/src/api-impl/android/security/keystore/AndroidKeyStoreKeyPairGeneratorSpi.java b/src/api-impl/android/security/keystore/AndroidKeyStoreKeyPairGeneratorSpi.java
+index dc28d3c..ebd15d0 100644
+--- a/src/api-impl/android/security/keystore/AndroidKeyStoreKeyPairGeneratorSpi.java
++++ b/src/api-impl/android/security/keystore/AndroidKeyStoreKeyPairGeneratorSpi.java
+@@ -214,9 +214,10 @@ public abstract class AndroidKeyStoreKeyPairGeneratorSpi extends KeyPairGenerato
+ 			generator.initialize(params, random != null ? random : new SecureRandom());
+ 			KeyPair pair = generator.generateKeyPair();
+ 			X509Certificate certificate = certificate(pair);
+-			AndroidKeyStorePrivateKey privateKey = "EC".equals(algorithm) ? new AndroidKeyStoreECPrivateKey((ECPrivateKey)pair.getPrivate())
+-			                                                              : new AndroidKeyStoreRSAPrivateKey((RSAPrivateKey)pair.getPrivate());
++			AndroidKeyStorePrivateKey privateKey = "EC".equals(algorithm) ? new AndroidKeyStoreECPrivateKey(spec.getKeystoreAlias(), (ECPrivateKey)pair.getPrivate())
++			                                                              : new AndroidKeyStoreRSAPrivateKey(spec.getKeystoreAlias(), (RSAPrivateKey)pair.getPrivate());
+ 			new AndroidKeyStore().engineSetKeyEntry(spec.getKeystoreAlias(), privateKey, null, new X509Certificate[] {certificate});
++			AndroidKeyStore.writeInfo(spec.getKeystoreAlias(), AndroidKeyStoreKeyInfo.describe(spec));
+ 			return new KeyPair(certificate.getPublicKey(), privateKey);
+ 		} catch (GeneralSecurityException e) {
+ 			throw new ProviderException("Failed to generate key pair.", e);
+diff --git a/src/api-impl/android/security/keystore/AndroidKeyStorePrivateKey.java b/src/api-impl/android/security/keystore/AndroidKeyStorePrivateKey.java
+index 6aeb222..fb792b5 100644
+--- a/src/api-impl/android/security/keystore/AndroidKeyStorePrivateKey.java
++++ b/src/api-impl/android/security/keystore/AndroidKeyStorePrivateKey.java
+@@ -9,9 +9,11 @@ import java.security.PrivateKey;
+  */
+ public class AndroidKeyStorePrivateKey implements PrivateKey {
+ 
++	final String alias;
+ 	final PrivateKey key;
+ 
+-	AndroidKeyStorePrivateKey(PrivateKey key) {
++	AndroidKeyStorePrivateKey(String alias, PrivateKey key) {
++		this.alias = alias;
+ 		this.key = key;
+ 	}
+ 
+diff --git a/src/api-impl/android/security/keystore/AndroidKeyStoreRSAPrivateKey.java b/src/api-impl/android/security/keystore/AndroidKeyStoreRSAPrivateKey.java
+index 7cc2763..a627b65 100644
+--- a/src/api-impl/android/security/keystore/AndroidKeyStoreRSAPrivateKey.java
++++ b/src/api-impl/android/security/keystore/AndroidKeyStoreRSAPrivateKey.java
+@@ -7,8 +7,8 @@ import java.security.interfaces.RSAPrivateKey;
+ /** RSA private key held by AndroidKeyStore, like android.security.keystore2.AndroidKeyStoreRSAPrivateKey */
+ public class AndroidKeyStoreRSAPrivateKey extends AndroidKeyStorePrivateKey implements RSAKey {
+ 
+-	AndroidKeyStoreRSAPrivateKey(RSAPrivateKey key) {
+-		super(key);
++	AndroidKeyStoreRSAPrivateKey(String alias, RSAPrivateKey key) {
++		super(alias, key);
+ 	}
+ 
+ 	@Override
+diff --git a/src/api-impl/android/security/keystore/AndroidKeyStoreSecretKey.java b/src/api-impl/android/security/keystore/AndroidKeyStoreSecretKey.java
+index 3644d85..280263d 100644
+--- a/src/api-impl/android/security/keystore/AndroidKeyStoreSecretKey.java
++++ b/src/api-impl/android/security/keystore/AndroidKeyStoreSecretKey.java
+@@ -10,7 +10,10 @@ import javax.crypto.spec.SecretKeySpec;
+  */
+ public class AndroidKeyStoreSecretKey extends SecretKeySpec {
+ 
+-	public AndroidKeyStoreSecretKey(byte[] key, String algorithm) {
++	final String alias;
++
++	public AndroidKeyStoreSecretKey(String alias, byte[] key, String algorithm) {
+ 		super(key, algorithm);
++		this.alias = alias;
+ 	}
+ }
+diff --git a/src/api-impl/android/security/keystore/KeyGenerator.java b/src/api-impl/android/security/keystore/KeyGenerator.java
+index a7573a4..ab4f0f6 100644
+--- a/src/api-impl/android/security/keystore/KeyGenerator.java
++++ b/src/api-impl/android/security/keystore/KeyGenerator.java
+@@ -85,10 +85,11 @@ public abstract class KeyGenerator extends KeyGeneratorSpi {
+ 		SecretKey key = keyGenerator.generateKey();
+ 		try {
+ 			new AndroidKeyStore().engineSetKeyEntry(((KeyGenParameterSpec)params).getKeystoreAlias(), key, null, null);
++			AndroidKeyStore.writeInfo(((KeyGenParameterSpec)params).getKeystoreAlias(), AndroidKeyStoreKeyInfo.describe((KeyGenParameterSpec)params));
+ 		} catch (KeyStoreException e) {
+ 			throw new ProviderException("Keystore key generation failed", e);
+ 		}
+-		return new AndroidKeyStoreSecretKey(key.getEncoded(), key.getAlgorithm());
++		return new AndroidKeyStoreSecretKey(((KeyGenParameterSpec)params).getKeystoreAlias(), key.getEncoded(), key.getAlgorithm());
+ 	}
+ 
+ 	@Override
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 48e55e6..c211f9e 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -1737,6 +1737,7 @@ srcs = [
+ 	'android/security/keystore/AndroidKeyStoreAuthenticatedAESCipherSpi.java',
+ 	'android/security/keystore/AndroidKeyStoreECDSASignatureSpi.java',
+ 	'android/security/keystore/AndroidKeyStoreECPrivateKey.java',
++	'android/security/keystore/AndroidKeyStoreKeyInfo.java',
+ 	'android/security/keystore/AndroidKeyStoreKeyPairGeneratorSpi.java',
+ 	'android/security/keystore/AndroidKeyStorePrivateKey.java',
+ 	'android/security/keystore/AndroidKeyStoreRSACipherSpi.java',
+diff --git a/src/libandroid/bitmap.c b/src/libandroid/bitmap.c
+index 8652422..d1b6adf 100644
+--- a/src/libandroid/bitmap.c
++++ b/src/libandroid/bitmap.c
+@@ -4,6 +4,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <string.h>
+ 
+ // FIXME: put the header in a common place
+ #include "../api-impl-jni/defines.h"
+@@ -118,18 +119,94 @@ static void convert(const void *src, GdkMemoryFormat src_format, size_t src_stri
+ 	g_object_unref(texture);
+ }
+ 
++/* Some apps keep the address that a lock gave them, as a bitmap's pixels never move on Android: dotLottie locks once,
++ * draws from its own thread and calls unlock and lock(NULL) after each frame. So the copy stays for a moment after the
++ * last unlock, and for the bitmap's life once such a lock came. These are the bitmaps whose copy goes in that moment. */
++#define UNLOCKED_MAX 4
++#define UNLOCKED_MS 500
++static GMutex unlocked_mutex;
++static jweak unlocked[UNLOCKED_MAX]; // the oldest first
++static int unlocked_count;
++static guint unlocked_timer;
++
++static void forget_pixels(JNIEnv *env, jweak weak)
++{
++	jobject bitmap = (*env)->NewLocalRef(env, weak);
++	(*env)->DeleteWeakGlobalRef(env, weak);
++	if (!bitmap)
++		return; // Bitmap.finalize() frees them
++	(*env)->MonitorEnter(env, bitmap);
++	GBytes *bytes = _PTR(_GET_LONG_FIELD(bitmap, "bytes"));
++	if (bytes && _GET_INT_FIELD(bitmap, "pixel_locks") == 0 && !_GET_BOOL_FIELD(bitmap, "pixels_stay")) {
++		_SET_LONG_FIELD(bitmap, "bytes", 0);
++		g_bytes_unref(bytes);
++	}
++	(*env)->MonitorExit(env, bitmap);
++	(*env)->DeleteLocalRef(env, bitmap);
++}
++
++static gboolean forget_all_pixels(gpointer)
++{
++	jweak old[UNLOCKED_MAX];
++	g_mutex_lock(&unlocked_mutex);
++	int count = unlocked_count;
++	memcpy(old, unlocked, sizeof(old));
++	unlocked_count = 0;
++	unlocked_timer = 0;
++	g_mutex_unlock(&unlocked_mutex);
++	JNIEnv *env = get_jni_env();
++	for (int i = 0; i < count; i++)
++		forget_pixels(env, old[i]);
++	return G_SOURCE_REMOVE;
++}
++
++/* without the bitmap's monitor, since it takes that of another one */
++static void forget_pixels_soon(JNIEnv *env, jobject bitmap)
++{
++	jweak weak = (*env)->NewWeakGlobalRef(env, bitmap), oldest = NULL;
++	g_mutex_lock(&unlocked_mutex);
++	if (unlocked_count == UNLOCKED_MAX) {
++		oldest = unlocked[0];
++		memmove(unlocked, unlocked + 1, sizeof(unlocked) - sizeof(unlocked[0]));
++		unlocked_count--;
++	}
++	unlocked[unlocked_count++] = weak;
++	if (!unlocked_timer)
++		unlocked_timer = g_timeout_add(UNLOCKED_MS, forget_all_pixels, NULL);
++	g_mutex_unlock(&unlocked_mutex);
++	if (oldest)
++		forget_pixels(env, oldest);
++}
++
+ /* AOSP hands out the bitmap's own pixel memory. ATL's pixels are a cairo surface in cairo's layout (BGRA on little
+  * endian), so the caller gets a copy in the Android layout, which unlockPixels() writes back into the surface. Both
+  * copies are made under the bitmap's lock. */
+ int AndroidBitmap_lockPixels(JNIEnv *env, jobject bitmap, void **pixels)
+ {
+ 	(*env)->MonitorEnter(env, bitmap);
++	/* locked already: the same pixels, as on Android, where each lock gives the address of the only ones */
++	int locks = _GET_INT_FIELD(bitmap, "pixel_locks");
++	_SET_INT_FIELD(bitmap, "pixel_locks", locks + 1);
++	GBytes *locked = _PTR(_GET_LONG_FIELD(bitmap, "bytes"));
++	if (locked && !pixels)
++		_SET_BOOL_FIELD(bitmap, "pixels_stay", JNI_TRUE);
++	if (locked && (locks > 0 || !pixels)) {
++		(*env)->MonitorExit(env, bitmap);
++		if (pixels)
++			*pixels = (void *)g_bytes_get_data(locked, NULL);
++		return ANDROID_BITMAP_RESULT_SUCCESS;
++	}
+ 	cairo_surface_t *surface = _PTR(J__Bitmap__getSurface(env, bitmap));
+ 	int32_t width = cairo_image_surface_get_width(surface), height = cairo_image_surface_get_height(surface);
+ 	int stride = _GET_INT_FIELD(bitmap, "stride");
+ 	jobject config = _GET_OBJ_FIELD(bitmap, "config", "Landroid/graphics/Bitmap$Config;");
+ 	int format = _GET_INT_FIELD(config, "gdk_memory_format");
+-	uint8_t *data = g_malloc0((size_t)stride * height);
++	size_t size = (size_t)stride * height;
++	if (locked && g_bytes_get_size(locked) != size) { // Bitmap.reconfigure()
++		g_bytes_unref(locked);
++		locked = NULL;
++	}
++	uint8_t *data = locked ? (uint8_t *)g_bytes_get_data(locked, NULL) : g_malloc0(size);
+ 	cairo_surface_flush(surface);
+ 	if (format == -1) {
+ 		uint8_t *rgba = g_malloc((size_t)width * height * 4);
+@@ -139,23 +216,26 @@ int AndroidBitmap_lockPixels(JNIEnv *env, jobject bitmap, void **pixels)
+ 	} else {
+ 		convert(cairo_image_surface_get_data(surface), surface_memory_format(surface), cairo_image_surface_get_stride(surface), data, raw_format(env, bitmap, format), stride, width, height);
+ 	}
++	if (!locked)
++		_SET_LONG_FIELD(bitmap, "bytes", _INTPTR(g_bytes_new_take(data, size)));
+ 	(*env)->MonitorExit(env, bitmap);
+-	_SET_LONG_FIELD(bitmap, "bytes", _INTPTR(g_bytes_new_take(data, (size_t)stride * height)));
+-	*pixels = data;
++	if (pixels) // some apps lock only to see whether they can
++		*pixels = data;
+ 	return ANDROID_BITMAP_RESULT_SUCCESS;
+ }
+ 
+ int AndroidBitmap_unlockPixels(JNIEnv *env, jobject bitmap)
+ {
+-	GBytes *bytes = _PTR(_GET_LONG_FIELD(bitmap, "bytes"));
+-	if (!bytes) {
+-		printf("AndroidBitmap_unlockPixels: no bytes! Was AndroidBitmap_lockPixels called?\n");
+-		exit(1);
++	(*env)->MonitorEnter(env, bitmap);
++	int locks = _GET_INT_FIELD(bitmap, "pixel_locks");
++	if (locks <= 0) { // like Android, which has nothing to do here
++		(*env)->MonitorExit(env, bitmap);
++		return ANDROID_BITMAP_RESULT_SUCCESS;
+ 	}
++	GBytes *bytes = _PTR(_GET_LONG_FIELD(bitmap, "bytes"));
+ 	int stride = _GET_INT_FIELD(bitmap, "stride");
+ 	jobject config = _GET_OBJ_FIELD(bitmap, "config", "Landroid/graphics/Bitmap$Config;");
+ 	int format = _GET_INT_FIELD(config, "gdk_memory_format");
+-	(*env)->MonitorEnter(env, bitmap);
+ 	cairo_surface_t *surface = _PTR(J__Bitmap__getSurfaceForWrite(env, bitmap));
+ 	int32_t width = cairo_image_surface_get_width(surface), height = cairo_image_surface_get_height(surface);
+ 	cairo_surface_flush(surface);
+@@ -167,9 +247,11 @@ int AndroidBitmap_unlockPixels(JNIEnv *env, jobject bitmap)
+ 		convert(g_bytes_get_data(bytes, NULL), raw_format(env, bitmap, format), stride, cairo_image_surface_get_data(surface), surface_memory_format(surface), cairo_image_surface_get_stride(surface), width, height);
+ 	}
+ 	cairo_surface_mark_dirty(surface);
++	_SET_INT_FIELD(bitmap, "pixel_locks", locks - 1);
++	bool soon = locks == 1 && !_GET_BOOL_FIELD(bitmap, "pixels_stay");
+ 	(*env)->MonitorExit(env, bitmap);
+-	g_bytes_unref(bytes);
+-	_SET_LONG_FIELD(bitmap, "bytes", 0);
++	if (soon)
++		forget_pixels_soon(env, bitmap);
+ 	return ANDROID_BITMAP_RESULT_SUCCESS;
+ }
+ 

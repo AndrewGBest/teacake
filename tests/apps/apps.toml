@@ -1,6 +1,7 @@
 # The apps that Teacake is tested with, and what "works" means for each: steps
 # that use what the app is for. use.py explains them. An app that fails stays
-# here. Apps come from F-Droid, or from their makers' own releases with `url`.
+# here. With `asks` the steps answer the question about the user's files; for all
+# others it is answered before. Apps come from F-Droid, or from their makers' own releases with `url`.
 
 [[app]]
 name = "VLC"
@@ -54,7 +55,8 @@ steps = ["tap 50 50", "type Milk and bread", "key Return", "type Apples", "see M
 name = "Fossify Gallery"
 package = "org.fossify.gallery"
 kind = "media"
-steps = ["wait 5", "tap 12 33", "wait 2", "tap 12 33", "wait 3", "tap 85.7 9.6", "see Resolution|Size|Path"]
+asks = true
+steps = ["see use your files", "tap 87 77", "wait 5", "tap 12 33", "wait 2", "tap 12 33", "wait 3", "tap 85.7 9.6", "see Resolution|Size|Path"]
 
 [[app]]
 name = "Markor"
@@ -66,7 +68,8 @@ steps = ["tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "tap O
 name = "Material Files"
 package = "me.zhanghai.android.files"
 kind = "tool"
-steps = ["see Documents", "tap Documents", "wait 2", "tap 95 93", "tap Folder|Directory", "wait 1", "tap 50 52", "type Testfolder", "key Return", "see Testfolder"]
+asks = true
+steps = ["tap OK", "see use your files", "tap 87 77", "wait 3", "see Documents", "tap Documents", "wait 2", "tap 95 93", "tap Folder|Directory", "wait 1", "tap 50 52", "type Testfolder", "key Return", "see Testfolder"]
 
 [[app]]
 name = "Amaze"
@@ -724,3 +727,21 @@ name = "Fossify Clock"
 package = "org.fossify.clock"
 kind = "tool"
 steps = ["see AM|PM", "tap Alarm", "wait 1", "tap 96 87", "see Vibrate|Label"]
+
+[[app]]
+name = "Image Toolbox"
+package = "ru.tech.imageresizershrinker"
+kind = "media"
+steps = ["see Resize by Limits", "wait 3", "tap 65 75", "wait 2", "tap Single Edit", "see Pick Image"]
+
+[[app]]
+name = "Wolf Gallery"
+package = "dev.encgallery"
+kind = "media"
+steps = ["see Software-backed key only", "tap 93 95.5", "see Step 2 of 5"]
+
+[[app]]
+name = "Ferngeist"
+package = "com.tamimarafat.ferngeist"
+kind = "tool"
+steps = ["see No agents yet", "tap Pair your first", "see Run ferngeist pair"]

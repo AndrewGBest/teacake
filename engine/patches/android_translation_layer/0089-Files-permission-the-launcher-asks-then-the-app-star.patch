@@ -1,0 +1,280 @@
+From c1d5574a094b00b087c5bb324f7911913383ae0e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 10:40:18 +0000
+Subject: [PATCH] Files permission: the launcher asks, then the app starts
+ again; the settings page for all files access
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Activity.c   |  7 ++
+ src/api-impl/android/app/Activity.java        | 11 ++-
+ src/api-impl/android/atl/FilesPermission.java | 88 +++++++++++++++++++
+ .../android/content/pm/PackageInstaller.java  | 19 +++-
+ .../android/content/pm/PackageManager.java    | 18 +++-
+ src/api-impl/android/os/Environment.java      |  6 +-
+ src/api-impl/meson.build                      |  1 +
+ 7 files changed, 142 insertions(+), 8 deletions(-)
+ create mode 100644 src/api-impl/android/atl/FilesPermission.java
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index cf60a5f..11d757c 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -1,5 +1,6 @@
+ #include <gtk/gtk.h>
+ #include <gdk/wayland/gdkwayland.h>
++#include <gdk/x11/gdkx.h>
+ #include <libportal/portal.h>
+ 
+ #include <jni.h>
+@@ -1482,6 +1483,12 @@ JNIEXPORT jstring JNICALL Java_android_app_Activity_nativeWaitWindowHandle(JNIEn
+ 	return handle;
+ }
+ 
++JNIEXPORT jlong JNICALL Java_android_app_Activity_nativeWindowXid(JNIEnv *env, jclass class)
++{
++	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
++	return surface && GDK_IS_X11_SURFACE(surface) ? gdk_x11_surface_get_xid(surface) : 0;
++}
++
+ static gboolean window_ready_when_sized(gpointer user_data)
+ {
+ 	if (gtk_widget_get_width(GTK_WIDGET(window)) == 0)
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index af6327d..b6e850d 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -1775,6 +1775,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	 * another process started, over that process's window (parentHandle) */
+ 	public static native void nativeExportWindow();
+ 	public static native String nativeWaitWindowHandle(int timeoutMs);
++	/** @hide the app's window on X11, 0 on Wayland */
++	public static native long nativeWindowXid();
+ 	public static native void nativeShowWindowFor(String parentHandle, String appId);
+ 	/** @hide ATL: the number of the activities of this process */
+ 	public static native int nativeActivityCount();
+@@ -3048,7 +3050,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		if (requestCode < 0)
+ 			throw new IllegalArgumentException("requestCode should be >= 0");
+ 		// Like AOSP, the answer always arrives later on the main thread, here with the current grant state of each
+-		// permission. ATL asks the user for the microphone, the desktop for the camera; there is no other dialog
++		// permission. ATL asks the user for the microphone, its launcher for the files, the desktop for the camera
+ 		final String[] requested = permissions.clone();
+ 		final Runnable answer = new Runnable() {
+ 			public void run() {
+@@ -3058,6 +3060,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 				onRequestPermissionsResult(requestCode, requested, results, deviceId);
+ 			}
+ 		};
++		if (android.atl.FilesPermission.needsQuestion(java.util.Arrays.asList(requested)))
++			android.atl.FilesPermission.ask(() -> requestOthers(requested, answer));
++		else
++			requestOthers(requested, answer);
++	}
++
++	private void requestOthers(String[] requested, Runnable answer) {
+ 		if (java.util.Arrays.asList(requested).contains(android.Manifest.permission.RECORD_AUDIO)
+ 		    && android.atl.MicrophonePermission.needsQuestion())
+ 			new Handler(Looper.getMainLooper()).post(() -> android.atl.MicrophonePermission.ask(this, () -> answerPermissions(requested, answer)));
+diff --git a/src/api-impl/android/atl/FilesPermission.java b/src/api-impl/android/atl/FilesPermission.java
+new file mode 100644
+index 0000000..b227489
+--- /dev/null
++++ b/src/api-impl/android/atl/FilesPermission.java
+@@ -0,0 +1,88 @@
++package android.atl;
++
++import java.util.Arrays;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemClock;
++
++/* The user's files (storage, media, "all files access"): the launcher keeps the app away from them until the user
++ * allows it, names the permissions concerned in ATL_ASK_PERMISSIONS and has the question itself
++ * (ATL_ALLOW_FILES_COMMAND), since an app must not be able to answer it. A running process cannot get more rights than
++ * it began with, so after a yes the app starts again. */
++public final class FilesPermission {
++	private FilesPermission() {}
++
++	/** apps ask for one permission after the other; a no counts for all that were asked for at once */
++	private static final long ONE_QUESTION_MS = 1000;
++	private static final int ALLOWED = 0;
++	private static final int REFUSED = 3;
++
++	private static final Set<String> open = open();
++	private static int refused = "1".equals(System.getenv("ATL_REFUSED_ONCE")) ? 1 : 0;
++	private static long refusedAt = -ONE_QUESTION_MS;
++
++	private static Set<String> open() {
++		String list = System.getenv("ATL_ASK_PERMISSIONS");
++		return list != null && System.getenv("ATL_ALLOW_FILES_COMMAND") != null
++		    ? new HashSet<>(Arrays.asList(list.split(","))) : new HashSet<String>();
++	}
++
++	/** whether the app does not have the permission as the user has not allowed it (yet) */
++	public static boolean missing(String permission) {
++		return open.contains(permission);
++	}
++
++	/** as on Android: refused once, and the app may ask again */
++	public static synchronized boolean refusedOnce(String permission) {
++		return missing(permission) && refused == 1;
++	}
++
++	/** whether one of the permissions the app asks for needs the question */
++	public static synchronized boolean needsQuestion(List<String> permissions) {
++		if (refused > 1 || SystemClock.uptimeMillis() - refusedAt < ONE_QUESTION_MS)
++			return false;
++		List<String> requested = ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions;
++		for (String permission : permissions)
++			if (missing(permission) && requested.contains(permission))
++				return true;
++		return false;
++	}
++
++	/** asks; `then` runs on the main thread after a no. After a yes the app ends and is started again */
++	public static void ask(final Runnable then) {
++		final long xid = android.app.Activity.nativeWindowXid(); // the question stays above the app's window
++		android.app.Activity.nativeExportWindow();
++		new Thread("files permission") {
++			@Override
++			public void run() {
++				int status = REFUSED;
++				String handle = xid != 0 ? "x11:" + Long.toHexString(xid) : android.app.Activity.nativeWaitWindowHandle(500);
++				if (handle != null && xid == 0)
++					handle = "wayland:" + handle;
++				String app = ATLLoadedApp.getPrimaryApplication().pkg.packageName;
++				try {
++					status = new ProcessBuilder(System.getenv("ATL_ALLOW_FILES_COMMAND").trim().split("\\s+")[0],
++					                            "--allow-files", handle != null ? app + "@" + handle : app)
++					             .inheritIO().start().waitFor();
++				} catch (java.io.IOException | InterruptedException e) {
++					e.printStackTrace();
++				}
++				synchronized (FilesPermission.class) {
++					if (status == REFUSED)
++						refused++;
++					refusedAt = SystemClock.uptimeMillis();
++				}
++				final boolean allowed = status == ALLOWED;
++				new Handler(Looper.getMainLooper()).post(() -> {
++					if (allowed)
++						System.exit(android.os.Process.EXIT_RESTART);
++					then.run();
++				});
++			}
++		}.start();
++	}
++}
+diff --git a/src/api-impl/android/content/pm/PackageInstaller.java b/src/api-impl/android/content/pm/PackageInstaller.java
+index cae6f5f..ce67902 100644
+--- a/src/api-impl/android/content/pm/PackageInstaller.java
++++ b/src/api-impl/android/content/pm/PackageInstaller.java
+@@ -503,10 +503,25 @@ public class PackageInstaller {
+ 	 * intents; `result` (may be null) gets an activity result: RESULT_OK, RESULT_CANCELED, or 1
+ 	 * (RESULT_FIRST_USER, failed) like UninstallerActivity with EXTRA_RETURN_RESULT. */
+ 	public static boolean handlePackageIntent(Context context, Intent intent, final java.util.function.IntConsumer result) {
+-		Uri data = intent != null ? intent.getData() : null;
+-		if (data == null)
++		if (intent == null)
+ 			return false;
+ 		String action = intent.getAction();
++		/* the settings page for "all files access": the launcher's question */
++		if (android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION.equals(action)
++		    || android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION.equals(action)) {
++			final Runnable back = () -> {
++				if (result != null)
++					result.accept(0);
++			};
++			if (android.atl.FilesPermission.needsQuestion(Arrays.asList(android.Manifest.permission.MANAGE_EXTERNAL_STORAGE)))
++				android.atl.FilesPermission.ask(back);
++			else
++				new Handler(Looper.getMainLooper()).post(back);
++			return true;
++		}
++		Uri data = intent.getData();
++		if (data == null)
++			return false;
+ 		if ("package".equals(data.getScheme())) {
+ 			String packageName = data.getSchemeSpecificPart();
+ 			if (Intent.ACTION_DELETE.equals(action) || Intent.ACTION_UNINSTALL_PACKAGE.equals(action)) {
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 5248d4c..1755ff1 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2565,7 +2565,9 @@ public class PackageManager {
+ 	public boolean shouldShowRequestPermissionRationale(String permName) {
+ 		if (checkPermission(permName, android.atl.ATLLoadedApp.getPrimaryApplication().pkg.packageName) == PERMISSION_GRANTED)
+ 			return false;
+-		if (!deniedByUser(permName) && !(android.Manifest.permission.RECORD_AUDIO.equals(permName) && android.atl.MicrophonePermission.deniedOnce()))
++		if (android.atl.FilesPermission.missing(permName) && !android.atl.FilesPermission.refusedOnce(permName))
++			return false;
++		if (!deniedByUser(permName) && !android.atl.FilesPermission.refusedOnce(permName) && !(android.Manifest.permission.RECORD_AUDIO.equals(permName) && android.atl.MicrophonePermission.deniedOnce()))
+ 			return false;
+ 		try {
+ 			getPermissionInfo(permName, 0);
+@@ -2601,7 +2603,7 @@ public class PackageManager {
+ 	}
+ 
+ 	public int checkPermission(String permName, String pkgName) {
+-		if (deniedByUser(permName))
++		if (deniedByUser(permName) || android.atl.FilesPermission.missing(permName))
+ 			return PERMISSION_DENIED;
+ 		if (permName != null && permName.endsWith(".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"))
+ 			return PERMISSION_GRANTED;
+@@ -3189,6 +3191,18 @@ public class PackageManager {
+ 			}
+ 		}
+ 
++		/* the page of Android's settings that apps open for "all files access" (PackageInstaller.handlePackageIntent()) */
++		if (activity_info == null && intent.getComponent() == null
++		    && (android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION.equals(intent.getAction())
++		        || android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION.equals(intent.getAction()))) {
++			activity_info = new ActivityInfo();
++			activity_info.packageName = "com.android.settings";
++			activity_info.name = "com.android.settings.Settings$ManageExternalStorageActivity";
++			activity_info.exported = true;
++			activity_info.applicationInfo = new ApplicationInfo();
++			activity_info.applicationInfo.packageName = activity_info.packageName;
++		}
++
+ 		if (activity_info == null) {
+ 			return null;
+ 		}
+diff --git a/src/api-impl/android/os/Environment.java b/src/api-impl/android/os/Environment.java
+index 4f908b9..e88a1cb 100644
+--- a/src/api-impl/android/os/Environment.java
++++ b/src/api-impl/android/os/Environment.java
+@@ -872,12 +872,12 @@ public class Environment {
+ 		return Environment.MEDIA_UNKNOWN;
+ 	}
+ 
+-	/* As on Android, only an app whose manifest names the permission can be one (a file manager); it has it without
+-	 * the settings page. The others then ask for the folders they need (ACTION_OPEN_DOCUMENT_TREE). */
++	/* As on Android, only an app whose manifest names the permission can be one (a file manager), once the user has
++	 * allowed it (Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, PackageInstaller). The others then ask for the folders they need (ACTION_OPEN_DOCUMENT_TREE). */
+ 	public static boolean isExternalStorageManager() {
+ 		final String permission = android.Manifest.permission.MANAGE_EXTERNAL_STORAGE;
+ 		return android.atl.ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions.contains(permission)
+-		    && !android.content.pm.PackageManager.deniedByUser(permission);
++		    && !android.content.pm.PackageManager.deniedByUser(permission) && !android.atl.FilesPermission.missing(permission);
+ 	}
+ 
+ 	public static boolean isExternalStorageManager(File path) {
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 9eae4e2..48e55e6 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -455,6 +455,7 @@ srcs = [
+ 	'android/atl/ATLExternalStorageProvider.java',
+ 	'android/atl/ATLRawDocumentsProvider.java',
+ 	'android/atl/ATLSecrets.java',
++	'android/atl/FilesPermission.java',
+ 	'android/atl/MicrophonePermission.java',
+ 	'android/atl/ATLRemoteContentProvider.java',
+ 	'android/atl/ATLStubHits.java',

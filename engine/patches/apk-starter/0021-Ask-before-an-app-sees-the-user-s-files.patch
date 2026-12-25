@@ -1,0 +1,882 @@
+From 0762e4db11f13845f9460c0091f0575086c55844 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 10:40:18 +0000
+Subject: [PATCH] Ask before an app sees the user's files
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ po/apk-starter.pot                 | 17 ++++++++
+ po/cs.po                           | 17 ++++++++
+ po/de.po                           | 17 ++++++++
+ po/es.po                           | 17 ++++++++
+ po/fr.po                           | 17 ++++++++
+ po/it.po                           | 17 ++++++++
+ po/ja.po                           | 17 ++++++++
+ po/nl.po                           | 17 ++++++++
+ po/pl.po                           | 17 ++++++++
+ po/pt_BR.po                        | 17 ++++++++
+ po/ru.po                           | 17 ++++++++
+ po/uk.po                           | 17 ++++++++
+ po/zh_CN.po                        | 17 ++++++++
+ src/apk_starter/cli.py             | 49 +++++++++++++++++++---
+ src/apk_starter/confine.py         | 22 +++++++++-
+ src/apk_starter/gui.py             | 18 +++++---
+ src/apk_starter/install_request.py | 66 +++++++++++++++++++++++++++++-
+ src/apk_starter/launch.py          |  2 +
+ src/apk_starter/permissions.py     | 11 ++++-
+ src/apk_starter/run.py             |  8 +++-
+ src/apk_starter/settings.py        | 11 +++--
+ tests/test_permissions.py          | 60 +++++++++++++++++++++++++++
+ 22 files changed, 447 insertions(+), 21 deletions(-)
+
+diff --git a/po/apk-starter.pot b/po/apk-starter.pot
+index 554aed2..8b1111f 100644
+--- a/po/apk-starter.pot
++++ b/po/apk-starter.pot
+@@ -963,6 +963,23 @@ msgstr ""
+ msgid "Uninstalling {app} cancelled"
+ msgstr ""
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr ""
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr ""
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr ""
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr ""
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/cs.po b/po/cs.po
+index facb34a..59628fe 100644
+--- a/po/cs.po
++++ b/po/cs.po
+@@ -1025,6 +1025,23 @@ msgstr "žádná obrazovka pro dotaz na odinstalaci {app}"
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Odinstalace {app} zrušena"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "Povolit aplikaci {app} používat vaše soubory?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "Uvidí pak vaše obrázky, videa, hudbu a dokumenty a bude moci měnit obsah složky Stažené."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "Nepovolit"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Povolit"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/de.po b/po/de.po
+index ab4eb24..9f14e6b 100644
+--- a/po/de.po
++++ b/po/de.po
+@@ -1036,6 +1036,23 @@ msgstr "keine Anzeige, um zu fragen, ob {app} deinstalliert werden soll"
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Deinstallation von {app} abgebrochen"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "{app} erlauben, deine Dateien zu verwenden?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "Die App kann dann deine Bilder, Videos, Musik und Dokumente sehen und ändern, was in Downloads liegt."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "Nicht erlauben"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Erlauben"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/es.po b/po/es.po
+index a21743f..f7e06d2 100644
+--- a/po/es.po
++++ b/po/es.po
+@@ -1033,6 +1033,23 @@ msgstr "no hay pantalla para preguntar si desinstalar {app}"
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Desinstalación de {app} cancelada"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "¿Permitir que {app} use tus archivos?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "Podrá ver tus imágenes, vídeos, música y documentos, y cambiar lo que hay en Descargas."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "No permitir"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Permitir"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/fr.po b/po/fr.po
+index b5f586c..4fc2949 100644
+--- a/po/fr.po
++++ b/po/fr.po
+@@ -1046,6 +1046,23 @@ msgstr "aucun écran pour demander s’il faut désinstaller {app}"
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Désinstallation de {app} annulée"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "Autoriser {app} à utiliser vos fichiers ?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "Elle pourra alors voir vos images, vidéos, musiques et documents, et modifier le contenu de Téléchargements."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "Ne pas autoriser"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Autoriser"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/it.po b/po/it.po
+index c3c4c17..e707240 100644
+--- a/po/it.po
++++ b/po/it.po
+@@ -1032,6 +1032,23 @@ msgstr "nessuno schermo per chiedere se disinstallare {app}"
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Disinstallazione di {app} annullata"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "Consentire a {app} di usare i tuoi file?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "Potrà vedere le tue immagini, i video, la musica e i documenti, e modificare il contenuto di Scaricati."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "Non consentire"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Consenti"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/ja.po b/po/ja.po
+index 75270c6..bcdefb8 100644
+--- a/po/ja.po
++++ b/po/ja.po
+@@ -1027,6 +1027,23 @@ msgstr "{app} をアンインストールするか確認する画面がありま
+ msgid "Uninstalling {app} cancelled"
+ msgstr "{app} のアンインストールをキャンセルしました"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "{app} にファイルの使用を許可しますか？"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "アプリは画像、動画、音楽、ドキュメントを見ることができ、ダウンロードの内容を変更できるようになります。"
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "許可しない"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "許可"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/nl.po b/po/nl.po
+index 84ac57e..2acf069 100644
+--- a/po/nl.po
++++ b/po/nl.po
+@@ -1031,6 +1031,23 @@ msgstr "geen scherm om te vragen of {app} verwijderd moet worden"
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Verwijderen van {app} geannuleerd"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "{app} toestaan je bestanden te gebruiken?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "De app kan dan je afbeeldingen, video's, muziek en documenten zien, en wijzigen wat er in Downloads staat."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "Niet toestaan"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Toestaan"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/pl.po b/po/pl.po
+index e7617ed..2c5f641 100644
+--- a/po/pl.po
++++ b/po/pl.po
+@@ -1032,6 +1032,23 @@ msgstr "brak ekranu, aby zapytać o odinstalowanie {app}"
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Odinstalowanie {app} anulowane"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "Zezwolić aplikacji {app} na używanie twoich plików?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "Będzie ona mogła zobaczyć twoje obrazy, filmy, muzykę i dokumenty oraz zmieniać zawartość folderu Pobrane."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "Nie zezwalaj"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Zezwól"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/pt_BR.po b/po/pt_BR.po
+index ef4be13..c8b22eb 100644
+--- a/po/pt_BR.po
++++ b/po/pt_BR.po
+@@ -1031,6 +1031,23 @@ msgstr "nenhuma tela para perguntar se {app} deve ser desinstalado"
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Desinstalação de {app} cancelada"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "Permitir que {app} use seus arquivos?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "Ele poderá ver suas imagens, vídeos, músicas e documentos, e alterar o que está em Downloads."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "Não permitir"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Permitir"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/ru.po b/po/ru.po
+index 669e5d0..f67f1e4 100644
+--- a/po/ru.po
++++ b/po/ru.po
+@@ -1027,6 +1027,23 @@ msgstr "нет экрана, чтобы спросить об удалении {
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Удаление {app} отменено"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "Разрешить {app} использовать ваши файлы?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "Приложение сможет видеть ваши изображения, видео, музыку и документы и изменять содержимое папки «Загрузки»."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "Не разрешать"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Разрешить"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/uk.po b/po/uk.po
+index 687dbe5..74bef77 100644
+--- a/po/uk.po
++++ b/po/uk.po
+@@ -1029,6 +1029,23 @@ msgstr "немає екрана, щоб запитати про видаленн
+ msgid "Uninstalling {app} cancelled"
+ msgstr "Видалення {app} скасовано"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "Дозволити {app} використовувати ваші файли?"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "Застосунок зможе бачити ваші зображення, відео, музику й документи та змінювати вміст теки «Завантаження»."
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "Не дозволяти"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "Дозволити"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/po/zh_CN.po b/po/zh_CN.po
+index 7524f3c..73253c4 100644
+--- a/po/zh_CN.po
++++ b/po/zh_CN.po
+@@ -994,6 +994,23 @@ msgstr "没有可用于询问是否卸载 {app} 的显示器"
+ msgid "Uninstalling {app} cancelled"
+ msgstr "已取消卸载 {app}"
+ 
++#: src/apk_starter/install_request.py
++#, python-brace-format
++msgid "Allow {app} to use your files?"
++msgstr "允许 {app} 使用您的文件吗？"
++
++#: src/apk_starter/install_request.py
++msgid "It can then see your pictures, videos, music and documents, and change what is in Downloads."
++msgstr "该应用将能查看您的图片、视频、音乐和文档，并能更改“下载”中的内容。"
++
++#: src/apk_starter/install_request.py
++msgid "Don't allow"
++msgstr "不允许"
++
++#: src/apk_starter/install_request.py
++msgid "Allow"
++msgstr "允许"
++
+ #: src/apk_starter/launch.py:31
+ #, python-brace-format
+ msgid "invalid --size, expected WxH: {value}"
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index 13ca2e5..aaea514 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -21,11 +21,11 @@ from .apkinfo import PACKAGE_RE, ApkInfo, read_apk_info, read_icon
+ from .errors import ApkError, NoMenuEntry, SignatureConflict, StarterError, UsageError, describe_error
+ from .i18n import _
+ from . import alarms, androidroot, confine, dexopt, diag, i18n, isolation, shaders, splits
+-from .permissions import denied_permissions
++from .permissions import FILES, denied_permissions, files_open
+ from .launch import (DEFAULT_SIZE, build_command, build_env, cached_apk_info, parse_size, prepare_apk,
+                      remember_size, remembered_size, sdk_for)
+ from .paths import PROFILE_RE, Paths, apply_profile
+-from .settings import load_settings
++from .settings import load_settings, save_settings
+ from .run import (read_build_info, run_atl)
+ 
+ VERSION = "0.9.6"
+@@ -46,7 +46,8 @@ RUN_REF = f"{APP_ID}//{_PROFILE}" if PROFILE_RE.fullmatch(_PROFILE) else APP_ID
+ # its own window.
+ # Another launcher that makes the entries itself says so with APK_STARTER_MENU_ENTRIES=0.
+ MENU_ENTRIES = RUN_REF == APP_ID and os.environ.get("APK_STARTER_MENU_ENTRIES") != "0"
+-VALUE_OPTIONS = ("--sdk", "--size", "--uri", "--install", "--install-request", "--remove", "--uninstall-request", "--details", "--alarm")
++VALUE_OPTIONS = ("--sdk", "--size", "--uri", "--install", "--install-request", "--remove", "--uninstall-request", "--details", "--allow-files",
++                 "--alarm")
+ DISPLAY_VARS = ("WAYLAND_DISPLAY", "DISPLAY")
+ 
+ 
+@@ -452,6 +453,9 @@ def remove_app(paths: Paths, pkg: str, purge: bool) -> list[str]:
+             _delete_data(paths, pkg)
+             code.append(paths.data(pkg))
+         dexopt.remove_code(paths, *code)   # often larger than the app
++        settings = load_settings(paths.settings())
++        if settings.app(pkg).allowed or settings.app(pkg).refused:      # installed again, it asks again, as on Android
++            save_settings(paths.settings(), settings.with_app(pkg, allowed=(), refused=()))
+     return warnings
+ 
+ 
+@@ -499,6 +503,7 @@ def _parser() -> argparse.ArgumentParser:
+     g.add_argument("--install-request", metavar="APK", help=argparse.SUPPRESS)  # from an app store, via ATL
+     g.add_argument("--uninstall-request", metavar="PACKAGE", help=argparse.SUPPRESS)  # likewise
+     g.add_argument("--details", metavar="PACKAGE", help=argparse.SUPPRESS)  # an app's settings: the window
++    g.add_argument("--allow-files", metavar="PACKAGE", help=argparse.SUPPRESS)  # an app wants the user's files
+     g.add_argument("--alarm", metavar="PACKAGE", help=argparse.SUPPRESS)  # an alarm of the app is due (alarms.py)
+     g.add_argument("--setup-microg-window", action="store_true", help=argparse.SUPPRESS)  # microG offered: the window
+     g.add_argument("--setup-aurora", action="store_true",
+@@ -598,6 +603,9 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
+     if args.uninstall_request:
+         from . import install_request
+         return install_request.run_uninstall(paths, env, args.uninstall_request)
++    if args.allow_files:
++        from . import install_request
++        return install_request.allow_files(paths, env, args.allow_files)
+     if args.details:
+         from . import gui
+         return gui.run(paths, env, show=args.details)
+@@ -754,9 +762,14 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+                 rc = run_atl(sandbox.command(cmd, child_env), dict(env), None, {}, ended)
+         elif confine.enabled(env):                 # in this sandbox, but only with its own files
+             opened = [Path(unquote(urlsplit(a[6:]).path)) for a in atl_args if a.startswith("--uri=file:")]
+-            with confine.Confined(paths, info, app_id, env, denied_permissions(mine.denied), opened,
+-                                  child_env) as confined:
+-                rc = run_atl(cmd, confined.child_env(child_env), None, {}, ended, confined.apply)
++            if not args.alarm and info.target_sdk is not None and info.target_sdk < 23:
++                _allow_files_first(paths, info, env)
++            denied = _files_and_denied(paths, info, child_env)
++            with confine.Confined(paths, info, app_id, env, denied, opened, child_env) as confined:
++                def renew() -> tuple[dict[str, str], Callable[[], None] | None]:
++                    confined.renew(_files_and_denied(paths, info, child_env))
++                    return confined.child_env(child_env), confined.apply
++                rc = run_atl(cmd, confined.child_env(child_env), None, {}, ended, confined.apply, renew)
+         else:
+             rc = run_atl(cmd, child_env, None, {}, ended)
+         _tell_crash(env, info.label, rc, ended.get("gpu_lost", False))
+@@ -775,6 +788,30 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+         background.join(COMPILE_GRACE_S)
+ 
+ 
++def _files_and_denied(paths: Paths, info: ApkInfo, child_env: dict[str, str]) -> list[str]:
++    """What the user switched off for the app, and the files until the user allows them: ATL then asks through
++    ATL_ALLOW_FILES_COMMAND and starts the app again, since a running process cannot get more than it began with."""
++    app = load_settings(paths.settings()).app(info.package)
++    denied = denied_permissions(app.denied)
++    for name in ("ATL_ASK_PERMISSIONS", "ATL_REFUSED_ONCE"):
++        child_env.pop(name, None)
++    if files_open(info.permissions, app.allowed, app.denied):
++        files = denied_permissions([FILES])
++        child_env["ATL_ASK_PERMISSIONS"] = ",".join(files)
++        if FILES in app.refused:
++            child_env["ATL_REFUSED_ONCE"] = "1"
++        denied += files
++    return denied
++
++
++def _allow_files_first(paths: Paths, info: ApkInfo, env: Mapping[str, str]) -> None:
++    """An app from before Android 6 does not ask; Android then does it when the app is opened for the first time."""
++    app = load_settings(paths.settings()).app(info.package)
++    if files_open(info.permissions, app.allowed, app.denied):
++        from . import install_request
++        install_request.allow_files(paths, env, info.package)
++
++
+ def _prepare_start(paths: Paths, env: Mapping[str, str], pkg: str, apk: Path) -> list[str]:
+     """Before ATL: runtime if needed (e.g. after a Flatpak update), the app with QUICK if it has no current
+     code (direct start, F180), its native libraries meanwhile. Returns the APKs to compile with FULL in the
+diff --git a/src/apk_starter/confine.py b/src/apk_starter/confine.py
+index 6ac9773..12aee38 100644
+--- a/src/apk_starter/confine.py
++++ b/src/apk_starter/confine.py
+@@ -9,7 +9,7 @@ An app can use:
+ - its data folder and XDG folders of its own; ART's code and the installed APKs read only, as on Android;
+ - microG's data (Play Services run in the app's own process) and the keyring of ATL's accounts;
+ - the user's Pictures, Videos, Music and Documents (read only) and Downloads, if its manifest names the permission for
+-  them and it is not switched off in the window. Without it, it gets a folder of its own in Downloads, where also goes
++  them and the user allows it when the app asks. Without it, it gets a folder of its own in Downloads, where also goes
+   what an app saves in Music, Pictures, ... (ATL's saved_files.c);
+ - the internet, if its manifest asks for android.permission.INTERNET.
+ 
+@@ -30,7 +30,9 @@ import secrets
+ import shutil
+ import socket
+ import struct
++import subprocess
+ import sys
++import threading
+ from collections.abc import Callable, Iterable, Mapping
+ from pathlib import Path
+ 
+@@ -159,6 +161,7 @@ class Confined(isolation.Sandbox):
+         self.relay, self.bus = self.sockets / f"{name}.relay", self.sockets / f"{name}.bus"
+         self.saved: Path | None = None          # the app's folder in Downloads
+         self.apply: Callable[[], None] | None = None
++        self._asking = threading.Lock()
+ 
+     def open(self) -> None:
+         self.sockets.mkdir(parents=True, exist_ok=True)
+@@ -179,6 +182,23 @@ class Confined(isolation.Sandbox):
+         self._start_relay()
+         self.apply = self._prepare(self._rules())
+ 
++    def renew(self, denied: Iterable[str]) -> None:
++        """The app starts again, and the user may have allowed more than at its first start."""
++        os.close(self._ruleset_fd)
++        self.apply = None
++        self.denied = tuple(denied)
++        self._prepare_home(self._desktop_config())
++        self.apply = self._prepare(self._rules())
++
++    def run_request(self, request: dict, fds: list[int]) -> int:
++        argv = request.get("argv")
++        if isinstance(argv, list) and len(argv) == 2 and argv[0] == "--allow-files" and isinstance(argv[1], str) \
++                and argv[1].partition("@")[0] == self.pkg and len(fds) == 2:
++            with self._asking:                                  # out here, where the app cannot answer for the user
++                return subprocess.run([str(self.paths.program()), *argv], env=dict(self.env),
++                                      stdin=subprocess.DEVNULL, stdout=fds[0], stderr=fds[1]).returncode
++        return super().run_request(request, fds)
++
+     def bus_rules(self) -> list[str]:
+         """What the Flatpak may do on the session bus (its manifest and what Flatpak always allows), without
+         org.freedesktop.portal.Flatpak."""
+diff --git a/src/apk_starter/gui.py b/src/apk_starter/gui.py
+index 97c9359..2423e8d 100644
+--- a/src/apk_starter/gui.py
++++ b/src/apk_starter/gui.py
+@@ -9,7 +9,7 @@ import threading
+ from collections.abc import Callable, Mapping
+ from pathlib import Path
+ 
+-from . import aurora, dexopt, diag, microg, permissions, splits, theme
++from . import aurora, confine, dexopt, diag, microg, permissions, splits, theme
+ from .cli import (APP_ID, ENTRY_PREFIX, add_menu_entry, clear_data, has_menu_entry, install_files, lang_from_env,
+                   microg_hint, native_notice, prepare_all, remove_app, remove_menu_entry, setup_microg, VERSION)
+ from .apkinfo import read_apk_info
+@@ -823,13 +823,21 @@ class Window(Gtk.ApplicationWindow):
+             box.append(label(_("Permissions"), "section-title"))
+ 
+         def switched(sw: Gtk.Switch, _param, pkg=r.package, key="") -> None:
+-            denied = set(load_settings(self.paths.settings()).app(pkg).denied)
+-            denied = denied - {key} if sw.get_active() else denied | {key}
+-            self.save_app_setting(pkg, denied=tuple(k for k, _l, _p in permissions.GROUPS if k in denied))
++            mine = load_settings(self.paths.settings()).app(pkg)
++            denied, allowed = set(mine.denied) - {key}, set(mine.allowed) - {key}
++            if not sw.get_active():
++                denied.add(key)
++            elif key == permissions.FILES:
++                allowed.add(key)
++            self.save_app_setting(pkg, denied=tuple(k for k, _l, _p in permissions.GROUPS if k in denied),
++                                  allowed=tuple(allowed), refused=tuple(k for k in mine.refused if k != key))
+         for key in keys:
+             row = Gtk.Box(spacing=12)
+             row.append(label(_(permissions.LABELS[key]), hexpand=True))
+-            sw = Gtk.Switch(active=key not in app.denied, valign=Gtk.Align.CENTER)
++            on = key not in app.denied
++            if key == permissions.FILES and confine.enabled(self.env):      # until the user allows it
++                on = key in app.allowed
++            sw = Gtk.Switch(active=on, valign=Gtk.Align.CENTER)
+             sw.connect("notify::active", switched, r.package, key)
+             row.append(sw)
+             box.append(row)
+diff --git a/src/apk_starter/install_request.py b/src/apk_starter/install_request.py
+index 05acbd5..4fd115d 100644
+--- a/src/apk_starter/install_request.py
++++ b/src/apk_starter/install_request.py
+@@ -10,7 +10,7 @@ import sys
+ from collections.abc import Mapping
+ from pathlib import Path
+ 
+-from .apkinfo import ApkInfo
++from .apkinfo import PACKAGE_RE, ApkInfo
+ from .errors import ApkError, SignatureConflict, StarterError, describe_error
+ from .i18n import _
+ from .paths import Paths
+@@ -56,7 +56,35 @@ def ask(info: ApkInfo, installer: str, update: bool, env: Mapping[str, str]) ->
+     return bool(answer and answer[0])
+ 
+ 
+-def _dialog(env: Mapping[str, str], heading: str, body: str, buttons: list[tuple[str, str]]) -> str | None:
++def _stay_above(dialog, parent: str) -> None:
++    """Above the window of an app, another process: "x11:ID" or "wayland:HANDLE" (xdg-foreign), as portals name it."""
++    kind, _colon, handle = parent.partition(":")
++    import importlib
++    import gi
++    try:                                        # adds the calls below to the surface
++        backend = {"wayland": "GdkWayland", "x11": "GdkX11"}[kind]
++        gi.require_version(backend, "4.0")
++        importlib.import_module(f"gi.repository.{backend}")
++    except (KeyError, ValueError, ImportError):
++        return
++    dialog.set_transient_for(None)              # the hidden window
++    dialog.realize()
++    surface = dialog.get_surface()
++    if kind == "wayland" and hasattr(surface, "set_transient_for_exported"):
++        surface.set_transient_for_exported(handle)
++    elif kind == "x11" and hasattr(surface, "get_xid") and re.fullmatch("[0-9a-f]{1,8}", handle):
++        import ctypes
++        x11 = ctypes.CDLL("libX11.so.6")
++        x11.XOpenDisplay.restype = ctypes.c_void_p
++        display = ctypes.c_void_p(x11.XOpenDisplay(None))
++        if display:
++            surface.get_display().sync()        # the server knows the new window
++            x11.XSetTransientForHint(display, ctypes.c_ulong(surface.get_xid()), ctypes.c_ulong(int(handle, 16)))
++            x11.XCloseDisplay(display)
++
++
++def _dialog(env: Mapping[str, str], heading: str, body: str, buttons: list[tuple[str, str]],
++            parent: str = "") -> str | None:
+     """A message or question in a small window of its own, like ask(); the button chosen, None without a display."""
+     if not any(env.get(v) for v in ("WAYLAND_DISPLAY", "DISPLAY")):
+         return None
+@@ -73,6 +101,8 @@ def _dialog(env: Mapping[str, str], heading: str, body: str, buttons: list[tuple
+         owner = Gtk.ApplicationWindow(application=a, title="APK Starter")
+         d = Dialog(owner, heading, body, buttons, then=lambda rid: (answer.append(rid), a.quit()))
+         d.set_application(a)
++        if parent:
++            _stay_above(d, parent)
+         d.present()
+     app.connect("activate", activate)
+     app.run([sys.argv[0]])
+@@ -197,3 +227,35 @@ def run_uninstall(paths: Paths, env: Mapping[str, str], pkg: str) -> int:
+     except (StarterError, OSError) as e:
+         _say(describe_error(e))
+         return STATUS_FAILURE
++
++
++def allow_files(paths: Paths, env: Mapping[str, str], request: str) -> int:
++    """The app wants the user's files (permissions.FILES). Exit status 0: allowed, 3: not. As on Android, a second
++    «no» is final; the window of APK Starter has the switch."""
++    from .cli import cached_apk_info, lang_from_env, read_apk_info
++    from .permissions import FILES, files_open
++    from .settings import load_settings, save_settings
++    pkg, _at, window = request.partition("@")       # the package, and the app's window to stay above
++    if not PACKAGE_RE.fullmatch(pkg) or not paths.meta(pkg).is_file():
++        return STATUS_FAILURE
++    info = cached_apk_info(paths, paths.apk(pkg), lang_from_env(env), read_apk_info)
++    app = load_settings(paths.settings()).app(pkg)
++    if FILES in app.allowed:
++        return STATUS_SUCCESS
++    if not files_open(info.permissions, app.allowed, app.denied):
++        return STATUS_ABORTED
++    answer = _dialog(env, _("Allow {app} to use your files?").format(app=info.label),
++                     _("It can then see your pictures, videos, music and documents, and change what is in Downloads."),
++                     [("no", _("Don't allow")), ("yes", _("Allow"))], window)
++    if answer is None:
++        return STATUS_FAILURE
++    settings = load_settings(paths.settings())              # another window may have changed them meanwhile
++    app = settings.app(pkg)
++    if answer == "yes":
++        change = {"allowed": (*app.allowed, FILES), "refused": tuple(k for k in app.refused if k != FILES)}
++    elif FILES in app.refused:
++        change = {"denied": (*app.denied, FILES), "refused": tuple(k for k in app.refused if k != FILES)}
++    else:
++        change = {"refused": (*app.refused, FILES)}
++    save_settings(paths.settings(), settings.with_app(pkg, **change))
++    return STATUS_SUCCESS if answer == "yes" else STATUS_ABORTED
+diff --git a/src/apk_starter/launch.py b/src/apk_starter/launch.py
+index 21e7a7a..1bc6f55 100644
+--- a/src/apk_starter/launch.py
++++ b/src/apk_starter/launch.py
+@@ -113,6 +113,7 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]
+     env.pop("ATL_DENIED_PERMISSIONS", None)
+     if app.denied:                                  # switched off in the window: ATL answers «denied»
+         env["ATL_DENIED_PERMISSIONS"] = ",".join(permissions.denied_permissions(app.denied))
++    env.pop("ATL_ASK_PERMISSIONS", None)
+     env.pop("ATL_MOUSE_AS_TOUCH", None)
+     if app.mouse_as_touch:                          # switched on in the window: the left mouse button is a finger
+         env["ATL_MOUSE_AS_TOUCH"] = "1"
+@@ -126,6 +127,7 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]
+         env["APK_STARTER_LOCALE"] = locale
+     env["ATL_LAUNCH_COMMAND"] = str(paths.program())   # "Open" in the store: the starter starts the package
+     env["ATL_UNINSTALL_COMMAND"] = f"{paths.program()} --uninstall-request"     # ACTION_DELETE (package:)
++    env["ATL_ALLOW_FILES_COMMAND"] = f"{paths.program()} --allow-files"  # for the permissions in ATL_ASK_PERMISSIONS
+     env["ATL_APP_DETAILS_COMMAND"] = f"{paths.program()} --details"   # ACTION_APPLICATION_DETAILS_SETTINGS
+     env.pop("ATL_APP_ICON", None)
+     if paths.icon(pkg).is_file():
+diff --git a/src/apk_starter/permissions.py b/src/apk_starter/permissions.py
+index 0244dc1..4783461 100644
+--- a/src/apk_starter/permissions.py
++++ b/src/apk_starter/permissions.py
+@@ -1,6 +1,7 @@
+ """Permissions per app (Spec 18, Phase 3): Android's dangerous permissions by group, as the system's settings show
+ them. A group switched off in the window is remembered per app (settings.json) and reaches ATL as the permissions it
+-answers «denied» (ATL_DENIED_PERMISSIONS); the default is as before: all allowed."""
++answers «denied» (ATL_DENIED_PERMISSIONS); the default is as before: all allowed, except for the user's files: where
++each app has an area of its own (confine.py), the user is asked first (settings.AppSettings.allowed)."""
+ from collections.abc import Iterable
+ 
+ from .i18n import N_
+@@ -18,13 +19,14 @@ GROUPS = (
+                             "WRITE_CALL_LOG", "ANSWER_PHONE_CALLS")),
+     ("sms", N_("SMS"), ("SEND_SMS", "RECEIVE_SMS", "READ_SMS")),
+     ("storage", N_("Files and media"), ("READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE", "READ_MEDIA_IMAGES",
+-                                        "READ_MEDIA_VIDEO", "READ_MEDIA_AUDIO")),
++                                        "READ_MEDIA_VIDEO", "READ_MEDIA_AUDIO", "MANAGE_EXTERNAL_STORAGE")),
+     ("nearby", N_("Nearby devices"), ("BLUETOOTH_SCAN", "BLUETOOTH_CONNECT", "BLUETOOTH_ADVERTISE",
+                                       "NEARBY_WIFI_DEVICES")),
+     ("sensors", N_("Body sensors"), ("BODY_SENSORS",)),
+     ("activity", N_("Physical activity"), ("ACTIVITY_RECOGNITION",)),
+     ("notifications", N_("Notifications"), ("POST_NOTIFICATIONS",)),
+ )
++FILES = "storage"                       # the group that the Starter asks for
+ LABELS = {key: label for key, label, _p in GROUPS}
+ 
+ 
+@@ -37,3 +39,8 @@ def groups(requested: Iterable[str]) -> list[str]:
+ def denied_permissions(denied: Iterable[str]) -> list[str]:
+     off = set(denied)
+     return sorted(P + p for key, _label, perms in GROUPS if key in off for p in perms)
++
++
++def files_open(requested: Iterable[str], allowed: Iterable[str], denied: Iterable[str]) -> bool:
++    """Does the app want the user's files, and has the user neither allowed nor refused them?"""
++    return FILES in groups(requested) and FILES not in {*allowed, *denied}
+diff --git a/src/apk_starter/run.py b/src/apk_starter/run.py
+index 5db710e..c985849 100644
+--- a/src/apk_starter/run.py
++++ b/src/apk_starter/run.py
+@@ -94,10 +94,12 @@ def _emit_stderr(chunk: bytes) -> None:
+ 
+ 
+ def run_atl(cmd: list[str], env: dict[str, str], log: Path | None, header: dict[str, str],
+-            ended: dict | None = None, confine: Callable[[], None] | None = None) -> int:
++            ended: dict | None = None, confine: Callable[[], None] | None = None,
++            renew: Callable[[], tuple[dict[str, str], Callable[[], None] | None]] | None = None) -> int:
+     """ATL's exit status (128+N for signal N, also when ART reported a fatal signal N and then hard-exited);
+     `ended` gets "gpu_lost": True if the graphics driver reported a lost GPU;
+-    `confine` runs in the new process before ATL (confine.py)."""
++    `confine` runs in the new process before ATL (confine.py);
++    `renew` gives the environment and `confine` anew when the app starts again: the user may have allowed more."""
+     logf = None
+     if log is not None:
+         try:
+@@ -116,6 +118,8 @@ def run_atl(cmd: list[str], env: dict[str, str], log: Path | None, header: dict[
+         if rc != EXIT_RESTART or restarts == MAX_RESTARTS:
+             break
+         restarts += 1
++        if renew is not None:
++            env, confine = renew()
+         if logf:
+             logf.write(("" if last == b"\n" else "\n").encode() + f"{HEADER_PREFIX}restart\n".encode())
+             logf.flush()
+diff --git a/src/apk_starter/settings.py b/src/apk_starter/settings.py
+index 86a518b..9b45a21 100644
+--- a/src/apk_starter/settings.py
++++ b/src/apk_starter/settings.py
+@@ -16,6 +16,8 @@ class AppSettings:
+     debug: bool = False                 # «Debug» ticked: every start of the app is recorded (archive cleaned)
+     debug_full: bool = False            # «Debug full» ticked: likewise, the archive keeps everything (it wins over debug)
+     denied: tuple[str, ...] = ()        # permission groups switched off (permissions.GROUPS)
++    allowed: tuple[str, ...] = ()       # permission groups the user allowed when the app asked (permissions.FILES)
++    refused: tuple[str, ...] = ()       # refused once: asked once more, as Android does, then `denied`
+     sdk: int | None = None              # Android version pinned for the app; None = its targetSdk (launch.sdk_for)
+     mouse_as_touch: bool = False        # «Mouse as touch»: ATL_MOUSE_AS_TOUCH, the left button is a finger
+ 
+@@ -37,10 +39,12 @@ def _app(d: object, default_titlebar: str) -> AppSettings:
+     if not isinstance(d, dict):
+         return AppSettings(titlebar=default_titlebar)
+     titlebar = d.get("titlebar") if d.get("titlebar") in TITLEBARS else default_titlebar
+-    denied = d.get("denied") if isinstance(d.get("denied"), list) else []
++
++    def names(key: str) -> tuple[str, ...]:
++        return tuple(x for x in d[key] if isinstance(x, str)) if isinstance(d.get(key), list) else ()
+     return AppSettings(titlebar=titlebar, debug=d.get("debug") is True,
+                        debug_full=d.get("debug_full") is True,
+-                       denied=tuple(x for x in denied if isinstance(x, str)),
++                       denied=names("denied"), allowed=names("allowed"), refused=names("refused"),
+                        sdk=d["sdk"] if type(d.get("sdk")) is int and d["sdk"] in SDK_CHOICES else None,
+                        mouse_as_touch=d.get("mouse_as_touch") is True)
+ 
+@@ -62,7 +66,8 @@ def load_settings(path: Path) -> Settings:
+ def save_settings(path: Path, settings: Settings) -> None:
+     path.parent.mkdir(parents=True, exist_ok=True)
+     d = {"apps": {k: {"titlebar": v.titlebar, "debug": v.debug, **({"debug_full": True} if v.debug_full else {}),
+-                     **({"denied": list(v.denied)} if v.denied else {}),
++                     **{key: list(value) for key, value in (("denied", v.denied), ("allowed", v.allowed),
++                                                            ("refused", v.refused)) if value},
+                      **({"sdk": v.sdk} if v.sdk is not None else {}),
+                      **({"mouse_as_touch": True} if v.mouse_as_touch else {})}
+                   for k, v in settings.apps.items()}}
+diff --git a/tests/test_permissions.py b/tests/test_permissions.py
+index 674f4a4..e66ca60 100644
+--- a/tests/test_permissions.py
++++ b/tests/test_permissions.py
+@@ -35,3 +35,63 @@ def test_switch_is_remembered_per_app_and_reaches_atl(tmp_path):
+         "android.permission.ACCESS_BACKGROUND_LOCATION", "android.permission.ACCESS_COARSE_LOCATION",
+         "android.permission.ACCESS_FINE_LOCATION", "android.permission.CAMERA"]
+     assert "ATL_DENIED_PERMISSIONS" not in build_env(p, "org.b", {"ATL_DENIED_PERMISSIONS": "x"})
++
++
++STORAGE = "android.permission.READ_MEDIA_IMAGES"
++
++
++def installed(tmp_path, monkeypatch, answers):
++    """An app that wants the user's files, and what the user will say."""
++    from types import SimpleNamespace
++    from apk_starter import cli, install_request
++    p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
++    p.meta("org.a").parent.mkdir(parents=True)
++    p.meta("org.a").write_text("{}")
++    info = SimpleNamespace(package="org.a", label="A", permissions=[STORAGE], target_sdk=36)
++    monkeypatch.setattr(cli, "cached_apk_info", lambda *a: info)
++    monkeypatch.setattr(install_request, "_dialog", lambda *a: answers.pop(0))
++    return p, info, install_request.allow_files
++
++
++def test_the_users_files_are_asked_for(tmp_path, monkeypatch):
++    from apk_starter.cli import _files_and_denied
++    answers = ["no", "yes"]
++    p, info, allow = installed(tmp_path, monkeypatch, answers)
++    env = {}
++    assert STORAGE in _files_and_denied(p, info, env) and STORAGE in env["ATL_ASK_PERMISSIONS"].split(",")
++    assert "ATL_REFUSED_ONCE" not in env
++    assert allow(p, {}, "org.a") == 3
++    assert STORAGE in _files_and_denied(p, info, env) and env["ATL_REFUSED_ONCE"] == "1"
++    assert allow(p, {}, "org.a@x11:1") == 0
++    assert _files_and_denied(p, info, env) == [] and env == {}
++    assert allow(p, {}, "org.a") == 0 and answers == []             # not asked again
++
++
++def test_a_second_no_is_final(tmp_path, monkeypatch):
++    from apk_starter.cli import _files_and_denied
++    p, info, allow = installed(tmp_path, monkeypatch, ["no", "no"])
++    assert [allow(p, {}, "org.a") for _ in range(3)] == [3, 3, 3]
++    env = {}
++    assert STORAGE in _files_and_denied(p, info, env) and env == {}     # refused, and ATL has nothing to ask
++
++
++def test_only_apps_that_want_files_are_asked_about():
++    assert permissions.files_open([STORAGE], (), ())
++    assert permissions.files_open(["android.permission.MANAGE_EXTERNAL_STORAGE"], (), ())
++    assert not permissions.files_open(ASKED, (), ())
++    assert not permissions.files_open([STORAGE], ("storage",), ()) and not permissions.files_open([STORAGE], (), ("storage",))
++
++
++def test_an_app_asks_for_itself_only(tmp_path, monkeypatch):
++    import subprocess
++    from types import SimpleNamespace
++    import pytest
++    from apk_starter import confine
++    p = Paths(tmp_path / "d", tmp_path / "c", Path("/app"))
++    box = confine.Confined(p, SimpleNamespace(package="org.a", permissions=[]), "id", {}, ())
++    ran = []
++    monkeypatch.setattr(subprocess, "run", lambda argv, **_k: ran.append(argv) or SimpleNamespace(returncode=0))
++    assert box.run_request({"argv": ["--allow-files", "org.a@x11:12"]}, [1, 2]) == 0
++    assert ran == [[str(p.program()), "--allow-files", "org.a@x11:12"]]
++    with pytest.raises(ValueError):
++        box.run_request({"argv": ["--allow-files", "org.b"]}, [1, 2])

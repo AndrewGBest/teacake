@@ -123,6 +123,15 @@ def app_file(app, folder):
     return arm or folder / f"{package}_{versions[0]['versionCode']}.apk"
 
 
+def allow_files(package):
+    """Answers the engine's question about the user's files beforehand, for the apps whose steps do not."""
+    settings = Path.home() / ".var/app" / ENGINE / "data/settings.json"
+    known = json.loads(settings.read_text()) if settings.exists() else {}
+    known.setdefault("apps", {}).setdefault(package, {})["allowed"] = ["storage"]
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps(known))
+
+
 # The screen
 
 
@@ -312,6 +321,8 @@ def use(app, shots, downloads, look):
             path = bundle.split(path, download)
             # the same app in one file may be there from an earlier test
             teacake("uninstall", app["package"])
+        if not app.get("asks"):
+            allow_files(app["package"])
         start = time.monotonic()
         answer = teacake("open", str(path))
         if not answer["ok"]:

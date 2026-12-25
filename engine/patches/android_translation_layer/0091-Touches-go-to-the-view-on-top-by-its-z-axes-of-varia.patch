@@ -1,0 +1,271 @@
+From 54ae0b6c102a7f6b33cc76ded4760d723d70e699 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 11:22:00 +0000
+Subject: [PATCH] Touches go to the view on top by its z, axes of variable
+ fonts
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../graphics/android_graphics_Paint.c         |  9 ++-
+ src/api-impl/android/graphics/Paint.java      | 18 +++++-
+ src/api-impl/android/graphics/Typeface.java   | 58 ++++++++++++++++---
+ src/api-impl/android/view/ViewGroup.java      | 28 +++++++--
+ 4 files changed, 95 insertions(+), 18 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 90183b1..8d253ea 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -159,7 +159,7 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1text_1size(JNIEn
+ 	pango_font_description_set_absolute_size(paint->font, roundf(size * PANGO_SCALE));
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1typeface(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring family, jint weight, jboolean italic)
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1typeface(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring family, jint weight, jboolean italic, jstring variations)
+ {
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+ 	if (family) {
+@@ -171,6 +171,13 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1typeface(JNIEnv
+ 	}
+ 	pango_font_description_set_weight(paint->font, CLAMP(weight, 100, 1000));
+ 	pango_font_description_set_style(paint->font, italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
++	if (variations) {
++		const char *variations_str = (*env)->GetStringUTFChars(env, variations, NULL);
++		pango_font_description_set_variations(paint->font, variations_str);
++		(*env)->ReleaseStringUTFChars(env, variations, variations_str);
++	} else {
++		pango_font_description_unset_fields(paint->font, PANGO_FONT_MASK_VARIATIONS);
++	}
+ }
+ 
+ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1text_1size(JNIEnv *env, jclass clazz, jlong paint_ptr)
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index 51c3a7a..96c44ec 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -159,7 +159,20 @@ public class Paint {
+ 	}
+ 
+ 	public boolean setFontVariationSettings(String fvs) {
++		// as in AOSP the typeface carries them on (Compose takes it from the paint); a font without such an axis ignores it
++		if (fvs == null || fvs.isEmpty()) {
++			if (font_variation_settings != null)
++				setTypeface(Typeface.createFromTypefaceWithVariation(typeface, null));
++			font_variation_settings = null;
++			return true;
++		}
++		if (fvs.equals(font_variation_settings))
++			return true;
++		android.graphics.fonts.FontVariationAxis[] axes = android.graphics.fonts.FontVariationAxis.fromFontVariationSettings(fvs);
++		if (axes == null)
++			return false;
+ 		font_variation_settings = fvs;
++		setTypeface(Typeface.createFromTypefaceWithVariation(typeface, axes));
+ 		return true;
+ 	}
+ 
+@@ -188,7 +201,8 @@ public class Paint {
+ 
+ 	private void applyTypeface() {
+ 		int weight = typeface != null ? typeface.getWeight() : 400;
+-		native_set_typeface(paint, typeface != null ? typeface.family : null, weight, typeface != null && typeface.isItalic());
++		native_set_typeface(paint, typeface != null ? typeface.family : null, weight, typeface != null && typeface.isItalic(),
++		                    typeface != null ? typeface.variations : null);
+ 	}
+ 	public void getTextBounds(String text, int start, int end, Rect bounds) {
+ 		if (end > text.length())
+@@ -1255,7 +1269,7 @@ public class Paint {
+ 	private static native void native_set_stroke_join(long paint, int join);
+ 	private static native int native_get_stroke_join(long paint);
+ 	private static native void native_set_text_size(long paint, float size);
+-	private static native void native_set_typeface(long paint, String family, int weight, boolean italic);
++	private static native void native_set_typeface(long paint, String family, int weight, boolean italic, String variations);
+ 	private static native float native_get_text_size(long paint);
+ 	private static native void native_set_letter_spacing(long paint, float spacing);
+ 	private static native float native_get_letter_spacing(long paint);
+diff --git a/src/api-impl/android/graphics/Typeface.java b/src/api-impl/android/graphics/Typeface.java
+index 927e9b4..b8eda90 100644
+--- a/src/api-impl/android/graphics/Typeface.java
++++ b/src/api-impl/android/graphics/Typeface.java
+@@ -12,7 +12,11 @@ public class Typeface {
+ 	private static final java.util.HashMap<String, Typeface> cache = new java.util.HashMap<>();
+ 
+ 	private static Typeface cached(String family, int baseWeight, int style, int weight, boolean italic) {
+-		String key = family + "/" + baseWeight + "/" + style + "/" + weight + "/" + italic;
++		return cached(family, baseWeight, style, weight, italic, null);
++	}
++
++	private static Typeface cached(String family, int baseWeight, int style, int weight, boolean italic, String variations) {
++		String key = family + "/" + baseWeight + "/" + style + "/" + weight + "/" + italic + "/" + variations;
+ 		synchronized (cache) {
+ 			Typeface ret = cache.get(key);
+ 			if (ret == null) {
+@@ -22,6 +26,7 @@ public class Typeface {
+ 				ret.style = style;
+ 				ret.weight = weight;
+ 				ret.italic = italic;
++				ret.variations = variations;
+ 				cache.put(key, ret);
+ 			}
+ 			return ret;
+@@ -34,9 +39,31 @@ public class Typeface {
+ 	}
+ 
+ 	/* minikin Typeface::createAbsolute(), for nativeCreateFromTypefaceWithExactStyle() */
+-	private static Typeface createAbsolute(String family, int weight, boolean italic) {
++	private static Typeface createAbsolute(String family, int weight, boolean italic, String variations) {
+ 		weight = Math.max(1, Math.min(1000, weight));
+-		return cached(family, weight, computeAPIStyle(weight, italic), weight, italic);
++		return cached(family, weight, computeAPIStyle(weight, italic), weight, italic, variations);
++	}
++
++	/* the axes of a variable font as Pango takes them ("wght=650,wdth=80"), null for none */
++	private static String toPango(android.graphics.fonts.FontVariationAxis[] axes) {
++		StringBuilder ret = new StringBuilder();
++		if (axes != null) {
++			for (android.graphics.fonts.FontVariationAxis axis : axes) {
++				if (axis == null || axis.getTag().indexOf(',') >= 0 || axis.getTag().indexOf('=') >= 0)
++					continue;
++				ret.append(ret.length() > 0 ? "," : "").append(axis.getTag()).append('=').append(axis.getStyleValue());
++			}
++		}
++		return ret.length() > 0 ? ret.toString() : null;
++	}
++
++	/** @hide AOSP: the same typeface with other values for the axes of its variable font */
++	public static Typeface createFromTypefaceWithVariation(Typeface family, android.graphics.fonts.FontVariationAxis[] axes) {
++		Typeface base = family == null ? DEFAULT : family;
++		String variations = toPango(axes);
++		if (java.util.Objects.equals(variations, base.variations))
++			return base;
++		return cached(base.family, base.baseWeight, base.style, base.weight, base.italic, variations);
+ 	}
+ 
+ 	private static final String DEFAULT_FAMILY = "sans-serif";
+@@ -155,6 +182,7 @@ public class Typeface {
+ 	/* Paint applies family, weight and slant to its Pango font. The family is only known for
+ 	 * fonts of the app (see registerFont()); otherwise Pango picks its default font. */
+ 	String family;
++	String variations; // of a variable font, see toPango()
+ 	private int weight = 400;
+ 	private boolean italic;
+ 	private int baseWeight = 400;
+@@ -253,14 +281,14 @@ public class Typeface {
+ 			weight += 300;
+ 		}
+ 		weight = Math.max(1, Math.min(1000, weight));
+-		return cached(family.family, family.baseWeight, style, weight, (style & ITALIC) != 0);
++		return cached(family.family, family.baseWeight, style, weight, (style & ITALIC) != 0, family.variations);
+ 	}
+ 
+ 	public static Typeface create(Typeface family, int weight, boolean italic) {
+ 		if (family == null) {
+ 			family = sDefaultTypeface;
+ 		}
+-		return createAbsolute(family.family, weight, italic);
++		return createAbsolute(family.family, weight, italic, family.variations);
+ 	}
+ 
+ 	public static Typeface createFromFile(String path) {
+@@ -456,7 +484,19 @@ public class Typeface {
+ 				names.add(fallbackTypeface.family);
+ 			final int weight = mStyle == null ? 400 : mStyle.getWeight();
+ 			final boolean italic = mStyle != null && mStyle.getSlant() != android.graphics.fonts.FontStyle.FONT_SLANT_UPRIGHT;
+-			return createAbsolute(names.isEmpty() ? null : String.join(",", names), weight, italic);
++			// Pango has one set of axes for all families: those of the font that the style chooses
++			android.graphics.fonts.Font best = null;
++			int bestScore = Integer.MAX_VALUE;
++			for (int i = 0; i < mFamilies.get(0).getSize(); i++) {
++				android.graphics.fonts.Font font = mFamilies.get(0).getFont(i);
++				int score = Math.abs(weight - font.getStyle().getWeight()) / 100
++				          + ((font.getStyle().getSlant() != android.graphics.fonts.FontStyle.FONT_SLANT_UPRIGHT) == italic ? 0 : 2);
++				if (score < bestScore) {
++					best = font;
++					bestScore = score;
++				}
++			}
++			return createAbsolute(names.isEmpty() ? null : String.join(",", names), weight, italic, best != null ? toPango(best.getAxes()) : null);
+ 		}
+ 	}
+ 
+@@ -485,8 +525,6 @@ public class Typeface {
+ 			this.path = path;
+ 		}
+ 
+-		/* AOSP Typeface.Builder keeps the axes (mAxes) for the font it builds; ATL's Typeface is a Pango
+-		 * family, weight and slant without variation axes, so they are parsed and kept, not applied */
+ 		public Builder setFontVariationSettings(String variationSettings) {
+ 			mAxes = android.graphics.fonts.FontVariationAxis.fromFontVariationSettings(variationSettings);
+ 			return this;
+@@ -534,7 +572,9 @@ public class Typeface {
+ 				}
+ 				Typeface ret = registerFont(font, new int[2]);
+ 				if (ret != null && (mWeight != -1 || mItalic != null))
+-					ret = createAbsolute(ret.family, mWeight != -1 ? mWeight : ret.weight, mItalic != null ? mItalic : ret.italic);
++					ret = createAbsolute(ret.family, mWeight != -1 ? mWeight : ret.weight, mItalic != null ? mItalic : ret.italic, null);
++				if (ret != null && mAxes != null)
++					ret = createFromTypefaceWithVariation(ret, mAxes);
+ 				return ret; // null when the font cannot be read, as in AOSP
+ 			} catch (java.io.IOException e) {
+ 				return null;
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 79115f0..64502d1 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -393,8 +393,9 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	// Find the frontmost child view that lies under the given point, and calculate
+ 	// the position within its own local coordinate system.
+ 	View findFrontmostDroppableChildAt(float x, float y, float[] outLocalPoint) {
+-		for (int i = children.size() - 1; i >= 0; i--) {
+-			final View child = children.get(i);
++		java.util.List<View> drawn = childrenAsDrawn();
++		for (int i = drawn.size() - 1; i >= 0; i--) {
++			final View child = drawn.get(i);
+ 			if (!child.canAcceptDrag()) {
+ 				continue;
+ 			}
+@@ -489,8 +490,9 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	/* AOSP's ViewGroup.dispatchGenericPointerEvent(): the child under the pointer, front to back */
+ 	@Override
+ 	protected boolean dispatchGenericPointerEvent(MotionEvent event) {
+-		for (int i = children.size() - 1; i >= 0; i--) {
+-			View child = children.get(i);
++		java.util.List<View> drawn = childrenAsDrawn();
++		for (int i = drawn.size() - 1; i >= 0; i--) {
++			View child = drawn.get(i);
+ 			if (!isTouchPointInView(event.getX(), event.getY(), child))
+ 				continue;
+ 			if (dispatchTransformedGenericPointerEvent(event, child))
+@@ -630,8 +632,9 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			handled = dispatchTransformedTouchEvent(event, false, touchTarget);
+ 		} else if (!intercepting_touch && action == MotionEvent.ACTION_DOWN) {
+ 			// Find a child that handles the gesture, trying siblings front to back.
+-			for (int i = children.size() - 1; i >= 0; i--) {
+-				View child = children.get(i);
++			java.util.List<View> drawn = childrenAsDrawn();
++			for (int i = drawn.size() - 1; i >= 0; i--) {
++				View child = drawn.get(i);
+ 				if (!isTouchPointInView(event.getX(), event.getY(), child))
+ 					continue;
+ 				handled = dispatchTransformedTouchEvent(event, false, child);
+@@ -985,6 +988,19 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		return p;
+ 	}
+ 
++	/* the children as they are drawn, back to front: what is on top gets the pointer first (AOSP
++	 * buildTouchDispatchChildList()) */
++	private java.util.List<View> childrenAsDrawn() {
++		boolean ordered = true;
++		for (int i = 1; ordered && i < children.size(); i++)
++			ordered = children.get(i - 1).getZ() <= children.get(i).getZ();
++		if (ordered)
++			return children;
++		java.util.ArrayList<View> ret = new java.util.ArrayList<>(children);
++		java.util.Collections.sort(ret, (a, b) -> Float.compare(a.getZ(), b.getZ())); // stable
++		return ret;
++	}
++
+ 	/* AOSP ViewGroup.buildOrderedChildList(): children are drawn in the order of their z, those of the same z in the
+ 	 * order in which they were added. The place of the child among its siblings if its z were this one */
+ 	private int drawingPosition(View child, float z) {
