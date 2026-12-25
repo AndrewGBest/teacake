@@ -109,6 +109,7 @@ Working now: 116 of 118 on x86 and 114 of 115 on ARM.
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
+| HabsGleich | 1.8.2 | works | works |
 | Krita | 5.1.5 | works | works |
 | Pocket Paint | 2.14.0 | works | works |
 | Saber | 1.37.1 | works | works |
@@ -172,3 +173,12 @@ Working now: 116 of 118 on x86 and 114 of 115 on ARM.
 | Unciv | 5.0.8 | works | works |
 | Unciv (in parts) | 5.0.8 | works | not tested |
 | Wesnoth | 1.19.29 | works | works |
+
+## Network
+
+| App | Version | x86 | ARM |
+|---|---|---|---|
+| Exfilac | 1.1.4 | works | works |
+| Grocy | 3.8.3 | works | works |
+| IsMyWebsiteUp | 0.1.1 | works | works |
+| SyncUp | 1.1.19 | **fails**: “Goroutines” did not appear | works |

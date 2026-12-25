@@ -710,7 +710,7 @@ steps = ["see AndroidMic", "tap 2.6 9.6", "see Connection mode"]
 [[app]]
 name = "HabsGleich"
 package = "de.codecivil.habsgleich"
-kind = "notes"
+kind = "drawing"
 steps = ["see We recommend setting", "tap use without password", "gone We recommend setting"]
 
 [[app]]

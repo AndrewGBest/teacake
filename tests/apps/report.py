@@ -24,6 +24,7 @@ KINDS = {
     "browser": "Browsers",
     "Google services": "Apps that expect Google services",
     "game": "Games",
+    "network": "Network",
 }
 HEAD = """# Apps
 
@@ -64,6 +65,8 @@ def main():
         tested = [text for text in cells if text != "not tested"]
         counts.append(f"{tested.count('works')} of {len(tested)} on {name}")
     print(f"Working now: {' and '.join(counts)}.")
+    if missing := {app["kind"] for app in apps} - KINDS.keys():
+        sys.exit(f"no title for {missing}")
     for kind, title in KINDS.items():
         print(f"\n## {title}\n\n| App | Version | {' | '.join(MACHINES.values())} |\n|---|---|{'---|' * len(MACHINES)}")
         for app in sorted((app for app in apps if app["kind"] == kind), key=lambda app: app["name"].lower()):
