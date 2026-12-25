@@ -1,0 +1,66 @@
+From 01e8eddfe97ec15324b4b14f1d026a57b5a88ba4 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 18:52:57 +0000
+Subject: [PATCH] Draw with OpenGL on NVIDIA's driver
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/launch.py |  8 +++++++-
+ tests/test_launch.py      | 13 +++++++++++--
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/src/apk_starter/launch.py b/src/apk_starter/launch.py
+index fb4dc3a..b3366a5 100644
+--- a/src/apk_starter/launch.py
++++ b/src/apk_starter/launch.py
+@@ -100,6 +100,12 @@ def software_graphics(dev: Path = Path("/dev")) -> bool:
+     return not any(dev.glob("dri/renderD*")) and not (dev / "nvidiactl").exists()
+ 
+ 
++def opengl_is_better(dev: Path = Path("/dev")) -> bool:
++    """GTK draws with Vulkan where it can. NVIDIA's driver asks the kernel for each picture's memory there:
++    Telegram's first page with its small animation takes 37% of a processor core, with OpenGL 25% (RTX 2080 Ti)."""
++    return software_graphics(dev) or (dev / "nvidiactl").exists()
++
++
+ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]:
+     env = dict(base)
+     data = paths.data(pkg)
+@@ -132,7 +138,7 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]
+     env.pop("ATL_APP_ICON", None)
+     if paths.icon(pkg).is_file():
+         env["ATL_APP_ICON"] = str(paths.icon(pkg))     # for ATL's title bar; ATL cannot draw adaptive icons
+-    if "GSK_RENDERER" not in env and software_graphics():
++    if "GSK_RENDERER" not in env and opengl_is_better():
+         env["GSK_RENDERER"] = "gl"
+     # programs that only Android has (getprop); the desktop's own come first
+     env["PATH"] = f"{base.get('PATH', '/app/bin:/usr/bin')}:/system/bin"
+diff --git a/tests/test_launch.py b/tests/test_launch.py
+index a6e4697..56c9fed 100644
+--- a/tests/test_launch.py
++++ b/tests/test_launch.py
+@@ -5,8 +5,8 @@ import pytest
+ from apk_starter.apkinfo import ApkInfo
+ from apk_starter.errors import UsageError
+ from apk_starter.settings import Settings, save_settings
+-from apk_starter.launch import (build_command, build_env, parse_size, prepare_apk, remember_size,
+-                                remembered_size, sdk_for)
++from apk_starter.launch import (build_command, build_env, opengl_is_better, parse_size, prepare_apk,
++                                remember_size, remembered_size, sdk_for)
+ from apk_starter.paths import Paths
+ 
+ P = Paths(Path("/nonexistent"), Path("/nonexistent"), Path("/app"))
+@@ -96,3 +96,12 @@ def test_mouse_as_touch_of_the_app_reaches_atl(tmp_path):
+     save_settings(p.settings(), Settings().with_app("org.a", mouse_as_touch=True))
+     assert build_env(p, "org.a", {})["ATL_MOUSE_AS_TOUCH"] == "1"
+     assert "ATL_MOUSE_AS_TOUCH" not in build_env(p, "org.b", {"ATL_MOUSE_AS_TOUCH": "1"})
++
++
++def test_opengl_without_a_card_and_on_nvidia(tmp_path):
++    assert opengl_is_better(tmp_path)                       # no render node: drawn by the processor
++    (tmp_path / "dri").mkdir()
++    (tmp_path / "dri/renderD128").touch()
++    assert not opengl_is_better(tmp_path)
++    (tmp_path / "nvidiactl").touch()
++    assert opengl_is_better(tmp_path)

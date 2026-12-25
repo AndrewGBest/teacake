@@ -1,0 +1,938 @@
+From 88b9791f19723630f7b6a97fc09ea8a2dd9600d8 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 18:52:57 +0000
+Subject: [PATCH] Connect an app's other processes before their Application
+ starts, plain ALPHA_8 rows, playlists, no D-Bus activation
+
+A process of the app attaches to the main process before its Application is created, as on Android: Exclave's second process bound a service of the first in onCreate() and crashed. Bitmap rows have no bytes between them (Telegram's background). The media store has playlists that can be changed, genre members have audio_id. Calls to BlueZ, NetworkManager and neard no longer start a service that cannot run (25 seconds without a Bluetooth adapter). Default themes of application contexts follow the target SDK (A2DP Volume). A key that an app sends to its views reaches the focused one (older Flutter). A GL context first made current gets its surface's size as viewport.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Activity.c   |  12 +-
+ src/api-impl-jni/app/android_app_Dialog.c     |   9 +-
+ .../com_android_bluetooth_bluez_BluezBus.c    |   6 +-
+ .../nfc/com_android_server_nfc_NeardAdapter.c |   8 +-
+ src/api-impl-jni/widgets/WrapperWidget.c      |   4 +
+ ...m_android_server_wifi_NetworkManagerWifi.c |  12 +-
+ src/api-impl/android/app/ContextImpl.java     |   9 +-
+ src/api-impl/android/atl/ATLLoadedApp.java    |   2 +-
+ .../android/atl/ATLMediaContentProvider.java  | 119 +++++++++++--
+ .../android/atl/ATLMediaPlaylists.java        | 158 ++++++++++++++++++
+ src/api-impl/android/atl/ATLProcess.java      |  24 ++-
+ src/api-impl/android/graphics/Bitmap.java     |   6 +-
+ src/api-impl/android/view/KeyEvent.java       |   3 +
+ src/api-impl/android/view/View.java           |   9 +-
+ src/api-impl/meson.build                      |   1 +
+ src/libandroid/egl.c                          |   9 +
+ src/main-executable/main.c                    |  14 +-
+ 17 files changed, 362 insertions(+), 43 deletions(-)
+ create mode 100644 src/api-impl/android/atl/ATLMediaPlaylists.java
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index bf63478..eb8bc6e 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -1257,12 +1257,14 @@ static gboolean dispatch_window_key(JNIEnv *env, int action, int code, int repea
+ 	jobject event = J_new__KeyEvent__full(env, down_time ? down_time : now, now, action, code, repeat, meta,
+ 	                                      VIRTUAL_KEYBOARD, scancode, flags, SOURCE_KEYBOARD);
+ 	_SET_INT_FIELD(event, "unicodeValue", unicode);
++	_SET_INT_FIELD(event, "atlFromGtk", 1);
+ 	gboolean ret = J__Window__dispatchKeyEventFromNative(env, window_jobj, event);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+ 		(*env)->ExceptionClear(env);
+ 		ret = FALSE;
+ 	}
++	_SET_INT_FIELD(event, "atlFromGtk", 0);
+ 	(*env)->DeleteLocalRef(env, event);
+ 	(*env)->DeleteLocalRef(env, window_jobj);
+ 	return ret;
+@@ -1338,7 +1340,7 @@ void current_activity_back_pressed(void)
+  * have a dispatchKeyEvent() or onKeyDown() of their own), then the window, which is the shown activity's Window
+  * (dispatchKeyEventFromNative()) or the dialog that has the keyboard focus (atl_window_set_key_window()). While
+  * the app's window is not the active one, no window of the app has the focus and nothing gets the key. */
+-int activity_dispatch_device_key(JNIEnv *env, jobject event)
++static int dispatch_device_key(JNIEnv *env, jobject event)
+ {
+ 	if (!window || !activity_current)
+ 		return -1;
+@@ -1388,6 +1390,14 @@ int activity_dispatch_device_key(JNIEnv *env, jobject event)
+ 	return handled;
+ }
+ 
++int activity_dispatch_device_key(JNIEnv *env, jobject event)
++{
++	_SET_INT_FIELD(event, "atlFromGtk", 1);
++	int handled = dispatch_device_key(env, event);
++	_SET_INT_FIELD(event, "atlFromGtk", 0);
++	return handled;
++}
++
+ /* KEYCODE_HOME of those devices: AOSP's PhoneWindowManager keeps HOME from the apps and, on its up key, starts the
+  * home screen (handleHomeButton(), launchHomeFromHotKey()): the shown activity is told the user leaves it
+  * (onUserLeaveHint(), as when the home activity starts on a user action) and stops behind the home screen. ATL has
+diff --git a/src/api-impl-jni/app/android_app_Dialog.c b/src/api-impl-jni/app/android_app_Dialog.c
+index 3acf480..8cd43c5 100644
+--- a/src/api-impl-jni/app/android_app_Dialog.c
++++ b/src/api-impl-jni/app/android_app_Dialog.c
+@@ -28,12 +28,13 @@ static gboolean on_close_request(GtkWidget *dialog, jobject jobj)
+  * Dialog.onKeyUp() closes a cancelable dialog on, as on AOSP since P. */
+ #define FLAG_TRACKING 0x200
+ 
+-static gboolean dispatch_key_flags(jobject jobj, int key_code, int action, int flags)
++static gboolean dispatch_key_flags(jobject jobj, int key_code, int action, int flags, gboolean views_had_it)
+ {
+ 	JNIEnv *env = get_jni_env();
+ 	jobject key_event = J_new__KeyEvent(env, (jlong)0, (jlong)0, action, key_code, 0, 0);
+ 	if (flags)
+ 		_SET_INT_FIELD(key_event, "mFlags", flags);
++	_SET_INT_FIELD(key_event, "atlFromGtk", views_had_it);
+ 	jmethodID dispatch = _METHOD(_CLASS(jobj), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+ 	gboolean ret = (*env)->CallBooleanMethod(env, jobj, dispatch, key_event);
+ 	if ((*env)->ExceptionCheck(env)) {
+@@ -46,7 +47,7 @@ static gboolean dispatch_key_flags(jobject jobj, int key_code, int action, int f
+ 
+ static gboolean dispatch_key(jobject jobj, int key_code, int action)
+ {
+-	return dispatch_key_flags(jobj, key_code, action, 0);
++	return dispatch_key_flags(jobj, key_code, action, 0, FALSE);
+ }
+ 
+ /* The views had the key first (GTK hands it to the focused widget), each with a KeyEvent of its own. On
+@@ -60,7 +61,7 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
+ {
+ 	if (keyval != GDK_KEY_Escape)
+ 		return FALSE;
+-	escape_down_taken = dispatch_key(jobj, KEYCODE_ESCAPE, ACTION_DOWN);
++	escape_down_taken = dispatch_key_flags(jobj, KEYCODE_ESCAPE, ACTION_DOWN, 0, TRUE);
+ 	return escape_down_taken;
+ }
+ 
+@@ -70,7 +71,7 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 		return FALSE;
+ 	gboolean tracked = escape_down_taken;
+ 	escape_down_taken = FALSE;
+-	return dispatch_key_flags(jobj, KEYCODE_ESCAPE, ACTION_UP, tracked ? FLAG_TRACKING : 0);
++	return dispatch_key_flags(jobj, KEYCODE_ESCAPE, ACTION_UP, tracked ? FLAG_TRACKING : 0, TRUE);
+ }
+ 
+ /* the back button of a mouse is the back key (see atl_window_android_mouse_back()) */
+diff --git a/src/api-impl-jni/bluetooth/com_android_bluetooth_bluez_BluezBus.c b/src/api-impl-jni/bluetooth/com_android_bluetooth_bluez_BluezBus.c
+index 022c359..f19b5eb 100644
+--- a/src/api-impl-jni/bluetooth/com_android_bluetooth_bluez_BluezBus.c
++++ b/src/api-impl-jni/bluetooth/com_android_bluetooth_bluez_BluezBus.c
+@@ -377,6 +377,8 @@ static void run_on_main(void (*func)(void *data), void *data)
+ 	g_cond_clear(&m.cond);
+ }
+ 
++/* calls to BlueZ never start it (NO_AUTO_START): systemd does that when there is a Bluetooth adapter; without one
++ * its unit's condition fails, the bus gets no answer and every caller waited 25 seconds */
+ static gboolean subscribe(gpointer unused)
+ {
+ 	g_dbus_connection_signal_subscribe(bus, BLUEZ, NULL, NULL, NULL, NULL, G_DBUS_SIGNAL_FLAGS_NONE, signal_cb, NULL, NULL);
+@@ -458,7 +460,7 @@ JNIEXPORT jobject JNICALL Java_com_android_bluetooth_bluez_BluezBus_nativeCallSy
+ 		return NULL;
+ 	const char *path = _CSTRING(jpath), *iface = _CSTRING(jiface), *method = _CSTRING(jmethod);
+ 	g_autoptr(GError) error = NULL;
+-	GVariant *reply = g_dbus_connection_call_sync(bus, BLUEZ, path, iface, method, parameters, NULL, G_DBUS_CALL_FLAGS_NONE,
++	GVariant *reply = g_dbus_connection_call_sync(bus, BLUEZ, path, iface, method, parameters, NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START,
+ 	                                              timeout, NULL, &error);
+ 	(*env)->ReleaseStringUTFChars(env, jpath, path);
+ 	(*env)->ReleaseStringUTFChars(env, jiface, iface);
+@@ -522,7 +524,7 @@ static gboolean start_call(gpointer data)
+ {
+ 	struct call *call = data;
+ 	g_dbus_connection_call_with_unix_fd_list(bus, BLUEZ, call->path, call->iface, call->method, call->parameters, NULL,
+-	                                         G_DBUS_CALL_FLAGS_NONE, call->timeout, NULL, NULL, call_done, GINT_TO_POINTER(call->token));
++	                                         G_DBUS_CALL_FLAGS_NO_AUTO_START, call->timeout, NULL, NULL, call_done, GINT_TO_POINTER(call->token));
+ 	if (call->parameters)
+ 		g_variant_unref(call->parameters); /* GDBus took its own reference */
+ 	g_free(call->path);
+diff --git a/src/api-impl-jni/nfc/com_android_server_nfc_NeardAdapter.c b/src/api-impl-jni/nfc/com_android_server_nfc_NeardAdapter.c
+index eef2e53..02a6766 100644
+--- a/src/api-impl-jni/nfc/com_android_server_nfc_NeardAdapter.c
++++ b/src/api-impl-jni/nfc/com_android_server_nfc_NeardAdapter.c
+@@ -42,7 +42,7 @@ static GVariant *managed_objects(void)
+ 		return NULL;
+ 	GError *error = NULL;
+ 	GVariant *ret = g_dbus_connection_call_sync(bus, NEARD, "/", OBJECT_MANAGER, "GetManagedObjects", NULL,
+-	                                            G_VARIANT_TYPE("(a{oa{sa{sv}}})"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &error);
++	                                            G_VARIANT_TYPE("(a{oa{sa{sv}}})"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000, NULL, &error);
+ 	if (!ret) {
+ 		g_debug("neard: %s", error->message);
+ 		g_error_free(error);
+@@ -87,7 +87,7 @@ static GVariant *get_property(const char *path, const char *interface, const cha
+ 		return NULL;
+ 	GVariant *ret = g_dbus_connection_call_sync(bus, NEARD, path, "org.freedesktop.DBus.Properties", "Get",
+ 	                                            g_variant_new("(ss)", interface, name), G_VARIANT_TYPE("(v)"),
+-	                                            G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
++	                                            G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000, NULL, NULL);
+ 	if (!ret)
+ 		return NULL;
+ 	GVariant *value;
+@@ -318,7 +318,7 @@ static gboolean start_poll_in_main(gpointer user_data)
+ 		                                                G_DBUS_SIGNAL_FLAGS_NONE, on_interfaces_removed, p, NULL);
+ 	}
+ 	g_dbus_connection_call(bus, NEARD, p->adapter, NEARD_ADAPTER, "StartPollLoop", g_variant_new("(s)", "Initiator"), NULL,
+-	                       G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_poll_started, NULL);
++	                       G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, on_poll_started, NULL);
+ 	return G_SOURCE_REMOVE;
+ }
+ 
+@@ -328,7 +328,7 @@ static gboolean stop_poll_in_main(gpointer user_data)
+ 	GDBusConnection *bus = system_bus();
+ 	g_dbus_connection_signal_unsubscribe(bus, p->added);
+ 	g_dbus_connection_signal_unsubscribe(bus, p->removed);
+-	g_dbus_connection_call(bus, NEARD, p->adapter, NEARD_ADAPTER, "StopPollLoop", NULL, NULL, G_DBUS_CALL_FLAGS_NONE,
++	g_dbus_connection_call(bus, NEARD, p->adapter, NEARD_ADAPTER, "StopPollLoop", NULL, NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START,
+ 	                       -1, NULL, NULL, NULL);
+ 	(*get_jni_env())->DeleteGlobalRef(get_jni_env(), p->listener);
+ 	g_free(p->adapter);
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index d665e50..6a29aca 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -1096,11 +1096,13 @@ static gboolean on_key_pressed(GtkEventControllerKey *controller, guint keyval,
+ 		enter_sent = FALSE;
+ 	jobject key_event = J_new__KeyEvent(env, (jlong)0, (jlong)0, ACTION_DOWN, atl_android_key_code(controller, keyval, keycode), 0, atl_android_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", atl_android_unicode_char(keyval));
++	_SET_INT_FIELD(key_event, "atlFromGtk", 1);
+ 	gboolean ret = J__View__dispatchKeyEvent(env, wrapper->jobj, key_event);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+ 		(*env)->ExceptionClear(env);
+ 	}
++	_SET_INT_FIELD(key_event, "atlFromGtk", 0); // the app may keep it and send it again (Flutter)
+ 	return ret;
+ }
+ 
+@@ -1119,11 +1121,13 @@ static gboolean on_key_released(GtkEventControllerKey *controller, guint keyval,
+ 	}
+ 	jobject key_event = J_new__KeyEvent(env, (jlong)0, (jlong)0, ACTION_UP, atl_android_key_code(controller, keyval, keycode), 0, atl_android_meta_state(state));
+ 	_SET_INT_FIELD(key_event, "unicodeValue", atl_android_unicode_char(keyval));
++	_SET_INT_FIELD(key_event, "atlFromGtk", 1);
+ 	gboolean ret = J__View__dispatchKeyEvent(env, wrapper->jobj, key_event);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+ 		(*env)->ExceptionClear(env);
+ 	}
++	_SET_INT_FIELD(key_event, "atlFromGtk", 0); // the app may keep it and send it again (Flutter)
+ 	return ret;
+ }
+ 
+diff --git a/src/api-impl-jni/wifi/com_android_server_wifi_NetworkManagerWifi.c b/src/api-impl-jni/wifi/com_android_server_wifi_NetworkManagerWifi.c
+index 670a59a..ce12d7b 100644
+--- a/src/api-impl-jni/wifi/com_android_server_wifi_NetworkManagerWifi.c
++++ b/src/api-impl-jni/wifi/com_android_server_wifi_NetworkManagerWifi.c
+@@ -32,7 +32,7 @@ static GVariant *get_property(const char *path, const char *iface, const char *n
+ {
+ 	g_autoptr(GVariant) ret = g_dbus_connection_call_sync(bus, NM_NAME, path, "org.freedesktop.DBus.Properties", "Get",
+ 	                                                      g_variant_new("(ss)", iface, name), G_VARIANT_TYPE("(v)"),
+-	                                                      G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL);
++	                                                      G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, NULL);
+ 	if (!ret)
+ 		return NULL;
+ 	GVariant *value;
+@@ -117,7 +117,7 @@ static void scan_requested(GObject *source, GAsyncResult *result, gpointer data)
+ static gboolean request_scan_idle(gpointer data)
+ {
+ 	g_dbus_connection_call(bus, NM_NAME, device_path, NM_WIRELESS, "RequestScan", g_variant_new("(a{sv})", NULL),
+-	                       NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, scan_requested, NULL);
++	                       NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, scan_requested, NULL);
+ 	return G_SOURCE_REMOVE;
+ }
+ 
+@@ -129,7 +129,7 @@ JNIEXPORT jboolean JNICALL Java_com_android_server_wifi_NetworkManagerWifi_nativ
+ 	if (!bus)
+ 		return JNI_FALSE;
+ 	g_autoptr(GVariant) devices = g_dbus_connection_call_sync(bus, NM_NAME, NM_PATH, NM_NAME, "GetDevices", NULL,
+-	                                                          G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL);
++	                                                          G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, NULL);
+ 	if (!devices)
+ 		return JNI_FALSE;
+ 	g_autoptr(GVariantIter) iter = NULL;
+@@ -186,7 +186,7 @@ static jobjectArray access_point(JNIEnv *env, const char *path)
+ {
+ 	g_autoptr(GVariant) ret = g_dbus_connection_call_sync(bus, NM_NAME, path, "org.freedesktop.DBus.Properties", "GetAll",
+ 	                                                      g_variant_new("(s)", NM_AP), G_VARIANT_TYPE("(a{sv})"),
+-	                                                      G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL);
++	                                                      G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, NULL);
+ 	if (!ret)
+ 		return NULL;
+ 	g_autoptr(GVariant) dict = g_variant_get_child_value(ret, 0);
+@@ -230,7 +230,7 @@ JNIEXPORT jobjectArray JNICALL Java_com_android_server_wifi_NetworkManagerWifi_n
+ 	if (!device_path)
+ 		return NULL;
+ 	g_autoptr(GVariant) ret = g_dbus_connection_call_sync(bus, NM_NAME, device_path, NM_WIRELESS, "GetAllAccessPoints", NULL,
+-	                                                      G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL);
++	                                                      G_VARIANT_TYPE("(ao)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, NULL);
+ 	if (!ret)
+ 		return NULL;
+ 	g_autoptr(GVariant) paths = g_variant_get_child_value(ret, 0);
+@@ -275,7 +275,7 @@ static gboolean set_wireless_idle(gpointer data)
+ {
+ 	g_dbus_connection_call(bus, NM_NAME, NM_PATH, "org.freedesktop.DBus.Properties", "Set",
+ 	                       g_variant_new("(ssv)", NM_NAME, "WirelessEnabled", g_variant_new_boolean(GPOINTER_TO_INT(data))),
+-	                       NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
++	                       NULL, G_DBUS_CALL_FLAGS_NO_AUTO_START, -1, NULL, NULL, NULL);
+ 	return G_SOURCE_REMOVE;
+ }
+ 
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 5dca0c0..1a5e997 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -83,12 +83,14 @@ public final class ContextImpl extends Context {
+ 
+ 	public ContextImpl(Resources resources, ATLLoadedApp loadedApp, Resources.Theme theme) {
+ 		this(resources, loadedApp, 0, 0);
+-		getTheme().setTo(theme);
++		mTheme = resources.newTheme();
++		mTheme.setTo(theme);
+ 	}
+ 
+ 	private ContextImpl(Resources resources, ATLLoadedApp loadedApp, Resources.Theme theme, int flags) {
+ 		this(resources, loadedApp, 0, flags);
+-		getTheme().setTo(theme);
++		mTheme = resources.newTheme();
++		mTheme.setTo(theme);
+ 	}
+ 
+ 	public ContextImpl(Resources resources, ATLLoadedApp loadedApp, int themeResource) {
+@@ -191,6 +193,9 @@ public final class ContextImpl extends Context {
+ 	@Override
+ 	public Resources.Theme getTheme() {
+ 		if (mTheme == null) {
++			// an app that names no theme gets the system's one for its target version (AOSP's ContextImpl too):
++			// A2DP Volume makes list rows with its application context
++			mThemeResource = Resources.selectDefaultTheme(mThemeResource, getApplicationInfo().targetSdkVersion);
+ 			mTheme = resources.newTheme();
+ 			if (mThemeResource != 0) {
+ 				mTheme.applyStyle(mThemeResource, true);
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index b849351..e8ae72e 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -495,7 +495,7 @@ public final class ATLLoadedApp {
+ 			if (this.default_theme != null)
+ 				return this.default_theme;
+ 			this.default_theme = this.default_resources.newTheme();
+-			this.default_theme.applyStyle(this.pkg.applicationInfo.theme, true);
++			this.default_theme.applyStyle(Resources.selectDefaultTheme(this.pkg.applicationInfo.theme, this.effective_sdk_compat), true);
+ 		}
+ 		return this.default_theme;
+ 	}
+diff --git a/src/api-impl/android/atl/ATLMediaContentProvider.java b/src/api-impl/android/atl/ATLMediaContentProvider.java
+index b273399..fda1a4e 100644
+--- a/src/api-impl/android/atl/ATLMediaContentProvider.java
++++ b/src/api-impl/android/atl/ATLMediaContentProvider.java
+@@ -297,10 +297,11 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 	 * deleted; hidden files and directories with .nomedia are left out */
+ 	private static void scan(SQLiteDatabase db) {
+ 		Set<String> present = new HashSet<>();
++		List<String> playlists = new ArrayList<>();
+ 		db.beginTransaction();
+ 		try {
+ 			for (String[] root : getRoots())
+-				scanDirectory(db, new File(root[0]), root[1], present);
++				scanDirectory(db, new File(root[0]), root[1], present, playlists);
+ 			scanSystemSounds(db, present);
+ 			List<Long> gone = new ArrayList<>();
+ 			try (Cursor c = db.query("files", new String[] {"_id", "_data"}, null, null, null, null, null)) {
+@@ -309,8 +310,16 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 						gone.add(c.getLong(0));
+ 				}
+ 			}
+-			for (long id : gone)
++			for (long id : gone) {
+ 				db.delete("files", "_id=" + id, null);
++				db.delete("audio_playlists_map", "playlist_id=" + id + " OR audio_id=" + id, null);
++			}
++			for (String path : playlists) {
++				try (Cursor c = db.query("files", new String[] {"_id"}, "_data=?", new String[] {path}, null, null, null)) {
++					if (c.moveToFirst())
++						ATLMediaPlaylists.read(db, c.getLong(0), new File(path));
++				}
++			}
+ 			db.setTransactionSuccessful();
+ 		} finally {
+ 			db.endTransaction();
+@@ -349,7 +358,7 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 		}
+ 	}
+ 
+-	private static void scanDirectory(SQLiteDatabase db, File dir, String relativePath, Set<String> present) {
++	private static void scanDirectory(SQLiteDatabase db, File dir, String relativePath, Set<String> present, List<String> playlists) {
+ 		File[] files = dir.listFiles();
+ 		if (files == null || new File(dir, ".nomedia").exists())
+ 			return;
+@@ -357,7 +366,7 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 			if (file.getName().startsWith("."))
+ 				continue;
+ 			if (file.isDirectory()) {
+-				scanDirectory(db, file, relativePath + file.getName() + "/", present);
++				scanDirectory(db, file, relativePath + file.getName() + "/", present, playlists);
+ 				continue;
+ 			}
+ 			BasicFileAttributes attrs;
+@@ -375,7 +384,10 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 				if (c.moveToFirst()) {
+ 					if (c.getLong(1) == attrs.size() && c.getLong(2) == dateModified && relativePath.equals(c.getString(3)))
+ 						continue;
+-					db.update("files", scanFile(file, relativePath, attrs), "_id=" + c.getLong(0), null);
++					ContentValues values = scanFile(file, relativePath, attrs);
++					db.update("files", values, "_id=" + c.getLong(0), null);
++					if (values.getAsInteger("media_type") == 4)
++						playlists.add(path);
+ 					continue;
+ 				}
+ 			}
+@@ -384,6 +396,8 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 			 * nearest to that */
+ 			values.put("date_added", attrs.creationTime().toMillis() / 1000);
+ 			db.insert("files", null, values);
++			if (values.getAsInteger("media_type") == 4)
++				playlists.add(path);
+ 		}
+ 	}
+ 
+@@ -412,6 +426,9 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 					putRetrieverValues(values, file, false);
+ 					computeAudioKeyValues(values);
+ 					break;
++				case 4:
++					values.put("name", extractFileName(file.getName()));
++					break;
+ 				case 3:
+ 					values.put("artist", MediaStore.UNKNOWN_STRING);
+ 					values.put("album", file.getParentFile().getName());
+@@ -757,7 +774,19 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 	}
+ 
+ 	/* MediaProvider.getQueryBuilder() for a query; for writing, the rows of this app only */
+-	private static SQLiteQueryBuilder getQueryBuilder(int match, Uri uri, Bundle queryArgs) {
++	/* the columns of the audio files and of the map; _id is the one of the map, as in AOSP's projection map */
++	private String getPlaylistMembersTable() {
++		StringBuilder columns = new StringBuilder("m._id AS _id,m.audio_id AS audio_id,m.playlist_id AS playlist_id,m.play_order AS play_order");
++		try (Cursor c = getDatabase().rawQuery("SELECT * FROM audio LIMIT 0", null)) {
++			for (String name : c.getColumnNames()) {
++				if (!name.equals("_id"))
++					columns.append(",a.").append(name).append(" AS ").append(name);
++			}
++		}
++		return "(SELECT " + columns + " FROM audio_playlists_map m JOIN audio a ON a._id=m.audio_id)";
++	}
++
++	private SQLiteQueryBuilder getQueryBuilder(int match, Uri uri, Bundle queryArgs) {
+ 		SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
+ 		if (uri.getBooleanQueryParameter("distinct", false))
+ 			qb.setDistinct(true);
+@@ -814,7 +843,8 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 				wheres.add("genre_id=" + Long.parseLong(segments.get(3)));
+ 				// fall-through
+ 			case AUDIO_GENRES_ALL_MEMBERS:
+-				qb.setTables("audio");
++				/* AOSP maps the column AUDIO_ID of the members to _id */
++				qb.setTables("(SELECT *, _id AS audio_id FROM audio)");
+ 				break;
+ 			default:
+ 				media = false;
+@@ -852,11 +882,11 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 						wheres.add("volume_name IN (" + includeVolumes + ")");
+ 						break;
+ 					case AUDIO_PLAYLISTS_ID_MEMBERS_ID:
+-						wheres.add("audio_playlists_map._id=" + Long.parseLong(segments.get(5)));
++						wheres.add("_id=" + Long.parseLong(segments.get(5)));
+ 						// fall-through
+ 					case AUDIO_PLAYLISTS_ID_MEMBERS:
+-						wheres.add("playlist_id=" + Long.parseLong(segments.get(3)) + " AND audio._id=audio_id");
+-						qb.setTables("audio_playlists_map, audio");
++						wheres.add("playlist_id=" + Long.parseLong(segments.get(3)));
++						qb.setTables(getPlaylistMembersTable());
+ 						break;
+ 					case AUDIO_ARTISTS_ID:
+ 						wheres.add("_id=" + Long.parseLong(segments.get(3)));
+@@ -1097,6 +1127,12 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 	public Uri insert(Uri uri, ContentValues initialValues) {
+ 		final int match = MATCHER.match(uri);
+ 		String defaultDir;
++		if (match == AUDIO_PLAYLISTS_ID_MEMBERS) {
++			long id = isOwnPlaylist(uri) ? ATLMediaPlaylists.add(getDatabase(), Long.parseLong(uri.getPathSegments().get(3)), initialValues.getAsLong("audio_id"),
++			                                                     initialValues.getAsInteger("play_order"))
++			                             : -1;
++			return id != -1 ? ContentUris.withAppendedId(uri, id) : null;
++		}
+ 		switch (match) {
+ 			case IMAGES_MEDIA:
+ 				defaultDir = "Pictures";
+@@ -1104,6 +1140,9 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 			case AUDIO_MEDIA:
+ 				defaultDir = "Music";
+ 				break;
++			case AUDIO_PLAYLISTS:
++				defaultDir = "Music";
++				break;
+ 			case VIDEO_MEDIA:
+ 				defaultDir = "Movies";
+ 				break;
+@@ -1122,11 +1161,20 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 			values.remove(column);
+ 		String displayName = values.getAsString("_display_name");
+ 		String mimeType = values.getAsString("mime_type");
++		if (match == AUDIO_PLAYLISTS) {
++			/* the name of a playlist is the one of its file; others than M3U are not written here */
++			if (!TextUtils.isEmpty(values.getAsString("name")))
++				displayName = values.getAsString("name").replace('/', '_');
++			displayName = (TextUtils.isEmpty(displayName) ? String.valueOf(System.currentTimeMillis()) : displayName) + ".m3u";
++			mimeType = "audio/x-mpegurl";
++		}
+ 		if (TextUtils.isEmpty(displayName))
+ 			displayName = String.valueOf(System.currentTimeMillis());
+ 		/* MediaProvider.ensureFileColumns(): the extension of the MIME type, else the type of the extension */
+ 		if (mimeType == null) {
+ 			mimeType = resolveMimeType(displayName);
++		} else if (match == AUDIO_PLAYLISTS) {
++			// has its extension
+ 		} else if (displayName.indexOf('.') == -1 || !mimeType.equalsIgnoreCase(resolveMimeType(displayName))) {
+ 			String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType);
+ 			if (extension != null)
+@@ -1181,6 +1229,8 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 		Integer pending = values.getAsInteger("is_pending");
+ 		putPathValues(values, file, relativePath);
+ 		values.put("is_pending", pending != null ? pending : 0);
++		if (mediaType == 4)
++			values.put("name", extractFileName(file.getName()));
+ 		if (mediaType == 2) {
+ 			putAudioTypeValues(values, "/" + relativePath + file.getName());
+ 			computeAudioKeyValues(values);
+@@ -1196,6 +1246,14 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 		}
+ 	}
+ 
++	/* the playlist of a URI of its members was made by this app */
++	private boolean isOwnPlaylist(Uri uri) {
++		try (Cursor c = getDatabase().query("audio_playlists", new String[] {"_id"}, "_id=" + Long.parseLong(uri.getPathSegments().get(3)) + " AND owner_package_name=?",
++		                                    new String[] {packageName()}, null, null, null)) {
++			return c.moveToFirst();
++		}
++	}
++
+ 	/* the rows of this app that the URI and selection name (MediaProvider's write access: other items are not
+ 	 * matched) */
+ 	private Cursor queryOwn(Uri uri, String selection, String[] selectionArgs) {
+@@ -1212,6 +1270,23 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 	 * moving it by _display_name or relative_path is not supported */
+ 	@Override
+ 	public int update(Uri uri, ContentValues initialValues, String selection, String[] selectionArgs) {
++		int match = MATCHER.match(uri);
++		if (match == AUDIO_PLAYLISTS_ID_MEMBERS || match == AUDIO_PLAYLISTS_ID_MEMBERS_ID) {
++			/* Members.moveItem() names the place in the list instead of the member's id */
++			Integer to = initialValues.getAsInteger("play_order");
++			if (to == null || !isOwnPlaylist(uri))
++				return 0;
++			long playlistId = Long.parseLong(uri.getPathSegments().get(3));
++			if (uri.getBooleanQueryParameter("move", false))
++				return ATLMediaPlaylists.move(getDatabase(), playlistId, Integer.parseInt(uri.getPathSegments().get(5)), to);
++			int from;
++			try (Cursor c = query(uri, new String[] {"play_order"}, selection, selectionArgs, null)) {
++				if (!c.moveToFirst())
++					return 0;
++				from = c.getInt(0);
++			}
++			return ATLMediaPlaylists.move(getDatabase(), playlistId, from - 1, to - 1);
++		}
+ 		ContentValues values = new ContentValues(initialValues);
+ 		for (String column : new String[] {"_id", "_data", "volume_name", "owner_package_name", "media_type", "_display_name",
+ 		                                   "relative_path", "bucket_id", "bucket_display_name", "is_download", "_size"})
+@@ -1220,6 +1295,18 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 		try (Cursor c = queryOwn(uri, selection, selectionArgs)) {
+ 			while (c.moveToNext()) {
+ 				File file = new File(c.getString(1));
++				String name = values.getAsString("name");
++				if ((match == AUDIO_PLAYLISTS || match == AUDIO_PLAYLISTS_ID) && !TextUtils.isEmpty(name)) {
++					/* a playlist's name is the one of its file */
++					String old = file.getName();
++					File renamed = new File(file.getParentFile(), name.replace('/', '_') + old.substring(extractFileName(old).length()));
++					if (!renamed.exists() && file.renameTo(renamed)) {
++						file = renamed;
++						values.put("_data", file.getAbsolutePath());
++						values.put("_display_name", file.getName());
++						values.put("title", extractFileName(file.getName()));
++					}
++				}
+ 				values.put("_size", file.length());
+ 				values.put("date_modified", file.lastModified() / 1000);
+ 				count += getDatabase().update("files", values, "_id=" + c.getLong(0), null);
+@@ -1231,10 +1318,22 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 	@Override
+ 	public int delete(Uri uri, String selection, String[] selectionArgs) {
+ 		int count = 0;
++		int match = MATCHER.match(uri);
++		if (match == AUDIO_PLAYLISTS_ID_MEMBERS || match == AUDIO_PLAYLISTS_ID_MEMBERS_ID) {
++			if (!isOwnPlaylist(uri))
++				return 0;
++			List<Integer> playOrders = new ArrayList<>();
++			try (Cursor c = query(uri, new String[] {"play_order"}, selection, selectionArgs, null)) {
++				while (c.moveToNext())
++					playOrders.add(c.getInt(0));
++			}
++			return ATLMediaPlaylists.remove(getDatabase(), Long.parseLong(uri.getPathSegments().get(3)), playOrders);
++		}
+ 		try (Cursor c = queryOwn(uri, selection, selectionArgs)) {
+ 			while (c.moveToNext()) {
+ 				new File(c.getString(1)).delete();
+ 				count += getDatabase().delete("files", "_id=" + c.getLong(0), null);
++				getDatabase().delete("audio_playlists_map", "playlist_id=" + c.getLong(0) + " OR audio_id=" + c.getLong(0), null);
+ 			}
+ 		}
+ 		return count;
+diff --git a/src/api-impl/android/atl/ATLMediaPlaylists.java b/src/api-impl/android/atl/ATLMediaPlaylists.java
+new file mode 100644
+index 0000000..d8b5bdc
+--- /dev/null
++++ b/src/api-impl/android/atl/ATLMediaPlaylists.java
+@@ -0,0 +1,158 @@
++package android.atl;
++
++import android.content.ContentValues;
++import android.database.Cursor;
++import android.database.sqlite.SQLiteDatabase;
++import android.util.Log;
++import java.io.File;
++import java.io.IOException;
++import java.nio.charset.Charset;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++
++/* The members of MediaStore's playlists (MediaStore.Audio.Playlists.Members), after MediaProvider's
++ * resolvePlaylistMembers(), addPlaylistMembers(), movePlaylistMembers() and removePlaylistMembers() with
++ * playlist/M3uPlaylistPersister: a playlist is an M3U file, and the table audio_playlists_map holds what it
++ * lists of the audio files that the index knows. */
++class ATLMediaPlaylists {
++	private static final String TAG = "ATLMediaProvider";
++
++	private static boolean isM3u(File file) {
++		String name = file.getName().toLowerCase(Locale.ROOT);
++		return name.endsWith(".m3u") || name.endsWith(".m3u8");
++	}
++
++	/* the file was read: its members, once all audio files are in the index */
++	static void read(SQLiteDatabase db, long playlistId, File file) {
++		if (!isM3u(file))
++			return;
++		List<Long> members = new ArrayList<>();
++		try {
++			byte[] bytes = Files.readAllBytes(file.toPath());
++			String text = new String(bytes, StandardCharsets.UTF_8);
++			if (text.indexOf('\ufffd') != -1) // the older form of the format
++				text = new String(bytes, Charset.forName("ISO-8859-1"));
++			for (String line : text.split("[\r\n]+")) {
++				line = line.trim();
++				if (line.isEmpty() || line.startsWith("#") || line.indexOf('\0') != -1)
++					continue;
++				line = line.replace('\\', '/');
++				File member = line.startsWith("/") ? new File(line) : new File(file.getParentFile(), line);
++				try (Cursor c = db.rawQuery("SELECT _id FROM audio WHERE _data=?", new String[] {member.toPath().normalize().toString()})) {
++					if (c.moveToFirst())
++						members.add(c.getLong(0));
++				}
++			}
++		} catch (IOException | RuntimeException e) {
++			Log.w(TAG, "playlist " + file + ": " + e);
++			return;
++		}
++		store(db, playlistId, members);
++	}
++
++	private static List<Long> members(SQLiteDatabase db, long playlistId) {
++		List<Long> members = new ArrayList<>();
++		try (Cursor c = db.rawQuery("SELECT audio_id FROM audio_playlists_map WHERE playlist_id=" + playlistId + " ORDER BY play_order", null)) {
++			while (c.moveToNext())
++				members.add(c.getLong(0));
++		}
++		return members;
++	}
++
++	private static void store(SQLiteDatabase db, long playlistId, List<Long> members) {
++		db.beginTransaction();
++		try {
++			db.delete("audio_playlists_map", "playlist_id=" + playlistId, null);
++			for (int i = 0; i < members.size(); i++) {
++				ContentValues values = new ContentValues();
++				values.put("playlist_id", playlistId);
++				values.put("audio_id", members.get(i));
++				values.put("play_order", i + 1);
++				db.insert("audio_playlists_map", null, values);
++			}
++			db.setTransactionSuccessful();
++		} finally {
++			db.endTransaction();
++		}
++	}
++
++	/* the members as the file has them (relative to its folder) */
++	private static void write(SQLiteDatabase db, long playlistId) {
++		File file;
++		try (Cursor c = db.rawQuery("SELECT _data FROM files WHERE _id=" + playlistId, null)) {
++			if (!c.moveToFirst())
++				return;
++			file = new File(c.getString(0));
++		}
++		if (!isM3u(file))
++			return;
++		StringBuilder text = new StringBuilder("#EXTM3U\n");
++		try (Cursor c = db.rawQuery("SELECT a._data FROM audio_playlists_map m JOIN audio a ON a._id=m.audio_id WHERE m.playlist_id="
++		                                + playlistId + " ORDER BY m.play_order", null)) {
++			while (c.moveToNext())
++				text.append(file.getParentFile().toPath().relativize(new File(c.getString(0)).toPath())).append('\n');
++		}
++		try {
++			Files.write(file.toPath(), text.toString().getBytes(StandardCharsets.UTF_8));
++		} catch (IOException e) {
++			Log.w(TAG, "playlist " + file + ": " + e);
++		}
++		ContentValues values = new ContentValues();
++		values.put("_size", file.length());
++		values.put("date_modified", file.lastModified() / 1000);
++		db.update("files", values, "_id=" + playlistId, null);
++	}
++
++	/* the place in the list that a PLAY_ORDER (from 1) means, the end for none */
++	private static int index(Integer playOrder, int size) {
++		return playOrder == null ? size : Math.max(0, Math.min(playOrder - 1, size));
++	}
++
++	/* the id of the new member in the map, -1 if there is no such audio file */
++	static synchronized long add(SQLiteDatabase db, long playlistId, Long audioId, Integer playOrder) {
++		if (audioId == null)
++			return -1;
++		try (Cursor c = db.rawQuery("SELECT _id FROM audio WHERE _id=" + audioId, null)) {
++			if (!c.moveToFirst())
++				return -1;
++		}
++		List<Long> members = members(db, playlistId);
++		int index = index(playOrder, members.size());
++		members.add(index, audioId);
++		store(db, playlistId, members);
++		write(db, playlistId);
++		try (Cursor c = db.rawQuery("SELECT _id FROM audio_playlists_map WHERE playlist_id=" + playlistId + " AND play_order=" + (index + 1), null)) {
++			return c.moveToFirst() ? c.getLong(0) : -1;
++		}
++	}
++
++	/* from and to: positions from 0, see Playlists.Members.moveItem() */
++	static synchronized int move(SQLiteDatabase db, long playlistId, int from, int to) {
++		List<Long> members = members(db, playlistId);
++		if (from < 0 || from >= members.size())
++			return 0;
++		long moved = members.remove(from);
++		members.add(Math.max(0, Math.min(to, members.size())), moved);
++		store(db, playlistId, members);
++		write(db, playlistId);
++		return 1;
++	}
++
++	/* playOrders: the PLAY_ORDER of the members to take out */
++	static synchronized int remove(SQLiteDatabase db, long playlistId, List<Integer> playOrders) {
++		List<Long> members = members(db, playlistId);
++		List<Long> left = new ArrayList<>();
++		for (int i = 0; i < members.size(); i++) {
++			if (!playOrders.contains(i + 1))
++				left.add(members.get(i));
++		}
++		if (left.size() == members.size())
++			return 0;
++		store(db, playlistId, left);
++		write(db, playlistId);
++		return members.size() - left.size();
++	}
++}
+diff --git a/src/api-impl/android/atl/ATLProcess.java b/src/api-impl/android/atl/ATLProcess.java
+index 97099f8..b0c452d 100644
+--- a/src/api-impl/android/atl/ATLProcess.java
++++ b/src/api-impl/android/atl/ATLProcess.java
+@@ -510,8 +510,6 @@ public final class ATLProcess {
+ 			broadcastToProcesses(intent, resultCode, null);
+ 			return;
+ 		}
+-		if (main_connection == null)
+-			return; // Application.onCreate() of this process still runs
+ 		final Intent copy = new Intent(intent);
+ 		worker_here.execute(new Runnable() {
+ 			@Override
+@@ -576,7 +574,7 @@ public final class ATLProcess {
+ 		if (receiverProcess == null || receiverProcess.equals(myProcessName()))
+ 			return true;
+ 		if (isSecondary())
+-			return main_connection == null;
++			return false;
+ 		synchronized (processes) {
+ 			ProcessRecord r = processes.get(receiverProcess);
+ 			return r == null || r.appThread == null || r.connection.isDead();
+@@ -893,6 +891,15 @@ public final class ATLProcess {
+ 	private static final class AppThread extends Binder {
+ 		@Override
+ 		protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
++			/* AOSP's ActivityThread does all of this after handleBindApplication(). A call on the main thread comes
++			 * from one that Application.onCreate() itself makes and waits for. */
++			if (!Looper.getMainLooper().isCurrentThread()) {
++				try {
++					application_created.await();
++				} catch (InterruptedException e) {
++					throw new RemoteException("interrupted");
++				}
++			}
+ 			switch (code) {
+ 				case BIND_SERVICE:
+ 					reply.writeStrongBinder(bindHere(Intent.CREATOR.createFromParcel(data), null, bound_here));
+@@ -1003,7 +1010,8 @@ public final class ATLProcess {
+ 			onServicesGone();
+ 	}
+ 
+-	/* main.c, in a process the main process started: after Application.onCreate(), serve the main process */
++	/* main.c, in a process the main process started: before its Application is created, whose onCreate() may use
++	 * services and providers of the main process (AOSP: attachApplication() before handleBindApplication()) */
+ 	@Export
+ 	private static void attachToMainProcess() {
+ 		int fd = Integer.parseInt(System.getenv("ATL_IPC_FD"));
+@@ -1016,4 +1024,12 @@ public final class ATLProcess {
+ 			}
+ 		});
+ 	}
++
++	/* main.c, after Application.onCreate() of this process: serve the main process */
++	@Export
++	private static void onApplicationCreated() {
++		application_created.countDown();
++	}
++
++	private static final CountDownLatch application_created = new CountDownLatch(1);
+ }
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index bdbae80..6297fef 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -144,8 +144,8 @@ public final class Bitmap implements Parcelable {
+ 		this.hasAlpha = config != Config.RGB_565; // Skia: RGB_565 is always opaque
+ 		this.width = width;
+ 		this.height = height;
+-		int stride = width * config.bytes_per_pixel;
+-		this.stride = (stride + 3) & ~3; // 4-byte alignment
++		// Skia's minRowBytes(): no bytes between the rows, which Telegram counts on for its masks (ALPHA_8)
++		this.stride = width * config.bytes_per_pixel;
+ 	}
+ 
+ 	public static Bitmap createBitmap(int width, int height, Config config) {
+@@ -872,7 +872,7 @@ public final class Bitmap implements Parcelable {
+ 		if (!isMutable())
+ 			throw new IllegalStateException("only mutable bitmaps may be reconfigured");
+ 		int allocation = getAllocationByteCount();
+-		int stride = (width * config.bytes_per_pixel + 3) & ~3;
++		int stride = width * config.bytes_per_pixel;
+ 		if (height * stride > allocation)
+ 			throw new IllegalArgumentException("Bitmap not large enough to support new configuration");
+ 		synchronized (this) {
+diff --git a/src/api-impl/android/view/KeyEvent.java b/src/api-impl/android/view/KeyEvent.java
+index 6b7fb3d..efe3eaf 100644
+--- a/src/api-impl/android/view/KeyEvent.java
++++ b/src/api-impl/android/view/KeyEvent.java
+@@ -2035,6 +2035,9 @@ public class KeyEvent extends InputEvent implements Parcelable {
+ 	private String mCharacters;
+ 
+ 	int unicodeValue; // set from native code using gdk_keyval_to_unicode
++	/* set from native code: GTK is taking this key from the focused widget up to the window, view by view, so no
++	 * group hands it down (View.dispatchKeyEvent()) */
++	int atlFromGtk;
+ 
+ 	public interface Callback {
+ 		/**
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 18f0e4b..323c489 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -6003,9 +6003,16 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	/* AOSP View.dispatchKeyEvent(), without the input consistency verifier; the dispatcher state (tracking for
+ 	 * startTracking() and long presses) is the window's, see getKeyDispatcherState(). AOSP's ViewGroup.dispatchKeyEvent()
+-	 * hands the key down to mFocused; here GTK delivers it to the focused widget's key controller (WrapperWidget.c). */
++	 * hands the key down to mFocused; a key of the keyboard is delivered to the focused widget's key controller by GTK
++	 * (WrapperWidget.c), one that the app sends takes AOSP's way: Flutter before 2.2 sends each key it did not use to
++	 * the root view and stops working if it does not come back. */
+ 	@Export
+ 	public boolean dispatchKeyEvent(KeyEvent event) {
++		if (event.atlFromGtk == 0 && this instanceof ViewGroup && !isFocused()) {
++			View focused = ((ViewGroup)this).getFocusedChild();
++			return focused != null && focused.dispatchKeyEvent(event);
++		}
++
+ 		// Give any attached key listener a first crack at the event.
+ 		ListenerInfo li = mListenerInfo;
+ 		if (li != null && li.mOnKeyListener != null && isEnabled() && li.mOnKeyListener.onKey(this, event.getKeyCode(), event)) {
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 09c177a..ceddf64 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -464,6 +464,7 @@ srcs = [
+ 	'android/atl/ATLCalendarProvider.java',
+ 	'android/atl/ATLContactsProvider.java',
+ 	'android/atl/ATLMediaContentProvider.java',
++	'android/atl/ATLMediaPlaylists.java',
+ 	'android/atl/ATLSettingsProvider.java',
+ 	'android/atl/ATLPersonalProvider.java',
+ 	'android/atl/ATLRecurrence.java',
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 00fa7e9..16537c7 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -1201,6 +1201,15 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 		atl_surface->back_buffer = take_buffer(atl_surface);
+ 	fit_back_buffer(atl_surface, native_window);
+ 	glBindFramebuffer(GL_FRAMEBUFFER, atl_surface->back_buffer ? atl_surface->back_buffer->gl_framebuffer : 0);
++	/* GL: a context that is made current for the first time gets the size of its surface as viewport and scissor
++	 * box. The host saw no surface and set them to nothing; Telegram's first page draws without setting its own */
++	GLint box[4];
++	glGetIntegerv(GL_VIEWPORT, box);
++	if (!box[2] && !box[3])
++		glViewport(0, 0, atl_surface->width, atl_surface->height);
++	glGetIntegerv(GL_SCISSOR_BOX, box);
++	if (!box[2] && !box[3])
++		glScissor(0, 0, atl_surface->width, atl_surface->height);
+ 	return ret;
+ }
+ 
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index ef8b196..a7c4223 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -1097,6 +1097,14 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	}
+ 	init_native_bridge(env);
+ 
++	if (atl_process_name) {
++		J__ATLProcess__attachToMainProcess(env);
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			_exit(10);
++		}
++	}
++
+ 	// construct Application
+ 	application_object = J__Context__createApplication(env, _INTPTR(window));
+ 	if ((*env)->ExceptionCheck(env)) {
+@@ -1408,11 +1416,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	}
+ 
+ 	if (atl_process_name) {
+-		J__ATLProcess__attachToMainProcess(env);
+-		if ((*env)->ExceptionCheck(env)) {
+-			(*env)->ExceptionDescribe(env);
+-			_exit(10);
+-		}
++		J__ATLProcess__onApplicationCreated(env);
+ 		return; // the window stays hidden and keeps the application running
+ 	}
+ 
