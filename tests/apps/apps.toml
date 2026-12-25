@@ -286,7 +286,7 @@ steps = ["wait 30", "see New File|New Image|Open"]
 name = "Tux Paint"
 package = "org.tuxpaint"
 kind = "drawing"
-steps = ["wait 100", "see Brushes", "see Pick a color", "wait 5", "drag 50 50 55 55", "wait 3", "changes drag 30 30 60 70"]
+steps = ["wait 30", "see Brushes", "see Pick a color", "wait 5", "drag 50 50 55 55", "wait 3", "changes drag 30 30 60 70"]
 
 [[app]]
 name = "Chess"
@@ -706,3 +706,21 @@ name = "AndroidMic"
 package = "io.github.teamclouday.AndroidMic"
 kind = "tool"
 steps = ["see AndroidMic", "tap 2.6 9.6", "see Connection mode"]
+
+[[app]]
+name = "HabsGleich"
+package = "de.codecivil.habsgleich"
+kind = "notes"
+steps = ["see We recommend setting", "tap use without password", "gone We recommend setting"]
+
+[[app]]
+name = "LukeLauncher"
+package = "luke.launcher"
+kind = "tool"
+steps = ["see Chat"]
+
+[[app]]
+name = "Fossify Clock"
+package = "org.fossify.clock"
+kind = "tool"
+steps = ["see AM|PM", "tap Alarm", "wait 1", "tap 96 87", "see Vibrate|Label"]

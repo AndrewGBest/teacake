@@ -107,6 +107,10 @@ Known not to work:
 - In APK Starter, apps that lock themselves ask for one PIN, which you choose the
   first time. It keeps others at your computer out of the app; it does not
   encrypt the app's files.
+- In APK Starter, alarms and reminders of an app also come when its window is
+  closed: a small process (about 9 MB) waits for them. It does not start again by
+  itself after you log out or restart the computer. Alarms then come once you
+  have opened the app again.
 - Teacake does not check apps for bad intentions. The next section says what
   they can and cannot reach.
 

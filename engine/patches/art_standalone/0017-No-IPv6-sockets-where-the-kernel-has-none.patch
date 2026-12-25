@@ -1,0 +1,32 @@
+From 42c4bf3fd8ddbdafbb33378d5cbf97869869baee Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 08:19:29 +0000
+Subject: [PATCH] No IPv6 sockets where the kernel has none
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ libcore/ojluni/src/main/native/net_util_md.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/libcore/ojluni/src/main/native/net_util_md.c b/libcore/ojluni/src/main/native/net_util_md.c
+index d15e29da..8032da1d 100644
+--- a/libcore/ojluni/src/main/native/net_util_md.c
++++ b/libcore/ojluni/src/main/native/net_util_md.c
+@@ -456,7 +456,15 @@ jint  IPv6_supported()
+         getaddrinfo_ptr = NULL;
+     }
+ 
+-    //close(fd);
++    // Android always has IPv6; a desktop's kernel may have it switched off. Only that answer counts,
++    // no other failure of socket().
++    fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0 && errno == EAFNOSUPPORT) {
++        return JNI_FALSE;
++    }
++    if (fd >= 0) {
++        close(fd);
++    }
+     return JNI_TRUE;
+ #endif /* AF_INET6 */
+ }

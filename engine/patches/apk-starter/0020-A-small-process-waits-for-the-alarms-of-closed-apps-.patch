@@ -1,0 +1,309 @@
+From 2639b02ab72b20b4bbf93deb11d8c8e417e673d2 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 09:15:39 +0000
+Subject: [PATCH] A small process waits for the alarms of closed apps; a second
+ start of an app shows its window
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/alarms.py | 98 +++++++++++++++++++++++++++++++++++++++
+ src/apk_starter/cli.py    | 65 ++++++++++++++++++++++++--
+ tests/test_alarms.py      | 52 +++++++++++++++++++++
+ 3 files changed, 212 insertions(+), 3 deletions(-)
+ create mode 100644 src/apk_starter/alarms.py
+ create mode 100644 tests/test_alarms.py
+
+diff --git a/src/apk_starter/alarms.py b/src/apk_starter/alarms.py
+new file mode 100644
+index 0000000..bc0eb63
+--- /dev/null
++++ b/src/apk_starter/alarms.py
+@@ -0,0 +1,98 @@
++"""Alarms of apps that are not open.
++
++ATL writes the alarms an app has set to the file atl_alarms in the app's data directory (AlarmManager.java). When an
++app ends and any app has an alarm that is to wake the device (alarm clocks, reminders), the process that started it
++goes on as this one, which only waits: it needs a small part of the memory of an app. There is one for all apps. It
++starts the app without a window when the alarm is due.
++
++Only the standard library's small modules here, and nothing of the starter, to keep the waiting process small.
++"""
++import fcntl
++import json
++import os
++import re
++import subprocess
++import sys
++import time
++
++FILE = "atl_alarms"
++MAX_FILE = 1 << 20          # an app writes the file
++LOOK_AGAIN_S = 30           # for new alarms, and since the computer may have slept meanwhile
++START_AGAIN_S = 60          # the same app at most once in this time
++TOO_LATE_MS = 24 * 3600 * 1000
++PACKAGE_RE = re.compile(r"[A-Za-z0-9_.]{1,255}")
++
++
++def next_alarm(file: str, now: int) -> int | None:
++    """The time (ms since 1970) of the next alarm in the file that starts its app."""
++    try:
++        with open(file, encoding="utf-8") as f:
++            lines = f.read(MAX_FILE).splitlines()
++    except (OSError, UnicodeError):
++        return None
++    times = []
++    for line in lines:
++        try:
++            alarm = json.loads(line)
++            if alarm["wake"] is True and alarm["at"] > now - TOO_LATE_MS:
++                times.append(int(alarm["at"]))
++        except (ValueError, KeyError, TypeError, OverflowError):
++            continue
++    return min(times, default=None)
++
++
++def pending(data: str, apps: str, now: int) -> dict[str, int]:
++    """Installed package -> its next alarm."""
++    found = {}
++    try:
++        packages = os.listdir(data)
++    except OSError:
++        return found
++    for pkg in packages:
++        if PACKAGE_RE.fullmatch(pkg) and os.path.isfile(os.path.join(apps, pkg + ".json")):
++            at = next_alarm(os.path.join(data, pkg, pkg + ".apk_", FILE), now)
++            if at is not None:
++                found[pkg] = at
++    return found
++
++
++def hold(lock: str):
++    """The locked file, None while another process has it."""
++    os.makedirs(os.path.dirname(lock), exist_ok=True)
++    f = open(lock, "a")
++    try:
++        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
++    except OSError:
++        f.close()
++        return None
++    return f
++
++
++def wait(data: str, apps: str, locks: str, program: str) -> None:
++    waiting = hold(os.path.join(locks, "alarms"))
++    if waiting is None:
++        return                      # another process waits for the alarms of all apps
++    started: dict[str, float] = {}
++    children: list[subprocess.Popen] = []
++    while True:
++        now = int(time.time() * 1000)
++        alarms = pending(data, apps, now)
++        children = [c for c in children if c.poll() is None]
++        if not alarms and not children:
++            return
++        sleep = LOOK_AGAIN_S
++        for pkg, at in alarms.items():
++            if at > now:
++                sleep = min(sleep, (at - now) / 1000)
++            elif time.monotonic() - started.get(pkg, -START_AGAIN_S) >= START_AGAIN_S:
++                running = hold(os.path.join(locks, pkg + ".running"))
++                if running is None:
++                    continue        # the open app sees to its alarms itself
++                running.close()
++                started[pkg] = time.monotonic()
++                children.append(subprocess.Popen([program, "--alarm", pkg], stdin=subprocess.DEVNULL))
++        time.sleep(max(sleep, 0.2))
++
++
++if __name__ == "__main__":
++    wait(*sys.argv[1:5])
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index a44d34d..13ca2e5 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -7,9 +7,11 @@ import json
+ import os
+ import re
+ import shutil
++import subprocess
+ import sys
+ import tempfile
+ import threading
++import time
+ from collections.abc import Callable, Iterator, Mapping, MutableMapping
+ from datetime import datetime
+ from pathlib import Path
+@@ -18,7 +20,7 @@ from urllib.parse import unquote, urlsplit
+ from .apkinfo import PACKAGE_RE, ApkInfo, read_apk_info, read_icon
+ from .errors import ApkError, NoMenuEntry, SignatureConflict, StarterError, UsageError, describe_error
+ from .i18n import _
+-from . import androidroot, confine, dexopt, diag, i18n, isolation, shaders, splits
++from . import alarms, androidroot, confine, dexopt, diag, i18n, isolation, shaders, splits
+ from .permissions import denied_permissions
+ from .launch import (DEFAULT_SIZE, build_command, build_env, cached_apk_info, parse_size, prepare_apk,
+                      remember_size, remembered_size, sdk_for)
+@@ -28,6 +30,7 @@ from .run import (read_build_info, run_atl)
+ 
+ VERSION = "0.9.6"
+ COMPILE_GRACE_S = 20.0      # how long the end of the app waits for the full compile that runs in the background
++RUNNING_TRIES = 20          # seconds that a second start waits for the first one to show up
+ COMPILE_DELAY_S = 10.0      # after a start, so that a slow computer has the first seconds for the app itself
+ APP_ID = "io.github.Jimbambuli.ApkStarter"
+ # A test build's menu entries and windows are its own (profile), so they do not replace those of stable.
+@@ -43,7 +46,7 @@ RUN_REF = f"{APP_ID}//{_PROFILE}" if PROFILE_RE.fullmatch(_PROFILE) else APP_ID
+ # its own window.
+ # Another launcher that makes the entries itself says so with APK_STARTER_MENU_ENTRIES=0.
+ MENU_ENTRIES = RUN_REF == APP_ID and os.environ.get("APK_STARTER_MENU_ENTRIES") != "0"
+-VALUE_OPTIONS = ("--sdk", "--size", "--uri", "--install", "--install-request", "--remove", "--uninstall-request", "--details")
++VALUE_OPTIONS = ("--sdk", "--size", "--uri", "--install", "--install-request", "--remove", "--uninstall-request", "--details", "--alarm")
+ DISPLAY_VARS = ("WAYLAND_DISPLAY", "DISPLAY")
+ 
+ 
+@@ -496,6 +499,7 @@ def _parser() -> argparse.ArgumentParser:
+     g.add_argument("--install-request", metavar="APK", help=argparse.SUPPRESS)  # from an app store, via ATL
+     g.add_argument("--uninstall-request", metavar="PACKAGE", help=argparse.SUPPRESS)  # likewise
+     g.add_argument("--details", metavar="PACKAGE", help=argparse.SUPPRESS)  # an app's settings: the window
++    g.add_argument("--alarm", metavar="PACKAGE", help=argparse.SUPPRESS)  # an alarm of the app is due (alarms.py)
+     g.add_argument("--setup-microg-window", action="store_true", help=argparse.SUPPRESS)  # microG offered: the window
+     g.add_argument("--setup-aurora", action="store_true",
+                    help=_("download Aurora Store from F-Droid, check its signature and install it"))
+@@ -600,6 +604,10 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
+     if args.setup_microg_window:
+         from . import gui
+         return gui.run(paths, env, setup_microg=True)
++    if args.alarm:
++        if not paths.meta(args.alarm).is_file():
++            return 1
++        return _start(paths, args, None, None, [args.alarm], env)
+     if not tail and level is None and args.sdk is None and not args.size:
+         if not any(env.get(v) for v in DISPLAY_VARS):
+             parser.error(_("no APK given and no display for the window"))
+@@ -607,7 +615,49 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
+         return gui.run(paths, env)
+     if not tail:
+         parser.error(_("no APK given"))
+-    return _start(paths, args, level, target, tail, env)
++    try:
++        return _start(paths, args, level, target, tail, env)
++    finally:
++        _wait_for_alarms(paths)
++
++
++def _wait_for_alarms(paths: Paths) -> None:
++    """The app has ended. If an app has an alarm that starts it, this process goes on as the one that waits for it
++    (a new program, which gives back the memory of this one)."""
++    data, apps = str(paths.data_home / "data"), str(paths.apps_dir())
++    locks = paths.lock("a.a").parent
++    if not alarms.pending(data, apps, int(time.time() * 1000)):
++        return
++    sys.stdout.flush()
++    sys.stderr.flush()
++    os.execv(sys.executable, [sys.executable, "-I", "-S", alarms.__file__, data, apps, str(locks), str(paths.program())])
++
++
++def _show_running(paths: Paths, pkg: str, app_id: str, env: Mapping[str, str]) -> bool:
++    """A second start of an app shows its window, as on Android: two of it would write to the same files. False when
++    it has ended meanwhile."""
++    data = {k: f"<{json.dumps(env[v])}>" for k, v in (("activation-token", "XDG_ACTIVATION_TOKEN"),
++                                                      ("desktop-startup-id", "DESKTOP_STARTUP_ID")) if env.get(v)}
++    platform_data = "{" + ", ".join(f"'{k}': {v}" for k, v in data.items()) + "}"
++    path = "/" + app_id.replace(".", "/").replace("-", "_")
++    for _attempt in range(RUNNING_TRIES):               # it may be starting: it takes its name late
++        try:
++            done = subprocess.run(["gdbus", "call", "--session", "--dest", app_id, "--object-path", path, "--timeout", "5",
++                                   "--method", "org.freedesktop.Application.Activate", platform_data],
++                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++            if done.returncode == 0:
++                return True
++        except OSError:
++            return True
++        time.sleep(1)
++        if lock := alarms.hold(str(_running_lock(paths, pkg))):
++            lock.close()
++            return False
++    return True
++
++
++def _running_lock(paths: Paths, pkg: str) -> Path:
++    return paths.lock(pkg).with_suffix(".running")
+ 
+ 
+ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[str],
+@@ -657,9 +707,18 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+     else:
+         parts = []
+     app_id = f"{ENTRY_PREFIX}.{info.package}"
++    running = alarms.hold(str(_running_lock(paths, info.package)))      # until this process ends
++    if running is None and args.alarm:
++        return 0                                    # the open app sees to its alarms itself
++    if running is None and not atl_args and level is None:      # (ATL hands a link over)
++        if _show_running(paths, info.package, app_id, env):
++            return 0
++        running = alarms.hold(str(_running_lock(paths, info.package)))
+     cmd = build_command(paths, apk_path, size=size, sdk=sdk_for(info, args.sdk if args.sdk is not None else mine.sdk), atl_args=atl_args,
+                         app_id=app_id, splits=parts)
+     child_env = build_env(paths, info.package, env)
++    if args.alarm:
++        child_env["ATL_ALARM_START"] = "1"
+     if default_size:                                # an app for portrait only gets a window shaped like a phone
+         child_env["ATL_DEFAULT_WINDOW_SIZE"] = "1"
+     if Path("/.flatpak-info").is_file():
+diff --git a/tests/test_alarms.py b/tests/test_alarms.py
+new file mode 100644
+index 0000000..117dc95
+--- /dev/null
++++ b/tests/test_alarms.py
+@@ -0,0 +1,52 @@
++"""The process that waits for the alarms of closed apps (alarms.py)."""
++import json
++import os
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++from apk_starter import alarms
++
++
++def _app(tmp_path: Path, pkg: str, *lines) -> None:
++    (tmp_path / "apps").mkdir(exist_ok=True)
++    (tmp_path / "apps" / f"{pkg}.json").write_text("{}")
++    folder = tmp_path / "data" / pkg / f"{pkg}.apk_"
++    folder.mkdir(parents=True)
++    (folder / alarms.FILE).write_text("\n".join(x if isinstance(x, str) else json.dumps(x) for x in lines))
++
++
++def test_next_alarm(tmp_path):
++    now = int(time.time() * 1000)
++    _app(tmp_path, "org.a", {"at": now + 9000, "wake": True}, {"at": now + 5000, "wake": True}, {"at": now + 1, "wake": False})
++    _app(tmp_path, "org.b", {"at": now + 1, "wake": False})
++    _app(tmp_path, "org.broken", "{", "[]", "7", {"at": "x", "wake": True}, {"wake": True}, {"at": None, "wake": True})
++    _app(tmp_path, "org.late", {"at": now - alarms.TOO_LATE_MS - 1, "wake": True})
++    _app(tmp_path, "org.removed", {"at": now + 1, "wake": True})
++    (tmp_path / "apps" / "org.removed.json").unlink()
++    assert alarms.pending(str(tmp_path / "data"), str(tmp_path / "apps"), now) == {"org.a": now + 5000}
++
++
++def test_wait(tmp_path):
++    """Starts the app once when its alarm is due, and not while the app is open; ends when there is nothing to wait for."""
++    now = int(time.time() * 1000)
++    _app(tmp_path, "org.a", {"at": now + 300, "wake": True})
++    _app(tmp_path, "org.open", {"at": now + 300, "wake": True})
++    app = tmp_path / "app"                      # does what an app does with its alarm: it takes it off the list
++    app.write_text(f'#!/bin/sh\necho "$@" >> {tmp_path}/started\n: > {tmp_path}/data/$2/$2.apk_/{alarms.FILE}\n')
++    app.chmod(0o755)
++    is_open = alarms.hold(str(tmp_path / "locks" / "org.open.running"))
++    env = {**os.environ, "PYTHONPATH": str(Path(alarms.__file__).parents[1])}
++    code = "from apk_starter import alarms; import sys; alarms.LOOK_AGAIN_S = 0.2; alarms.wait(*sys.argv[1:])"
++    args = [sys.executable, "-c", code, *(str(tmp_path / x) for x in ("data", "apps", "locks", "app"))]
++    waiting = subprocess.Popen(args, env=env)
++    try:
++        time.sleep(1.5)
++        assert (tmp_path / "started").read_text() == "--alarm org.a\n"
++        assert subprocess.run(args, env=env, timeout=5).returncode == 0     # one process waits for all
++        (tmp_path / "data" / "org.open" / "org.open.apk_" / alarms.FILE).unlink()
++        assert waiting.wait(5) == 0
++    finally:
++        waiting.kill()
++        is_open.close()

@@ -1,0 +1,617 @@
+From 2b9fc16394256f479e2efe4230494068f5eae85e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 08:19:28 +0000
+Subject: [PATCH] Script dialogs of web pages, EGL calls of a thread that does
+ not own the context, Tab order around scrolling groups, drawables without a
+ state
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/views/android_view_View.c    |  14 ++
+ .../views/android_view_ViewGroup.c            |   7 +-
+ src/api-impl-jni/widgets/WrapperWidget.c      |  20 ++
+ src/api-impl-jni/widgets/WrapperWidget.h      |   1 +
+ .../widgets/android_webkit_WebView.c          |  80 ++++++++
+ .../graphics/drawable/DrawableContainer.java  |   7 +
+ src/api-impl/android/view/ViewGroup.java      |   5 +-
+ .../android/webkit/JsDialogHelper.java        | 191 ++++++++++++++++++
+ .../android/webkit/JsPromptResult.java        |  17 +-
+ src/api-impl/android/webkit/JsResult.java     |  35 +++-
+ src/api-impl/android/webkit/WebView.java      |  28 +++
+ src/api-impl/meson.build                      |   1 +
+ src/libandroid/egl.c                          |  10 +-
+ 13 files changed, 408 insertions(+), 8 deletions(-)
+ create mode 100644 src/api-impl/android/webkit/JsDialogHelper.java
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 593f22f..bcb3d61 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1603,6 +1603,20 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setNativeFocusable(JNIEnv
+ 			gtk_widget_set_focusable(widget, TRUE);
+ 			g_object_set_data(G_OBJECT(widget), "atl-not-focusable-self", NULL);
+ 		}
++		/* the wrapper of a group that handles keys itself takes the focus as well (see
++		 * wrapper_widget_set_jobject()): Tab stopped at the text of a message box, whose ScrollView is
++		 * not focusable, and Enter did not press its button */
++		GtkWidget *wrapper = gtk_widget_get_parent(widget);
++		if (WRAPPER_IS_WIDGET(wrapper) && !g_object_get_data(G_OBJECT(wrapper), "keyboard-focusable")) {
++			gboolean ours_wrapper = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(wrapper), "atl-not-focusable-self"));
++			if (!focusable && !ours_wrapper && gtk_widget_get_focusable(wrapper)) {
++				gtk_widget_set_focusable(wrapper, FALSE);
++				g_object_set_data(G_OBJECT(wrapper), "atl-not-focusable-self", GINT_TO_POINTER(1));
++			} else if (focusable && ours_wrapper) {
++				gtk_widget_set_focusable(wrapper, TRUE);
++				g_object_set_data(G_OBJECT(wrapper), "atl-not-focusable-self", NULL);
++			}
++		}
+ 		return;
+ 	}
+ 
+diff --git a/src/api-impl-jni/views/android_view_ViewGroup.c b/src/api-impl-jni/views/android_view_ViewGroup.c
+index f9df29a..a2bba46 100644
+--- a/src/api-impl-jni/views/android_view_ViewGroup.c
++++ b/src/api-impl-jni/views/android_view_ViewGroup.c
+@@ -91,10 +91,13 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1offsetRect(JNIEnv *en
+ }
+ 
+ /* FOCUS_BLOCK_DESCENDANTS: can-focus of the group's widget covers its descendants, while the group itself
+- * takes the focus through its wrapper */
+-JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1setBlockDescendantsFocus(JNIEnv *env, jobject this, jlong widget_ptr, jboolean block)
++ * takes the focus through its wrapper. FOCUS_AFTER_DESCENDANTS: see wrapper_widget_focus() */
++JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1setBlockDescendantsFocus(JNIEnv *env, jobject this, jlong widget_ptr, jboolean block, jboolean after_descendants)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	GtkWidget *wrapper = gtk_widget_get_parent(widget);
++	if (WRAPPER_IS_WIDGET(wrapper))
++		WRAPPER_WIDGET(wrapper)->focus_after_descendants = after_descendants;
+ 	if (block == GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "atl-block-descendants")))
+ 		return;
+ 	g_object_set_data(G_OBJECT(widget), "atl-block-descendants", GINT_TO_POINTER(block));
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index ed1f321..53d0e7d 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -590,6 +590,25 @@ static gboolean wrapper_widget_contains(GtkWidget *widget, double x, double y)
+ 	       GTK_WIDGET_CLASS(wrapper_widget_parent_class)->contains(widget, x, y);
+ }
+ 
++/* ViewGroup.FOCUS_AFTER_DESCENDANTS (ScrollView, RecyclerView): Tab goes to the views in the group, the group
++ * itself takes the focus only where none of them does. GTK would stop at the group first. */
++static gboolean wrapper_widget_focus(GtkWidget *widget, GtkDirectionType direction)
++{
++	GtkWidgetClass *parent_class = GTK_WIDGET_CLASS(wrapper_widget_parent_class);
++	if (!WRAPPER_WIDGET(widget)->focus_after_descendants || !gtk_widget_get_focusable(widget) || gtk_widget_has_focus(widget))
++		return parent_class->focus(widget, direction);
++
++	gboolean was_inside = gtk_widget_get_focus_child(widget) != NULL;
++	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
++		if (gtk_widget_get_focusable(child))
++			return parent_class->focus(widget, direction); /* GTK's own scroller or list decides */
++	}
++	gtk_widget_set_focusable(widget, FALSE);
++	gboolean ret = parent_class->focus(widget, direction);
++	gtk_widget_set_focusable(widget, TRUE);
++	return ret || (!was_inside && gtk_widget_get_can_focus(widget) && gtk_widget_grab_focus(widget));
++}
++
+ static void wrapper_widget_root(GtkWidget *widget);
+ 
+ static void wrapper_widget_class_init(WrapperWidgetClass *class)
+@@ -605,6 +624,7 @@ static void wrapper_widget_class_init(WrapperWidgetClass *class)
+ 	widget_class->snapshot = wrapper_widget_snapshot;
+ 	widget_class->contains = wrapper_widget_contains;
+ 	widget_class->root = wrapper_widget_root;
++	widget_class->focus = wrapper_widget_focus;
+ 
+ 	object_class->set_property = wrapper_widget_set_property;
+ 	object_class->get_property = wrapper_widget_get_property;
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index bcbe50d..1a44418 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -27,6 +27,7 @@ struct _WrapperWidget {
+ 	gboolean hover_exit_pending;
+ 	gboolean hover_enter_pending;
+ 	gboolean has_focus;
++	gboolean focus_after_descendants; /* ViewGroup.FOCUS_AFTER_DESCENDANTS */
+ 	gboolean animating; /* a view animation (android.view.animation) is set on the view */
+ 	guint animation_tick; /* redraws the view in every frame while the animation runs */
+ 	int hover_x;
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 5288958..cd902be 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -1422,6 +1422,85 @@ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1finishFileChooser(JNI
+ 	g_main_context_invoke(NULL, file_chooser_finish_cb, result);
+ }
+ 
++/* alert(), confirm(), prompt() and leaving a page: WebChromeClient.onJsAlert() and the like. The script waits until
++ * the dialog is closed; the types are those of android.webkit.JsDialogHelper */
++static gboolean script_dialog_cb(WebKitWebView *web_view, WebKitScriptDialog *dialog, WrapperWidget *wrapper)
++{
++	int type;
++	switch (webkit_script_dialog_get_dialog_type(dialog)) {
++		case WEBKIT_SCRIPT_DIALOG_ALERT:
++			type = 1;
++			break;
++		case WEBKIT_SCRIPT_DIALOG_CONFIRM:
++			type = 2;
++			break;
++		case WEBKIT_SCRIPT_DIALOG_PROMPT:
++			type = 3;
++			break;
++		case WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM:
++			type = 4;
++			break;
++		default:
++			return FALSE;
++	}
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	if (!this)
++		return FALSE;
++	const char *uri = webkit_web_view_get_uri(web_view);
++	const char *text = type == 3 ? webkit_script_dialog_prompt_get_default_text(dialog) : NULL;
++	jstring uri_string = _JSTRING(uri ? uri : "");
++	jstring message = _JSTRING(webkit_script_dialog_get_message(dialog) ?: "");
++	jstring default_text = text ? _JSTRING(text) : NULL;
++	J__WebView__internalScriptDialog(env, this, _INTPTR(webkit_script_dialog_ref(dialog)), type, uri_string, message, default_text);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++	}
++	(*env)->DeleteLocalRef(env, uri_string);
++	(*env)->DeleteLocalRef(env, message);
++	if (default_text)
++		(*env)->DeleteLocalRef(env, default_text);
++	(*env)->DeleteLocalRef(env, this);
++	return TRUE;
++}
++
++struct script_dialog_result {
++	WebKitScriptDialog *dialog;
++	gboolean confirmed;
++	char *text;
++};
++
++static gboolean script_dialog_finish_cb(gpointer user_data)
++{
++	struct script_dialog_result *result = user_data;
++	WebKitScriptDialogType type = webkit_script_dialog_get_dialog_type(result->dialog);
++	if (type == WEBKIT_SCRIPT_DIALOG_CONFIRM || type == WEBKIT_SCRIPT_DIALOG_BEFORE_UNLOAD_CONFIRM)
++		webkit_script_dialog_confirm_set_confirmed(result->dialog, result->confirmed);
++	else if (type == WEBKIT_SCRIPT_DIALOG_PROMPT && result->confirmed)
++		webkit_script_dialog_prompt_set_text(result->dialog, result->text ? result->text : "");
++	webkit_script_dialog_close(result->dialog);
++	webkit_script_dialog_unref(result->dialog);
++	g_free(result->text);
++	g_free(result);
++	return G_SOURCE_REMOVE;
++}
++
++/* the answer to a script dialog, on any thread */
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1finishScriptDialog(JNIEnv *env, jclass class, jlong dialog, jboolean confirmed, jstring text)
++{
++	struct script_dialog_result *result = g_new0(struct script_dialog_result, 1);
++	result->dialog = _PTR(dialog);
++	result->confirmed = confirmed;
++	if (text) {
++		const char *chars = (*env)->GetStringUTFChars(env, text, NULL);
++		result->text = g_strdup(chars);
++		(*env)->ReleaseStringUTFChars(env, text, chars);
++	}
++	/* never inside the signal: WebKit still uses the dialog after its handler */
++	g_idle_add_full(G_PRIORITY_DEFAULT, script_dialog_finish_cb, result, NULL);
++}
++
+ /* the origin of the page that asks, as Chromium reports it (GURL::GetOrigin().spec(): "scheme://host[:port]/");
+  * WebKitGTK's permission requests do not name the frame, so this is the main frame's */
+ static char *page_origin(WebKitWebView *web_view)
+@@ -1951,6 +2030,7 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 	g_signal_connect(webview, "context-menu", G_CALLBACK(context_menu_cb), NULL);
+ 	g_signal_connect(webview, "mouse-target-changed", G_CALLBACK(mouse_target_changed_cb), wrapper);
+ 	g_signal_connect(webview, "run-file-chooser", G_CALLBACK(run_file_chooser_cb), wrapper);
++	g_signal_connect(webview, "script-dialog", G_CALLBACK(script_dialog_cb), wrapper);
+ 	g_signal_connect(webview, "permission-request", G_CALLBACK(permission_request_cb), wrapper);
+ 	g_signal_connect(webview, "user-message-received", G_CALLBACK(user_message_received_cb), wrapper);
+ 	g_signal_connect(webview, "enter-fullscreen", G_CALLBACK(enter_fullscreen_cb), wrapper);
+diff --git a/src/api-impl/android/graphics/drawable/DrawableContainer.java b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+index 4646c5e..7d07a1d 100644
+--- a/src/api-impl/android/graphics/drawable/DrawableContainer.java
++++ b/src/api-impl/android/graphics/drawable/DrawableContainer.java
+@@ -37,6 +37,13 @@ public class DrawableContainer extends Drawable implements Drawable.Callback {
+ 			invalidateSelf();
+ 			return true;
+ 		}
++		/* AOSP: no such child, so nothing is drawn (a selector without an item for the state) */
++		if (curIndex >= 0 && (idx < 0 || idx >= state.childCount || state.getChild(idx) == null)) {
++			curIndex = -1;
++			native_selectChild(paintable, 0);
++			invalidateSelf();
++			return true;
++		}
+ 		return false;
+ 	}
+ 
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index fb16d06..79115f0 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -1532,9 +1532,10 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		}
+ 		mGroupFlags &= ~FLAG_MASK_FOCUSABILITY;
+ 		mGroupFlags |= (focusability & FLAG_MASK_FOCUSABILITY);
+-		gtk(() -> native_setBlockDescendantsFocus(widget, focusability == FOCUS_BLOCK_DESCENDANTS));
++		gtk(() -> native_setBlockDescendantsFocus(widget, focusability == FOCUS_BLOCK_DESCENDANTS,
++				focusability == FOCUS_AFTER_DESCENDANTS));
+ 	}
+-	private native void native_setBlockDescendantsFocus(long widget, boolean block);
++	private native void native_setBlockDescendantsFocus(long widget, boolean block, boolean afterDescendants);
+ 
+ 	/* AOSP, without PFLAG_WANTS_FOCUS (GTK keeps the focus of a view that is not laid out yet) */
+ 	@Override
+diff --git a/src/api-impl/android/webkit/JsDialogHelper.java b/src/api-impl/android/webkit/JsDialogHelper.java
+new file mode 100644
+index 0000000..39c5f90
+--- /dev/null
++++ b/src/api-impl/android/webkit/JsDialogHelper.java
+@@ -0,0 +1,191 @@
++/*
++ * Copyright (C) 2013 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.webkit;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.Context;
++import android.content.DialogInterface;
++import android.os.Message;
++import android.util.Log;
++import android.widget.EditText;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++import java.net.MalformedURLException;
++import java.net.URL;
++
++/**
++ * Helper class to create JavaScript dialogs. It is used by
++ * different WebView implementations.
++ *
++ * @hide
++ */
++public class JsDialogHelper {
++
++    private static final String TAG = "JsDialogHelper";
++
++    // Dialog types
++    public static final int ALERT   = 1;
++    public static final int CONFIRM = 2;
++    public static final int PROMPT  = 3;
++    public static final int UNLOAD  = 4;
++
++    private final String mDefaultValue;
++    private final JsPromptResult mResult;
++    private final String mMessage;
++    private final int mType;
++    private final String mUrl;
++
++    public JsDialogHelper(JsPromptResult result, int type, String defaultValue, String message,
++            String url) {
++        mResult = result;
++        mDefaultValue = defaultValue;
++        mMessage = message;
++        mType = type;
++        mUrl = url;
++    }
++
++    public JsDialogHelper(JsPromptResult result, Message msg) {
++        mResult = result;
++        mDefaultValue = msg.getData().getString("default");
++        mMessage = msg.getData().getString("message");
++        mType = msg.getData().getInt("type");
++        mUrl = msg.getData().getString("url");
++    }
++
++    public boolean invokeCallback(WebChromeClient client, WebView webView) {
++        switch (mType) {
++            case ALERT:
++                return client.onJsAlert(webView, mUrl, mMessage, mResult);
++            case CONFIRM:
++                return client.onJsConfirm(webView, mUrl, mMessage, mResult);
++            case UNLOAD:
++                return client.onJsBeforeUnload(webView, mUrl, mMessage, mResult);
++            case PROMPT:
++                return client.onJsPrompt(webView, mUrl, mMessage, mDefaultValue, mResult);
++            default:
++                throw new IllegalArgumentException("Unexpected type: " + mType);
++        }
++    }
++
++    public void showDialog(Context context) {
++        if (!canShowAlertDialog(context)) {
++            Log.w(TAG, "Cannot create a dialog, the WebView context is not an Activity");
++            mResult.cancel();
++            return;
++        }
++
++        String title, displayMessage;
++        int positiveTextId, negativeTextId;
++        if (mType == UNLOAD) {
++            title = context.getString(com.android.internal.R.string.js_dialog_before_unload_title);
++            displayMessage = context.getString(
++                    com.android.internal.R.string.js_dialog_before_unload, mMessage);
++            positiveTextId = com.android.internal.R.string.js_dialog_before_unload_positive_button;
++            negativeTextId = com.android.internal.R.string.js_dialog_before_unload_negative_button;
++        } else {
++            title = getJsDialogTitle(context);
++            displayMessage = mMessage;
++            positiveTextId = com.android.internal.R.string.ok;
++            negativeTextId = com.android.internal.R.string.cancel;
++        }
++        AlertDialog.Builder builder = new AlertDialog.Builder(context);
++        builder.setTitle(title);
++        builder.setOnCancelListener(new CancelListener());
++        if (mType != PROMPT) {
++            builder.setMessage(displayMessage);
++            builder.setPositiveButton(positiveTextId, new PositiveListener(null));
++        } else {
++            // AOSP inflates its layout js_prompt, which framework-res of ATL does not have
++            final LinearLayout view = new LinearLayout(builder.getContext());
++            view.setOrientation(LinearLayout.VERTICAL);
++            final int padding = (int) (24 * context.getResources().getDisplayMetrics().density);
++            view.setPadding(padding, padding / 2, padding, 0);
++            final TextView message = new TextView(builder.getContext());
++            message.setText(mMessage);
++            view.addView(message);
++            final EditText edit = new EditText(builder.getContext());
++            edit.setSingleLine(true);
++            edit.setText(mDefaultValue);
++            view.addView(edit);
++            builder.setPositiveButton(positiveTextId, new PositiveListener(edit));
++            builder.setView(view);
++        }
++        if (mType != ALERT) {
++            builder.setNegativeButton(negativeTextId, new CancelListener());
++        }
++        builder.show();
++    }
++
++    private class CancelListener implements DialogInterface.OnCancelListener,
++            DialogInterface.OnClickListener {
++        @Override
++        public void onCancel(DialogInterface dialog) {
++            mResult.cancel();
++        }
++        @Override
++        public void onClick(DialogInterface dialog, int which) {
++            mResult.cancel();
++        }
++    }
++
++    private class PositiveListener implements DialogInterface.OnClickListener {
++        private final EditText mEdit;
++
++        public PositiveListener(EditText edit) {
++            mEdit = edit;
++        }
++
++        @Override
++        public void onClick(DialogInterface dialog, int which) {
++            if (mEdit == null) {
++                mResult.confirm();
++            } else {
++                mResult.confirm(mEdit.getText().toString());
++            }
++        }
++    }
++
++    private String getJsDialogTitle(Context context) {
++        String title = mUrl;
++        if (URLUtil.isDataUrl(mUrl)) {
++            // For data: urls, we just display 'JavaScript' similar to Chrome.
++            title = context.getString(com.android.internal.R.string.js_dialog_title_default);
++        } else {
++            try {
++                URL alertUrl = new URL(mUrl);
++                // For example: "The page at 'http://www.mit.edu' says:"
++                title = context.getString(com.android.internal.R.string.js_dialog_title,
++                        alertUrl.getProtocol() + "://" + alertUrl.getHost());
++            } catch (MalformedURLException ex) {
++                // do nothing. just use the url as the title
++            }
++        }
++        return title;
++    }
++
++    private static boolean canShowAlertDialog(Context context) {
++        // We can only display the alert dialog if mContext is
++        // an Activity context.
++        // FIXME: Should we display dialogs if mContext does
++        // not have the window focus (e.g. if the user is viewing
++        // another Activity when the alert should be displayed) ?
++        // See bug 3166409
++        return context instanceof Activity;
++    }
++}
+diff --git a/src/api-impl/android/webkit/JsPromptResult.java b/src/api-impl/android/webkit/JsPromptResult.java
+index fdb9884..ddd7c47 100644
+--- a/src/api-impl/android/webkit/JsPromptResult.java
++++ b/src/api-impl/android/webkit/JsPromptResult.java
+@@ -1,5 +1,20 @@
+ package android.webkit;
+ 
++/** AOSP android.webkit.JsPromptResult: the answer to prompt(), with the text */
+ public class JsPromptResult extends JsResult {
+-	public void confirm(String result) {}
++	private String mStringResult;
++
++	public JsPromptResult(ResultReceiver receiver) {
++		super(receiver);
++	}
++
++	/** AOSP: handles a confirmation response from the user */
++	public void confirm(String result) {
++		mStringResult = result;
++		confirm();
++	}
++
++	public String getStringResult() {
++		return mStringResult;
++	}
+ }
+diff --git a/src/api-impl/android/webkit/JsResult.java b/src/api-impl/android/webkit/JsResult.java
+index e306169..ab6ce14 100644
+--- a/src/api-impl/android/webkit/JsResult.java
++++ b/src/api-impl/android/webkit/JsResult.java
+@@ -1,7 +1,38 @@
+ package android.webkit;
+ 
++/** AOSP android.webkit.JsResult: the answer to a dialog that a page asked for (alert(), confirm(), prompt(), leaving
++ * a page); the script of the page waits for it */
+ public class JsResult {
+-	public final void cancel() {}
+ 
+-	public final void confirm() {}
++	/** AOSP JsResult.ResultReceiver: hears that there is an answer */
++	public interface ResultReceiver {
++		void onJsResultComplete(JsResult result);
++	}
++
++	private final ResultReceiver mReceiver;
++	private boolean mResult;
++
++	public JsResult(ResultReceiver receiver) {
++		mReceiver = receiver;
++	}
++
++	/** AOSP: handles the result if the user cancelled the dialog */
++	public final void cancel() {
++		mResult = false;
++		wakeUp();
++	}
++
++	/** AOSP: handles a confirmation response from the user */
++	public final void confirm() {
++		mResult = true;
++		wakeUp();
++	}
++
++	public final boolean getResult() {
++		return mResult;
++	}
++
++	private void wakeUp() {
++		mReceiver.onJsResultComplete(this);
++	}
+ }
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index 80e8f2a..f32d6eb 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -1391,6 +1391,33 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 		native_finishFileChooser(request, null);
+ 	}
+ 
++	/* AwContentsClientBridge.handleJsAlert() and the like -> WebViewContentsClientAdapter: the app's WebChromeClient
++	 * decides or answers itself; when it does not, the default dialog is shown. Without one the dialog is cancelled.
++	 * Cordova talks to the app with prompt() */
++	@Export
++	void internalScriptDialog(final long dialog, int type, String url, String message, String defaultValue) {
++		final JsPromptResult result = new JsPromptResult(new JsResult.ResultReceiver() {
++			private boolean completed;
++
++			@Override
++			public void onJsResultComplete(JsResult result) {
++				synchronized (this) {
++					if (completed)
++						return;
++					completed = true;
++				}
++				native_finishScriptDialog(dialog, result.getResult(), ((JsPromptResult)result).getStringResult());
++			}
++		});
++		if (webChromeClient == null) {
++			result.cancel();
++			return;
++		}
++		JsDialogHelper helper = new JsDialogHelper(result, type, defaultValue, message, internalToAppUrl(url));
++		if (!helper.invokeCallback(webChromeClient, this))
++			helper.showDialog(getContext());
++	}
++
+ 	private static int uploadNumber;
+ 
+ 	private String[] filesForUpload(android.net.Uri[] uris) {
+@@ -2134,6 +2161,7 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	private native long native_enterFullscreen(long widget, long fullScreenWidget);
+ 	private native long native_exitFullscreen(long widget, long placeholder);
+ 	private static native void native_finishFileChooser(long request, String[] paths);
++	private static native void native_finishScriptDialog(long dialog, boolean confirmed, String text);
+ 	private static native void native_finishPermission(long request, boolean allow);
+ 	static native void native_releaseRequest(long request);
+ 	private native void native_postToFrame(long widget, long frame, long document, String name, String data);
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 4c1d07d..38adbf2 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -2615,6 +2615,7 @@ srcs = [
+ 	'android/webkit/GeolocationPermissions.java',
+ 	'android/webkit/HttpAuthHandler.java',
+ 	'android/webkit/JavascriptInterface.java',
++	'android/webkit/JsDialogHelper.java',
+ 	'android/webkit/JsPromptResult.java',
+ 	'android/webkit/JsResult.java',
+ 	'android/webkit/MimeTypeMap.java',
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 2b879e1..00fa7e9 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -138,6 +138,7 @@ EGLBoolean bionic_eglPresentationTimeANDROID(EGLDisplay dpy, EGLSurface surface,
+ }
+ 
+ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface);
++EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw);
+ EGLImage bionic_eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib *attrib_list);
+ EGLImage bionic_eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
+ 
+@@ -1156,9 +1157,13 @@ EGLBoolean bionic_eglMakeCurrent(EGLDisplay display, EGLSurface draw, EGLSurface
+ 	if (!native_window) {
+ 		return eglMakeCurrent(display, draw, read, context);
+ 	}
++	EGLBoolean ret = eglMakeCurrent(display, NULL, NULL, context);
++	/* Refused while the context is current in another thread, whose surface this one must not touch: it would take
++	 * the buffers away from it until none is left (Tux Paint shows its progress from two threads) */
++	if (!ret)
++		return ret;
+ 	table_insert(&draw_surface_hashtable, context, draw);
+ 	table_insert(&read_surface_hashtable, context, read);
+-	EGLBoolean ret = eglMakeCurrent(display, NULL, NULL, context);
+ 	ATLSurface *atl_surface = draw;
+ 	if (!atl_surface->unused_buffers) {
+ 		atl_surface->vsync = g_async_queue_new();
+@@ -1269,6 +1274,9 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 		return eglSwapBuffers(display, surface);
+ 	}
+ 	ATLSurface *atl_surface = surface;
++	/* EGL_BAD_SURFACE when the surface is not the one this thread draws into */
++	if (bionic_eglGetCurrentSurface(EGL_DRAW) != surface)
++		return eglSwapBuffers(display, EGL_NO_SURFACE);
+ 
+ 	if (atl_surface->remote)
+ 		return remote_swap_buffers(atl_surface);

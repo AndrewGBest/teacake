@@ -1,0 +1,555 @@
+From 2d391a18ea79d30f951a5adac2c22a10ee1c36d0 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 09:15:39 +0000
+Subject: [PATCH] Alarms ring although the app was closed: they are kept in a
+ file, and the app starts without a window for them
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Activity.c   |  37 +++
+ src/api-impl-jni/app/android_app_Activity.h   |   1 +
+ src/api-impl/android/app/Activity.java        |   1 +
+ src/api-impl/android/app/AlarmManager.java    | 256 ++++++++++++++----
+ .../android/app/NotificationManager.java      |   4 +
+ src/api-impl/android/app/PendingIntent.java   |  13 +
+ src/main-executable/main.c                    |  27 +-
+ 7 files changed, 276 insertions(+), 63 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 37b855b..cf60a5f 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -1045,6 +1045,39 @@ void activity_window_present(void)
+ 	}
+ }
+ 
++/* ends a process that was started for an alarm, once it has no notification, no foreground service, no window and no
++ * further alarm in the next moments */
++#define ALARM_START_CHECK_SECONDS 10
++static gboolean alarm_start_check(gpointer user_data)
++{
++	if (!window_closed) // the user opened it, now it ends with its window
++		return G_SOURCE_REMOVE;
++	JNIEnv *env = get_jni_env();
++	gboolean busy = foreground_services > 0 || J__AlarmManager__isBusy(env);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++	}
++	if (busy)
++		return G_SOURCE_CONTINUE;
++	activity_app_quit();
++	return G_SOURCE_REMOVE;
++}
++
++/* the start for an alarm: the app runs as if its window had been closed while a foreground service goes on */
++void activity_window_start_closed(void)
++{
++	window_closed = TRUE;
++	window_hidden = TRUE;
++	gtk_widget_realize(GTK_WIDGET(window));
++	g_timeout_add_seconds(ALARM_START_CHECK_SECONDS, alarm_start_check, NULL);
++}
++
++JNIEXPORT jboolean JNICALL Java_android_app_Activity_nativeIsWindowClosed(JNIEnv *env, jclass class)
++{
++	return window_closed;
++}
++
+ void activity_app_quit(void)
+ {
+ 	app_quitting = TRUE;
+@@ -2080,6 +2113,10 @@ void activity_start(JNIEnv *env, jobject activity_object)
+ 	}
+ 
+ 	activity_backlog = g_list_prepend(activity_backlog, _REF(activity_object));
++	if (window_closed) { // e.g. the full-screen intent of an alarm
++		window_closed = window_hidden = FALSE;
++		gtk_window_present(window);
++	}
+ 	/* the decor view is added to AtlPages when the activity is shown (pages_show()) */
+ 	activity_update_current(env);
+ 	transition_from = NULL;
+diff --git a/src/api-impl-jni/app/android_app_Activity.h b/src/api-impl-jni/app/android_app_Activity.h
+index d4c4034..baba886 100644
+--- a/src/api-impl-jni/app/android_app_Activity.h
++++ b/src/api-impl-jni/app/android_app_Activity.h
+@@ -18,6 +18,7 @@ gboolean activity_window_close_request(void);
+ void activity_window_present(void);
+ /* ends the app, even while a foreground service runs */
+ void activity_app_quit(void);
++void activity_window_start_closed(void);
+ /* the window's child: the pages of the activities and the layers for their window animations */
+ GtkWidget *activity_pages_new(void);
+ /* AtlPages, the activities' windows (see doc/activity-windows.md), and its visible page on top (input and focus) */
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index abf9fd3..af6327d 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -2714,6 +2714,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	}
+ 
+ 	private static native void nativeMoveTaskToBack();
++	static native boolean nativeIsWindowClosed();
+ 
+ 	public void setFinishOnTouchOutside(boolean finish) {
+ 	}
+diff --git a/src/api-impl/android/app/AlarmManager.java b/src/api-impl/android/app/AlarmManager.java
+index 36508f3..53996ea 100644
+--- a/src/api-impl/android/app/AlarmManager.java
++++ b/src/api-impl/android/app/AlarmManager.java
+@@ -1,12 +1,25 @@
+ package android.app;
+ 
++import android.atl.ATLLoadedApp;
++import android.atl.annotation.Export;
++import android.content.Intent;
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.os.Parcelable;
+ import android.os.SystemClock;
+-import android.text.format.DateUtils;
+ import android.util.Slog;
++import java.io.File;
++import java.io.IOException;
++import java.net.URISyntaxException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.NoSuchFileException;
++import java.util.ArrayList;
+ import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import org.json.JSONException;
++import org.json.JSONObject;
+ 
+ public class AlarmManager {
+ 	// constants of API 36 that native code and reflection look up by name
+@@ -25,46 +38,198 @@ public class AlarmManager {
+ 	public static final int ELAPSED_REALTIME = 3;
+ 	public static final int ELAPSED_REALTIME_WAKEUP = 2;
+ 
+-	/* the alarms set with a PendingIntent; AOSP's AlarmManagerService keeps one alarm per
+-	 * PendingIntent (PendingIntent.get*() gives the same object for the same arguments) */
++	/* the alarms set with a PendingIntent; AOSP's AlarmManagerService keeps one alarm per PendingIntent and holds the
++	 * alarms of an app that is not running. Here they are written to a file in the app's data directory: the next
++	 * start of the app reads it, and the launcher starts the app without a window when an alarm that is to wake
++	 * the device is due (apk_starter/alarms.py). */
+ 	private static final Handler sHandler = new Handler(Looper.getMainLooper());
+-	private static final HashMap<PendingIntent, Runnable> sAlarms = new HashMap<>();
+-	/* the pending alarm clocks (setAlarmClock()) by PendingIntent, for getNextAlarmClock(); under sAlarms */
+-	private static final HashMap<PendingIntent, AlarmClockInfo> sClocks = new HashMap<>();
++	private static final LinkedHashMap<PendingIntent, Alarm> sAlarms = new LinkedHashMap<>();
+ 
+-	/* AOSP: "If there is already an alarm scheduled for the same IntentSender, that previous alarm
+-	 * will first be canceled." */
+ 	/* AOSP AlarmManagerService: an alarm rings 5 seconds from now at the earliest (MIN_FUTURITY), and a repeating one
+-	 * not more often than once a minute (MIN_INTERVAL). Without that an app whose alarm starts a service that sets the
+-	 * alarm again for "now" (Complica4) would never come to anything else. */
++	 * at most once a minute (MIN_INTERVAL) */
+ 	private static final long MIN_FUTURITY = 5000;
+ 	private static final long MIN_INTERVAL = 60000;
++	/* the clock of the Handler stands still while the computer sleeps, so the time is looked at now and then */
++	private static final long CHECK_INTERVAL = 60000;
++	/* an alarm clock that could not ring for this long (the computer was off) does not ring any more */
++	private static final long ALARM_CLOCK_TOO_LATE = 10 * 60000;
++
++	private static final class Alarm {
++		final PendingIntent operation;
++		final boolean elapsed; // elapsedRealtime(), else currentTimeMillis()
++		long time;
++		final long period;     // 0: once
++		boolean wake;          // starts the app when it is not running
++		AlarmClockInfo clock;
++
++		Alarm(PendingIntent operation, boolean elapsed, long time, long period, boolean wake) {
++			this.operation = operation;
++			this.elapsed = elapsed;
++			this.time = time;
++			this.period = period;
++			this.wake = wake;
++		}
++
++		long delay() {
++			return time - (elapsed ? SystemClock.elapsedRealtime() : System.currentTimeMillis());
++		}
++	}
+ 
+ 	private static long delayUntil(int type, long triggerTime) {
+ 		long now = type == ELAPSED_REALTIME_WAKEUP || type == ELAPSED_REALTIME ? SystemClock.elapsedRealtime() : System.currentTimeMillis();
+ 		return Math.max(MIN_FUTURITY, triggerTime - now);
+ 	}
+ 
+-	private static void schedule(PendingIntent operation, Runnable r, long delay) {
++	private static Alarm schedule(int type, long triggerTime, long period, boolean wake, PendingIntent operation) {
++		boolean elapsed = type == ELAPSED_REALTIME_WAKEUP || type == ELAPSED_REALTIME;
++		long now = elapsed ? SystemClock.elapsedRealtime() : System.currentTimeMillis();
++		Alarm alarm = new Alarm(operation, elapsed, now + delayUntil(type, triggerTime), period, wake && type == RTC_WAKEUP);
+ 		synchronized (sAlarms) {
+-			sClocks.remove(operation);
+-			Runnable old = sAlarms.put(operation, r);
+-			if (old != null)
+-				sHandler.removeCallbacks(old);
++			sAlarms.remove(operation);
++			sAlarms.put(operation, alarm);
++		}
++		changed();
++		return alarm;
++	}
++
++	private static final Runnable sCheck = new Runnable() {
++		@Override
++		public void run() {
++			List<Alarm> due = new ArrayList<>();
++			synchronized (sAlarms) {
++				for (Alarm alarm : sAlarms.values()) {
++					if (alarm.delay() <= 0)
++						due.add(alarm);
++				}
++				for (Alarm alarm : due) {
++					if (alarm.period == 0)
++						sAlarms.remove(alarm.operation); // a one-shot alarm is gone once it went off
++					else // AOSP: the times that were missed count as one
++						alarm.time += alarm.period * (1 + -alarm.delay() / alarm.period);
++				}
++			}
++			for (Alarm alarm : due) {
++				Slog.i(TAG, "delivering alarm: " + alarm.operation);
++				alarm.operation.send();
++			}
++			changed();
++		}
++	};
++
++	private static final Runnable sSave = new Runnable() {
++		@Override
++		public void run() {
++			save();
++		}
++	};
++
++	/* waits for the next alarm and writes the file, once for all changes that come together */
++	private static void changed() {
++		long delay = CHECK_INTERVAL;
++		synchronized (sAlarms) {
++			for (Alarm alarm : sAlarms.values())
++				delay = Math.min(delay, alarm.delay());
++			sHandler.removeCallbacks(sCheck);
++			if (!sAlarms.isEmpty())
++				sHandler.postDelayed(sCheck, Math.max(0, delay));
++			sHandler.removeCallbacks(sSave);
++			sHandler.postDelayed(sSave, 100);
++		}
++	}
++
++	private static boolean sRestored;
++	private static String sSaved = "";
++
++	private static File file() {
++		return new File(ATLLoadedApp.getPrimaryApplication().getApplication().getDataDir(), "atl_alarms");
++	}
++
++	/* {"at": milliseconds since 1970, "wake": .., "every": period, "clock": .., "type", "code", "flags", "intent"} per line */
++	private static void save() {
++		if (!sRestored)
++			return;
++		StringBuilder lines = new StringBuilder();
++		synchronized (sAlarms) {
++			for (Alarm alarm : sAlarms.values()) {
++				try {
++					JSONObject line = alarm.operation.toJson();
++					if (line == null)
++						continue;
++					line.put("at", alarm.elapsed ? (System.currentTimeMillis() + alarm.delay()) / 1000 * 1000 : alarm.time);
++					line.put("wake", alarm.wake);
++					line.put("every", alarm.period);
++					line.put("clock", alarm.clock != null);
++					lines.append(line).append('\n');
++				} catch (JSONException e) {
++					Slog.w(TAG, "cannot write " + alarm.operation + ": " + e);
++				}
++			}
++		}
++		String text = lines.toString();
++		if (text.equals(sSaved))
++			return;
++		File file = file();
++		File part = new File(file.getPath() + ".part");
++		try {
++			Files.write(part.toPath(), text.getBytes(StandardCharsets.UTF_8));
++			if (part.renameTo(file))
++				sSaved = text;
++		} catch (IOException e) {
++			Slog.w(TAG, "cannot write the alarms: " + e);
++		}
++	}
++
++	/* after Application.onCreate() of the main process: the alarms that were set before this start */
++	@Export
++	static void restore() {
++		boolean missed = false;
++		try {
++			sSaved = new String(Files.readAllBytes(file().toPath()), StandardCharsets.UTF_8);
++			for (String text : sSaved.split("\n")) {
++				if (text.isEmpty())
++					continue;
++				JSONObject line = new JSONObject(text);
++				long at = line.getLong("at");
++				if (line.getBoolean("clock") && System.currentTimeMillis() - at > ALARM_CLOCK_TOO_LATE) {
++					missed = true;
++					continue;
++				}
++				PendingIntent operation = PendingIntent.fromJson(line);
++				Alarm alarm = new Alarm(operation, false, at, line.getLong("every"), line.getBoolean("wake"));
++				if (line.getBoolean("clock"))
++					alarm.clock = new AlarmClockInfo(at, null);
++				synchronized (sAlarms) {
++					if (!sAlarms.containsKey(operation)) // else the app has set it anew
++						sAlarms.put(operation, alarm);
++				}
++			}
++		} catch (NoSuchFileException e) {
++		} catch (IOException | JSONException | URISyntaxException | RuntimeException e) {
++			Slog.w(TAG, "cannot read the alarms: " + e);
++		}
++		sRestored = true;
++		changed();
++		if (missed) {
++			/* Android forgets the alarms when it is off and tells the apps when it is on again; alarm clocks then
++			 * set their next one */
++			Application application = ATLLoadedApp.getPrimaryApplication().getApplication();
++			application.sendBroadcast(new Intent(Intent.ACTION_BOOT_COMPLETED).setPackage(application.getPackageName()));
+ 		}
+-		sHandler.postDelayed(r, delay);
+ 	}
+ 
+-	/* a one-shot alarm is gone once it went off */
+-	private static void delivered(PendingIntent operation, Runnable r) {
++	/* whether an app that was started for an alarm still has something to do for the user */
++	@Export
++	static boolean isBusy() {
+ 		synchronized (sAlarms) {
+-			if (sAlarms.get(operation) == r) {
+-				sAlarms.remove(operation);
+-				sClocks.remove(operation);
++			for (Alarm alarm : sAlarms.values()) {
++				if (alarm.delay() < 30000)
++					return true;
+ 			}
+ 		}
++		return new NotificationManager().getActiveNotifications().length > 0;
+ 	}
+ 
++
+ 	public void setRepeating(int type, long triggerTime, long interval, PendingIntent operation) {
+ 		Slog.i(TAG, "setRepeating(" + type + ", " + triggerTime + ", " + interval + ", " + operation + ") called");
+ 		setInexactRepeating(type, triggerTime, interval, operation);
+@@ -77,25 +242,21 @@ public class AlarmManager {
+ 		if (operation == null)
+ 			throw new NullPointerException("cancel() called with a null PendingIntent");
+ 		synchronized (sAlarms) {
+-			sClocks.remove(operation);
+-			Runnable old = sAlarms.remove(operation);
+-			if (old != null)
+-				sHandler.removeCallbacks(old);
++			sAlarms.remove(operation);
+ 		}
++		changed();
+ 	}
+ 
+ 	/* AOSP AlarmManager.cancelAll(): all alarms of the app */
+ 	public void cancelAll() {
+ 		Slog.i(TAG, "cancelAll() called");
+ 		synchronized (sAlarms) {
+-			sClocks.clear();
+-			for (Runnable alarm : sAlarms.values())
+-				sHandler.removeCallbacks(alarm);
+ 			sAlarms.clear();
+ 			for (ListenerAlarm alarm : sListenerAlarms.values())
+ 				alarm.handler.removeCallbacks(alarm);
+ 			sListenerAlarms.clear();
+ 		}
++		changed();
+ 	}
+ 
+ 	/* AOSP AlarmManager.cancel(OnAlarmListener): null throws, an unknown listener is only logged */
+@@ -211,35 +372,18 @@ public class AlarmManager {
+ 
+ 	public void setInexactRepeating(int type, long triggerTime, long interval, PendingIntent operation) {
+ 		Slog.i(TAG, "setInexactRepeating(" + type + ", " + triggerTime + ", " + interval + ", " + operation + ") called");
+-		final long period = Math.max(MIN_INTERVAL, interval);
+-		long delay = delayUntil(type, triggerTime);
+-		Slog.i(TAG, "setInexactRepeating() delay: " + DateUtils.formatElapsedTime(delay) + " interval: " + DateUtils.formatElapsedTime(interval));
+-		schedule(operation, new Runnable() {
+-			@Override
+-			public void run() {
+-				Slog.i(TAG, "delivering repeating alarm: " + operation);
+-				operation.send();
+-				sHandler.postDelayed(this, period);
+-			}
+-		}, delay);
++		schedule(type, triggerTime, Math.max(MIN_INTERVAL, interval), false, operation);
+ 	}
+ 
+ 	public void setExact(int type, long triggerTime, PendingIntent operation) {
+ 		Slog.i(TAG, "setExact(" + type + ", " + triggerTime + ", " + operation + ") called");
+-		long delay = delayUntil(type, triggerTime);
+-		Slog.i(TAG, "setExact() delay: " + DateUtils.formatElapsedTime(delay));
+-		schedule(operation, new Runnable() {
+-			@Override
+-			public void run() {
+-				delivered(operation, this);
+-				Slog.i(TAG, "delivering alarm: " + operation);
+-				operation.send();
+-			}
+-		}, delay);
++		schedule(type, triggerTime, 0, true, operation);
+ 	}
+ 
+ 	public void set(int type, long triggerTime, PendingIntent operation) {
+-		setExact(type, triggerTime, operation);
++		Slog.i(TAG, "set(" + type + ", " + triggerTime + ", " + operation + ") called");
++		/* exact up to Android 4.3 */
++		schedule(type, triggerTime, 0, ATLLoadedApp.getPrimaryApplication().getApplication().getApplicationInfo().targetSdkVersion < 19, operation);
+ 	}
+ 
+ 	public void setExactAndAllowWhileIdle(int type, long triggerAtMillis, PendingIntent operation) {
+@@ -249,19 +393,17 @@ public class AlarmManager {
+ 	/* AOSP setAlarmClock(): an exact RTC_WAKEUP alarm at the trigger time that the system also reports as the
+ 	 * user's next alarm (getNextAlarmClock()) */
+ 	public void setAlarmClock(AlarmClockInfo info, PendingIntent operation) {
+-		setExact(RTC_WAKEUP, info.getTriggerTime(), operation);
+-		synchronized (sAlarms) {
+-			sClocks.put(operation, info);
+-		}
++		Slog.i(TAG, "setAlarmClock(" + info.getTriggerTime() + ", " + operation + ") called");
++		schedule(RTC_WAKEUP, info.getTriggerTime(), 0, true, operation).clock = info;
+ 	}
+ 
+ 	/* AOSP getNextAlarmClock(): the alarm clock that goes off next; the other apps' are not known to ATL */
+ 	public AlarmClockInfo getNextAlarmClock() {
+ 		synchronized (sAlarms) {
+ 			AlarmClockInfo next = null;
+-			for (AlarmClockInfo info : sClocks.values())
+-				if (next == null || info.getTriggerTime() < next.getTriggerTime())
+-					next = info;
++			for (Alarm alarm : sAlarms.values())
++				if (alarm.clock != null && (next == null || alarm.clock.getTriggerTime() < next.getTriggerTime()))
++					next = alarm.clock;
+ 			return next;
+ 		}
+ 	}
+diff --git a/src/api-impl/android/app/NotificationManager.java b/src/api-impl/android/app/NotificationManager.java
+index 700f2db..03de434 100644
+--- a/src/api-impl/android/app/NotificationManager.java
++++ b/src/api-impl/android/app/NotificationManager.java
+@@ -125,6 +125,10 @@ public class NotificationManager {
+ 			return;
+ 		}
+ 
++		/* AOSP: the full-screen intent starts when the screen is off or locked (alarms, calls), and otherwise the
++		 * notification pops up. A closed app is like the former. */
++		if (notification.fullScreenIntent != null && desktopPriority(notification) >= G_HIGH && Activity.nativeIsWindowClosed())
++			notification.fullScreenIntent.send();
+ 		android.util.Log.d("NotificationManager", "notify(" + tag + ", " + id + ", " + notification + ") called");
+ 		int priority = desktopPriority(notification);
+ 		if (priority < 0)
+diff --git a/src/api-impl/android/app/PendingIntent.java b/src/api-impl/android/app/PendingIntent.java
+index 8800fd0..1eb75e0 100644
+--- a/src/api-impl/android/app/PendingIntent.java
++++ b/src/api-impl/android/app/PendingIntent.java
+@@ -135,6 +135,19 @@ public class PendingIntent implements Parcelable {
+ 		}
+ 	}
+ 
++	/* for AlarmManager's file: what getIntentSender() made this from; null when it cannot be made again */
++	org.json.JSONObject toJson() throws org.json.JSONException {
++		if (key == null || intent == null || canceled)
++			return null;
++		return new org.json.JSONObject().put("type", type).put("code", requestCode).put("flags", key.flags)
++		    .put("intent", intent.toUri(Intent.URI_INTENT_SCHEME));
++	}
++
++	static PendingIntent fromJson(org.json.JSONObject json) throws org.json.JSONException, java.net.URISyntaxException {
++		Intent intent = Intent.parseUri(json.getString("intent"), Intent.URI_INTENT_SCHEME);
++		return getIntentSender(json.getInt("type"), json.getInt("code"), intent, json.getInt("flags"));
++	}
++
+ 	public static PendingIntent getBroadcast(Context context, int requestCode, Intent intent, int flags) {
+ 		return getIntentSender(2, requestCode, intent, flags);
+ 	}
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index f00cc7d..ba437b8 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -967,7 +967,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	if (!atl_process_name && uri_option && *uri_option && forward_uri_to_running_app(G_APPLICATION(app), uri_option))
+ 		exit(0);
+ 	const char *package_name;
+-	jobject activity_object;
++	jobject activity_object = NULL;
+ 	jobject application_object;
+ 
+ 	char **apk_classpaths = g_new0(gchar *, nfiles + 1); // +1 for NULL terminator for g_strjoinv
+@@ -1145,8 +1145,20 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		}
+ 	}
+ 
++	/* started for an alarm that is due while the app is not open (apk_starter/alarms.py): as after its window was closed
++	 * (activity_window_close_request()), no activity and no window until one is started */
++	gboolean alarm_start = !atl_process_name && getenv("ATL_ALARM_START") != NULL;
++
++	if (!d->apk_instrumentation_class && !d->install && !d->install_internal && !atl_process_name) {
++		J__AlarmManager__restore(env);
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			(*env)->ExceptionClear(env);
++		}
++	}
++
+ 	// construct main Activity
+-	if (!d->apk_instrumentation_class && !d->install_internal && !atl_process_name) {
++	if (!d->apk_instrumentation_class && !d->install_internal && !atl_process_name && !alarm_start) {
+ 		activity_object = J__Activity__createMainActivity(env, _JSTRING(d->apk_main_activity_class),
+ 		                                                  _INTPTR(window), (uri_option && *uri_option) ? _JSTRING(uri_option) : NULL);
+ 		if ((*env)->ExceptionCheck(env)) {
+@@ -1334,7 +1346,9 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	GtkDropTarget *drop_target = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_COPY);
+ 	g_signal_connect(drop_target, "drop", G_CALLBACK(on_drop), NULL);
+ 	gtk_widget_add_controller(window, GTK_EVENT_CONTROLLER(drop_target));
+-	if (!atl_process_name)
++	if (alarm_start)
++		activity_window_start_closed();
++	else if (!atl_process_name)
+ 		gtk_window_present(GTK_WINDOW(window));
+ 
+ 	// set package name as application id for window icon on Wayland. Needs a {package_name}.desktop file defining the icon
+@@ -1348,7 +1362,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	if (!atl_process_name && getenv("ATL_NEW_MENU_ENTRY"))
+ 		atl_new_menu_entry();
+ 
+-	if (!atl_process_name) // in another process, once its window shows (Activity.nativeShowWindowFor())
++	if (!atl_process_name && !alarm_start) // in another process, once its window shows (Activity.nativeShowWindowFor())
+ 		update_config_for_window(GTK_WINDOW(window));
+ 
+ 	if (!d->apk_instrumentation_class && app_icon_path) {
+@@ -1385,7 +1399,8 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	}
+ 
+ 	if (!d->apk_instrumentation_class && !atl_process_name) {
+-		activity_start(env, activity_object);
++		if (activity_object)
++			activity_start(env, activity_object);
+ 
+ 		g_timeout_add(10, G_SOURCE_FUNC(hacky_on_window_focus_changed_callback), env);
+ 	}
+@@ -1415,7 +1430,7 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ static void activate(GtkApplication *app, struct jni_callback_data *d)
+ {
+ 	if (window) { // this is not the first launch, but a DBus activate request to the running app
+-		gtk_window_present(GTK_WINDOW(window));
++		activity_window_present();
+ 		return;
+ 	}
+ 	fprintf(stderr, "error: usage: ./android-translation-layer [app.apk] [-l path/to/activity]\n"

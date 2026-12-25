@@ -1,0 +1,1505 @@
+From 1fae6f0ee1376f423fb4f1661f6ebfa8523945ba Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 07:32:19 +0000
+Subject: [PATCH] Context menus on a long press and the right mouse button,
+ home screen and TV apps, render effects of views, traffic counters, old apps
+ with com.android.internal.util.Predicate
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/views/android_view_View.c    |   8 +
+ src/api-impl-jni/widgets/WrapperWidget.c      |  11 +
+ src/api-impl-jni/widgets/WrapperWidget.h      |   3 +
+ src/api-impl/android/app/Activity.java        |  26 +-
+ src/api-impl/android/app/Dialog.java          |   9 +-
+ src/api-impl/android/app/Service.java         |   4 +
+ .../android/graphics/RenderEffect.java        |   2 +-
+ src/api-impl/android/net/TrafficStats.java    |  44 ++-
+ src/api-impl/android/view/View.java           |  67 ++++-
+ src/api-impl/android/view/ViewGroup.java      |  21 +-
+ src/api-impl/android/view/ViewParent.java     |   3 +
+ src/api-impl/android/view/Window.java         | 101 +++++++
+ .../android/view/WindowManagerImpl.java       |   5 +-
+ src/api-impl/android/widget/AbsListView.java  | 124 +++++++-
+ .../com/android/internal/util/Predicate.java  |   7 +
+ .../view/menu/ContextMenuBuilder.java         | 117 ++++++++
+ .../internal/view/menu/ExpandedMenuView.java  |  78 +++++
+ .../internal/view/menu/ListMenuPresenter.java | 283 ++++++++++++++++++
+ .../internal/view/menu/MenuDialogHelper.java  | 167 +++++++++++
+ src/api-impl/meson.build                      |   5 +
+ 20 files changed, 1040 insertions(+), 45 deletions(-)
+ create mode 100644 src/api-impl/com/android/internal/util/Predicate.java
+ create mode 100644 src/api-impl/com/android/internal/view/menu/ContextMenuBuilder.java
+ create mode 100644 src/api-impl/com/android/internal/view/menu/ExpandedMenuView.java
+ create mode 100644 src/api-impl/com/android/internal/view/menu/ListMenuPresenter.java
+ create mode 100644 src/api-impl/com/android/internal/view/menu/MenuDialogHelper.java
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index cde8c4b..593f22f 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1302,6 +1302,14 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setShadow(JNIEnv *env, job
+ 	wrapper_widget_set_shadow(wrapper, &GRAPHENE_RECT_INIT(left, top, right - left, bottom - top), radius, _PTR(path_ptr), z, alpha);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_view_View_native_1setRenderEffect(JNIEnv *env, jobject this, jlong widget_ptr, jfloat sigma, jfloat offset_x, jfloat offset_y)
++{
++	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
++	wrapper->effect_sigma = sigma;
++	wrapper->effect_offset = GRAPHENE_POINT_INIT(offset_x, offset_y);
++	gtk_widget_queue_draw(GTK_WIDGET(wrapper));
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1setClipBounds(JNIEnv *env, jobject this, jlong widget_ptr, jboolean enabled, jint left, jint top, jint right, jint bottom)
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 6bcc365..ed1f321 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -467,6 +467,15 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 	}
+ 	/* AOSP order: the bounds (if the parent clips its children), the clip bounds, the outline */
+ 	int clips = 0;
++	gboolean effect_moves = wrapper->effect_offset.x != 0 || wrapper->effect_offset.y != 0;
++	if (effect_moves) {
++		gtk_snapshot_save(snapshot);
++		gtk_snapshot_translate(snapshot, &wrapper->effect_offset);
++	}
++	if (wrapper->effect_sigma > 0) {
++		gtk_snapshot_push_blur(snapshot, 2 * wrapper->effect_sigma); // GSK's radius is twice the standard deviation
++		clips++;
++	}
+ 	/* AOSP clips to the bounds also when they are empty: a view laid out with no width (like a Toolbar
+ 	 * title next to a MATCH_PARENT custom view) shows nothing, while its GtkLabel would draw an ellipsis */
+ 	if ((wrapper->laid_out || (wrapper->real_height > 0 && wrapper->real_width > 0)) && parent_clips_children(widget)) {
+@@ -548,6 +557,8 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 	}
+ 	while (clips--)
+ 		gtk_snapshot_pop(snapshot);
++	if (effect_moves)
++		gtk_snapshot_restore(snapshot);
+ 	if (push_opacity)
+ 		gtk_snapshot_pop(snapshot);
+ 	if (transformation)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index b886213..bcbe50d 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -57,6 +57,9 @@ struct _WrapperWidget {
+ 	gboolean may_stretch;
+ 	/* the view draws render nodes: they are resolved after its draw (GskCanvas.deferred_children) */
+ 	gboolean defers_render_nodes;
++	/* View.setRenderEffect(): the standard deviation of a blur and an offset */
++	float effect_sigma;
++	graphene_point_t effect_offset;
+ 	/* the view's matrix has no inverse (scale 0): laid out without it and not drawn (see native_layout()) */
+ 	gboolean singular_matrix;
+ };
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 6259ed9..ed875fd 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -71,7 +71,7 @@ import android.os.Parcelable;
+ import java.util.List;
+ import java.util.Map;
+ 
+-public class Activity extends ContextThemeWrapper implements Window.Callback, KeyEvent.Callback, LayoutInflater.Factory2, android.content.ComponentCallbacks2 {
++public class Activity extends ContextThemeWrapper implements Window.Callback, KeyEvent.Callback, LayoutInflater.Factory2, android.content.ComponentCallbacks2, View.OnCreateContextMenuListener {
+ 	// constants of API 36 that native code and reflection look up by name
+ 	public static final int FULLSCREEN_MODE_REQUEST_ENTER = 1;
+ 	public static final int FULLSCREEN_MODE_REQUEST_EXIT = 0;
+@@ -216,7 +216,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 					Slog.i(TAG, filter.toString());
+ 					int score;
+ 					if (uri == null)
+-						score = filter.hasCategory("android.intent.category.LAUNCHER") && filter.hasAction("android.intent.action.MAIN") ? 1 : 0;
++						score = !filter.hasAction(Intent.ACTION_MAIN) ? 0
++						        : filter.hasCategory(Intent.CATEGORY_LAUNCHER) ? 3
++						        : filter.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER) ? 2 // an app for TVs only
++						        : filter.hasCategory(Intent.CATEGORY_HOME) ? 1 : 0; // a home screen
+ 					else if (filter.hasCategory(Intent.CATEGORY_DEFAULT))
+ 						score = filter.match(intent.getAction(), intent.getType(), uri.getScheme(), uri, intent.getCategories(), TAG);
+ 					else
+@@ -226,7 +229,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 						best = score;
+ 					}
+ 				}
+-				if (uri == null && className != null)
++				if (uri == null && best == 3)
+ 					break;
+ 			}
+ 		} else {
+@@ -1237,6 +1240,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 			}
+ 			return false;
+ 		}
++		if (featureId == Window.FEATURE_CONTEXT_MENU) {
++			if (onContextItemSelected(item))
++				return true;
++			return mFragments.dispatchContextItemSelected(item);
++		}
+ 		return false;
+ 	}
+ 
+@@ -1254,6 +1262,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 				mFragments.dispatchOptionsMenuClosed(menu);
+ 				onOptionsMenuClosed(menu);
+ 				break;
++			case Window.FEATURE_CONTEXT_MENU:
++				onContextMenuClosed(menu);
++				break;
+ 			case Window.FEATURE_ACTION_BAR:
+ 				initWindowDecorActionBar();
+ 				mActionBar.dispatchMenuVisibilityChanged(false);
+@@ -1803,7 +1814,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	public final void setDefaultKeyMode(int mode) {
+ 		mDefaultKeyMode = mode;
+ 	}
+-	public void registerForContextMenu(View view) {}
++	public void registerForContextMenu(View view) {
++		view.setOnCreateContextMenuListener(this);
++	}
+ 
+ 	/* AOSP Activity.unregisterForContextMenu(): view.setOnCreateContextMenuListener(null) */
+ 	public void unregisterForContextMenu(View view) {
+@@ -3137,16 +3150,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		onCreate(savedInstanceState);
+ 	}
+ 
+-	/* ATL has no context menus (View.showContextMenu() shows none), so openContextMenu() opens none and the
+-	 * window has no FEATURE_CONTEXT_MENU panel for closeContextMenu() to close, as AOSP does when the window
+-	 * lacks the feature; onContextItemSelected() and onContextMenuClosed() are only AOSP's defaults */
+ 	public void openContextMenu(View view) {
+ 		view.showContextMenu();
+ 	}
+ 
+ 	public void closeContextMenu() {
+ 		if (window.hasFeature(Window.FEATURE_CONTEXT_MENU)) {
+-			/* not reachable: Window.hasFeature() says no */
++			window.closePanel(Window.FEATURE_CONTEXT_MENU);
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index cc0407d..df9ce04 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -699,11 +699,14 @@ public class Dialog implements Window.Callback, DialogInterface, KeyEvent.Callba
+ 
+ 	@Override
+ 	public boolean onMenuItemSelected(int featureId, MenuItem item) {
+-		return false;
++		return featureId == Window.FEATURE_CONTEXT_MENU && onContextItemSelected(item);
+ 	}
+ 
+ 	@Override
+-	public void onPanelClosed(int featureId, Menu menu) {}
++	public void onPanelClosed(int featureId, Menu menu) {
++		if (featureId == Window.FEATURE_CONTEXT_MENU)
++			onContextMenuClosed(menu);
++	}
+ 
+ 	@Override
+ 	public boolean onMenuOpened(int featureId, Menu menu) {
+@@ -978,7 +981,7 @@ public class Dialog implements Window.Callback, DialogInterface, KeyEvent.Callba
+ 	}
+ 
+ 	/* AOSP Dialog.registerForContextMenu/unregisterForContextMenu/openContextMenu/onCreateContextMenu/
+-	 * onContextItemSelected; ATL has no context menus (View.showContextMenu() shows none) */
++	 * onContextItemSelected */
+ 	public void registerForContextMenu(View view) {
+ 		view.setOnCreateContextMenuListener(this);
+ 	}
+diff --git a/src/api-impl/android/app/Service.java b/src/api-impl/android/app/Service.java
+index c631074..1675d86 100644
+--- a/src/api-impl/android/app/Service.java
++++ b/src/api-impl/android/app/Service.java
+@@ -59,6 +59,10 @@ public abstract class Service extends ContextWrapper implements android.content.
+ 	 * (ServiceRecord.postNotification()); a new id replaces the notification of the old one */
+ 	public final void startForeground(int id, Notification notification) {
+ 		android.util.Log.d("Service", "startForeground(" + id + ", " + notification + ") called");
++		if (id == 0) { // AOSP ActiveServices: no foreground service at all, whatever the notification
++			stopForeground(true);
++			return;
++		}
+ 		if (notification == null)
+ 			throw new IllegalArgumentException("null notification");
+ 		NotificationManager notificationManager = new NotificationManager();
+diff --git a/src/api-impl/android/graphics/RenderEffect.java b/src/api-impl/android/graphics/RenderEffect.java
+index 68ad6c5..f37521d 100644
+--- a/src/api-impl/android/graphics/RenderEffect.java
++++ b/src/api-impl/android/graphics/RenderEffect.java
+@@ -74,7 +74,7 @@ public final class RenderEffect {
+ 	private static boolean warned;
+ 
+ 	/* the blur variance and offset of this effect and its inputs: {variance, offset x, offset y} */
+-	void accumulate(float[] out) {
++	public void accumulate(float[] out) {
+ 		if (input != null)
+ 			input.accumulate(out);
+ 		if (input2 != null)
+diff --git a/src/api-impl/android/net/TrafficStats.java b/src/api-impl/android/net/TrafficStats.java
+index 2f89b48..0863b28 100644
+--- a/src/api-impl/android/net/TrafficStats.java
++++ b/src/api-impl/android/net/TrafficStats.java
+@@ -17,7 +17,29 @@ public class TrafficStats {
+ 		return -1;
+ 	}
+ 
+-	/* AOSP TrafficStats: no per-uid or interface counters here, UNSUPPORTED (-1) like a device without them */
++	/* the kernel's counters of an interface, or of all but the loopback; column as in /proc/net/dev */
++	private static long count(String iface, int column) {
++		long sum = 0;
++		boolean found = false;
++		try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader("/proc/net/dev"))) {
++			String line;
++			while ((line = reader.readLine()) != null) {
++				int colon = line.indexOf(':');
++				if (colon < 0)
++					continue;
++				String name = line.substring(0, colon).trim();
++				if (iface != null ? !iface.equals(name) : name.equals("lo"))
++					continue;
++				sum += Long.parseLong(line.substring(colon + 1).trim().split(" +")[column]);
++				found = true;
++			}
++		} catch (java.io.IOException | RuntimeException e) {
++			return UNSUPPORTED;
++		}
++		return found ? sum : UNSUPPORTED;
++	}
++
++	/* AOSP TrafficStats: no per-uid counters here, UNSUPPORTED (-1) like a device without them */
+ 	public static final int UNSUPPORTED = -1;
+ 	public static final int TAG_SYSTEM_DOWNLOAD = 0xFFFFFF01;
+ 	public static long getUidTxPackets(int uid) { return UNSUPPORTED; }
+@@ -26,10 +48,10 @@ public class TrafficStats {
+ 	public static long getUidTcpRxBytes(int uid) { return UNSUPPORTED; }
+ 	public static long getUidUdpTxBytes(int uid) { return UNSUPPORTED; }
+ 	public static long getUidUdpRxBytes(int uid) { return UNSUPPORTED; }
+-	public static long getTotalTxBytes() { return UNSUPPORTED; }
+-	public static long getTotalRxBytes() { return UNSUPPORTED; }
+-	public static long getTotalTxPackets() { return UNSUPPORTED; }
+-	public static long getTotalRxPackets() { return UNSUPPORTED; }
++	public static long getTotalTxBytes() { return count(null, 8); }
++	public static long getTotalRxBytes() { return count(null, 0); }
++	public static long getTotalTxPackets() { return count(null, 9); }
++	public static long getTotalRxPackets() { return count(null, 1); }
+ 	public static long getMobileTxBytes() { return UNSUPPORTED; }
+ 	public static long getMobileRxBytes() { return UNSUPPORTED; }
+ 	public static long getMobileTxPackets() { return UNSUPPORTED; }
+@@ -53,14 +75,10 @@ public class TrafficStats {
+ 	public static void untagDatagramSocket(java.net.DatagramSocket socket) throws java.net.SocketException {}
+     /* AOSP 16 API; no backing hardware/service in ATL */
+     public static int getAndSetThreadStatsTag(int arg0) { return 0; }
+-    /* AOSP 16 API; no backing hardware/service in ATL */
+-    public static long getRxBytes(String arg0) { return 0L; }
+-    /* AOSP 16 API; no backing hardware/service in ATL */
+-    public static long getRxPackets(String arg0) { return 0L; }
+-    /* AOSP 16 API; no backing hardware/service in ATL */
+-    public static long getTxBytes(String arg0) { return 0L; }
+-    /* AOSP 16 API; no backing hardware/service in ATL */
+-    public static long getTxPackets(String arg0) { return 0L; }
++    public static long getRxBytes(String iface) { return count(iface, 0); }
++    public static long getRxPackets(String iface) { return count(iface, 1); }
++    public static long getTxBytes(String iface) { return count(iface, 8); }
++    public static long getTxPackets(String iface) { return count(iface, 9); }
+     /* AOSP 16 API; no backing hardware/service in ATL */
+     public static long getUidTcpRxSegments(int arg0) { return 0L; }
+     /* AOSP 16 API; no backing hardware/service in ATL */
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 191d7f5..41b4ead 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -843,7 +843,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		 *            context menu should be shown. This information will vary
+ 		 *            depending on the class of v.
+ 		 */
+-		//void onCreateContextMenu(ContextMenu menu, View v, ContextMenuInfo menuInfo);
++		void onCreateContextMenu(ContextMenu menu, View v, ContextMenu.ContextMenuInfo menuInfo);
+ 	}
+ 
+ 	/**
+@@ -1896,8 +1896,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	private float mLongClickY = Float.NaN;
+ 
+ 	/* AOSP View.onTouchEvent() (android-14) without what ATL has no counterpart for: tooltips on touch
+-	 * (GTK shows the tooltip, see setTooltipText()), mouse button actions (performButtonActionOnTouchDown,
+-	 * the buttons are the native input stack's) and the touch classification (ATL's events are always
++	 * (GTK shows the tooltip, see setTooltipText()) and the touch classification (ATL's events are always
+ 	 * CLASSIFICATION_NONE) */
+ 	@Export
+ 	public boolean onTouchEvent(MotionEvent event) {
+@@ -1978,6 +1977,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 				case MotionEvent.ACTION_DOWN:
+ 					mHasPerformedLongPress = false;
+ 
++					if (performButtonActionOnTouchDown(event)) {
++						break;
++					}
++
+ 					// Walk up the hierarchy to determine if we're inside a scrolling container.
+ 					boolean isInScrollingContainer = isInScrollingContainer();
+ 
+@@ -2083,6 +2086,18 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		removeTapCallback();
+ 	}
+ 
++	/* AOSP View.performButtonActionOnTouchDown(): the right mouse button opens the context menu. A view that has
++	 * none gets a long press, which is what people expect of that button on a desktop (AOSP does nothing) */
++	protected boolean performButtonActionOnTouchDown(MotionEvent event) {
++		if (event.isFromSource(InputDevice.SOURCE_MOUSE)
++		    && (event.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) {
++			if (parent != null && !showContextMenu(event.getX(), event.getY()) && isLongClickable())
++				performLongClick(event.getX(), event.getY());
++			return true;
++		}
++		return false;
++	}
++
+ 	/* AOSP View.checkForLongClick() */
+ 	private void checkForLongClick(long delay, float x, float y) {
+ 		if (isLongClickable()) {
+@@ -2983,7 +2998,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	}
+ 
+ 	/* AOSP View.performLongClick() and performLongClickInternal(), without the accessibility event,
+-	 * context menu, tooltip and haptic feedback ATL has no counterpart for */
++	 * tooltip and haptic feedback ATL has no counterpart for */
+ 	public boolean performLongClick() {
+ 		return performLongClickInternal(mLongClickX, mLongClickY);
+ 	}
+@@ -3003,6 +3018,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		if (on_long_click_listener != null) {
+ 			handled = on_long_click_listener.onLongClick(this);
+ 		}
++		if (!handled && parent != null) {
++			handled = Float.isNaN(x) || Float.isNaN(y) ? showContextMenu() : showContextMenu(x, y);
++		}
+ 		return handled;
+ 	}
+ 	public void setOnLongClickListener(OnLongClickListener listener) {
+@@ -4077,8 +4095,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	}
+ 
+ 
+-	/* AOSP View.setOnCreateContextMenuListener(): makes the view long-clickable and keeps the listener
+-	 * (ATL shows no context menus, see showContextMenu()) */
++	/* AOSP View.setOnCreateContextMenuListener(): makes the view long-clickable and keeps the listener */
+ 	public void setOnCreateContextMenuListener(View.OnCreateContextMenuListener l) {
+ 		if (!isLongClickable())
+ 			setLongClickable(true);
+@@ -6771,7 +6788,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	public CharSequence getAccessibilityPaneTitle() { return accessibilityPaneTitle; }
+ 	public void setStateDescription(CharSequence description) { stateDescription = description; }
+ 	public CharSequence getStateDescription() { return stateDescription; }
+-	public void setRenderEffect(android.graphics.RenderEffect renderEffect) {}
++	/* AOSP View.setRenderEffect(): the effect of the view's RenderNode */
++	public void setRenderEffect(android.graphics.RenderEffect renderEffect) {
++		final float[] effect = new float[3];
++		if (renderEffect != null)
++			renderEffect.accumulate(effect);
++		gtk(() -> native_setRenderEffect(widget, (float)Math.sqrt(effect[0]), effect[1], effect[2]));
++	}
++	private native void native_setRenderEffect(long widget, float sigma, float offsetX, float offsetY);
+ 	/* AOSP View.isShowingLayoutBounds(): DEBUG_DRAW || mAttachInfo.mDebugLayout, both only set by the developer
+ 	 * option "Show layout bounds" (debug.layout), which ATL does not have */
+ 	public boolean isShowingLayoutBounds() {
+@@ -7901,13 +7925,34 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		return mAutoHandwritingEnabled;
+ 	}
+ 
+-	/* AOSP View.onCreateContextMenu(ContextMenu): empty hook; ATL never shows context menus */
++	/* AOSP View.createContextMenu(): the view, its listener and then its parents add their items */
++	public void createContextMenu(ContextMenu menu) {
++		final ContextMenu.ContextMenuInfo menuInfo = getContextMenuInfo();
++		// Sets the current menu info so all items added to menu will have my extra info set.
++		((com.android.internal.view.menu.MenuBuilder)menu).setCurrentMenuInfo(menuInfo);
++		onCreateContextMenu(menu);
++		final OnCreateContextMenuListener listener = getListenerInfo().mOnCreateContextMenuListener;
++		if (listener != null) {
++			listener.onCreateContextMenu(menu, this, menuInfo);
++		}
++		// Clear the extra information so subsequent items that aren't mine don't have my extra info.
++		((com.android.internal.view.menu.MenuBuilder)menu).setCurrentMenuInfo(null);
++		if (parent != null) {
++			parent.createContextMenu(menu);
++		}
++	}
++
++	/* AOSP View.getContextMenuInfo(): what the menu is about, for views with items (AdapterView) */
++	protected ContextMenu.ContextMenuInfo getContextMenuInfo() {
++		return null;
++	}
++
++	/* AOSP View.onCreateContextMenu(ContextMenu): empty hook */
+ 	protected void onCreateContextMenu(ContextMenu menu) {}
+ 
+-	/* AOSP View.showContextMenu(): ATL has no context menus (the OnCreateContextMenuListener is never asked), so
+-	 * no menu is shown and AOSP's answer for a view whose menu could not be shown is false */
++	/* AOSP View.showContextMenu(): the window's DecorView shows the menu */
+ 	public boolean showContextMenu() {
+-		return false;
++		return getParent().showContextMenuForChild(this);
+ 	}
+ 
+ 	/* AOSP View.showContextMenu(float, float): anchored at the view-relative position, asked of the parent chain */
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 6bf6f91..fb16d06 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -2369,14 +2369,29 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 
+ 	@Override
+ 	public boolean showContextMenuForChild(View originalView) {
++		if (isShowingContextMenuWithCoords())
++			return false; // the overload with coordinates asks the parents itself
+ 		return parent != null && parent.showContextMenuForChild(originalView);
+ 	}
+ 
+-	/* AOSP ViewGroup.showContextMenuForChild(View, float, float) without the coordinates flag (ATL has no context menu position) */
++	/** AOSP: a context menu with coordinates asks the overload without them first, for old subclasses */
++	private boolean mShowingContextMenuWithCoords;
++
++	/** AOSP ViewGroup.isShowingContextMenuWithCoords() */
++	public final boolean isShowingContextMenuWithCoords() {
++		return mShowingContextMenuWithCoords;
++	}
++
++	/* AOSP ViewGroup.showContextMenuForChild(View, float, float) */
+ 	@Override
+ 	public boolean showContextMenuForChild(View originalView, float x, float y) {
+-		if (showContextMenuForChild(originalView)) {
+-			return true;
++		try {
++			mShowingContextMenuWithCoords = true;
++			if (showContextMenuForChild(originalView)) {
++				return true;
++			}
++		} finally {
++			mShowingContextMenuWithCoords = false;
+ 		}
+ 		return parent != null && parent.showContextMenuForChild(originalView, x, y);
+ 	}
+diff --git a/src/api-impl/android/view/ViewParent.java b/src/api-impl/android/view/ViewParent.java
+index e28c838..94efa11 100644
+--- a/src/api-impl/android/view/ViewParent.java
++++ b/src/api-impl/android/view/ViewParent.java
+@@ -46,6 +46,9 @@ public interface ViewParent {
+ 
+ 	public boolean showContextMenuForChild(View originalView);
+ 
++	/* AOSP ViewParent.createContextMenu(): the parents add their items to the menu of a child */
++	public void createContextMenu(ContextMenu menu);
++
+ 	/* AOSP ViewParent.showContextMenuForChild(View, float, float): the same with the position of the press in the child */
+ 	public boolean showContextMenuForChild(View originalView, float x, float y);
+ 
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index c43794e..6fae883 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -1116,6 +1116,16 @@ public class Window {
+ 			return cb != null ? cb.dispatchGenericMotionEvent(ev) : super.dispatchGenericMotionEvent(ev);
+ 		}
+ 
++		@Override
++		public boolean showContextMenuForChild(View originalView) {
++			return Window.this.showContextMenu(originalView, Float.NaN, Float.NaN);
++		}
++
++		@Override
++		public boolean showContextMenuForChild(View originalView, float x, float y) {
++			return Window.this.showContextMenu(originalView, x, y);
++		}
++
+ 		boolean superDispatchTouchEvent(MotionEvent event) {
+ 			return super.dispatchTouchEvent(event);
+ 		}
+@@ -2165,6 +2175,97 @@ public class Window {
+ 		if (featureId == FEATURE_OPTIONS_PANEL && mDecorContentParent != null && mDecorContentParent.canShowOverflowMenu()
+ 		    && !ViewConfiguration.get(getContext()).hasPermanentMenuKey()) {
+ 			mDecorContentParent.hideOverflowMenu();
++		} else if (featureId == FEATURE_CONTEXT_MENU && mContextMenu != null) {
++			mContextMenu.close();
++			dismissContextMenu();
++		}
++	}
++
++	/* the context menu that is shown, AOSP PhoneWindow */
++	private com.android.internal.view.menu.ContextMenuBuilder mContextMenu;
++	private com.android.internal.view.menu.MenuHelper mContextMenuHelper;
++	private final ContextMenuCallback mContextMenuCallback = new ContextMenuCallback();
++
++	private void dismissContextMenu() {
++		mContextMenu = null;
++		if (mContextMenuHelper != null) {
++			mContextMenuHelper.dismiss();
++			mContextMenuHelper = null;
++		}
++	}
++
++	/* AOSP DecorView.showContextMenuForChildInternal() */
++	private boolean showContextMenu(View originalView, float x, float y) {
++		// Only allow one context menu at a time.
++		if (mContextMenuHelper != null) {
++			mContextMenuHelper.dismiss();
++			mContextMenuHelper = null;
++		}
++		// Reuse the context menu builder.
++		if (mContextMenu == null) {
++			mContextMenu = new com.android.internal.view.menu.ContextMenuBuilder(getContext());
++			mContextMenu.setCallback(mContextMenuCallback);
++		} else {
++			mContextMenu.clearAll();
++		}
++		final boolean isPopup = !Float.isNaN(x) && !Float.isNaN(y);
++		final com.android.internal.view.menu.MenuHelper helper;
++		if (isPopup)
++			helper = mContextMenu.showPopup(originalView.getContext(), originalView, x, y);
++		else
++			helper = mContextMenu.showDialog(originalView, originalView.getWindowToken());
++		if (helper != null) {
++			// If it's a dialog, the callback needs to handle showing sub-menus.
++			mContextMenuCallback.mShowDialogForSubmenu = !isPopup;
++			helper.setPresenterCallback(mContextMenuCallback);
++		}
++		mContextMenuHelper = helper;
++		return helper != null;
++	}
++
++	/* AOSP PhoneWindow.PhoneWindowMenuCallback */
++	private final class ContextMenuCallback implements com.android.internal.view.menu.MenuBuilder.Callback, com.android.internal.view.menu.MenuPresenter.Callback {
++		private com.android.internal.view.menu.MenuDialogHelper mSubMenuHelper;
++		boolean mShowDialogForSubmenu;
++
++		@Override
++		public void onCloseMenu(com.android.internal.view.menu.MenuBuilder menu, boolean allMenusAreClosing) {
++			final Callback cb = getCallback();
++			if (menu.getRootMenu() != menu && cb != null)
++				cb.onPanelClosed(FEATURE_CONTEXT_MENU, menu.getRootMenu());
++			if (allMenusAreClosing) {
++				if (cb != null)
++					cb.onPanelClosed(FEATURE_CONTEXT_MENU, menu);
++				if (menu == mContextMenu)
++					dismissContextMenu();
++				// Dismiss the submenu, if it is showing
++				if (mSubMenuHelper != null) {
++					mSubMenuHelper.dismiss();
++					mSubMenuHelper = null;
++				}
++			}
++		}
++
++		@Override
++		public boolean onMenuItemSelected(com.android.internal.view.menu.MenuBuilder menu, MenuItem item) {
++			final Callback cb = getCallback();
++			return cb != null && cb.onMenuItemSelected(FEATURE_CONTEXT_MENU, item);
++		}
++
++		@Override
++		public void onMenuModeChange(com.android.internal.view.menu.MenuBuilder menu) {}
++
++		@Override
++		public boolean onOpenSubMenu(com.android.internal.view.menu.MenuBuilder subMenu) {
++			if (subMenu == null)
++				return false;
++			subMenu.setCallback(this);
++			if (mShowDialogForSubmenu) {
++				mSubMenuHelper = new com.android.internal.view.menu.MenuDialogHelper(subMenu);
++				mSubMenuHelper.show(null);
++				return true;
++			}
++			return false;
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/view/WindowManagerImpl.java b/src/api-impl/android/view/WindowManagerImpl.java
+index 18f4c97..fa38d6c 100644
+--- a/src/api-impl/android/view/WindowManagerImpl.java
++++ b/src/api-impl/android/view/WindowManagerImpl.java
+@@ -113,7 +113,10 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 			return false;
+ 		}
+ 
+-		/* ATL has no context menus and no action mode */
++		/* ViewRootImpl.createContextMenu(): empty; the window's DecorView shows the menus */
++		@Override
++		public void createContextMenu(ContextMenu menu) {}
++
+ 		@Override
+ 		public boolean showContextMenuForChild(View originalView) {
+ 			return false;
+diff --git a/src/api-impl/android/widget/AbsListView.java b/src/api-impl/android/widget/AbsListView.java
+index 397f0ae..bc57086 100644
+--- a/src/api-impl/android/widget/AbsListView.java
++++ b/src/api-impl/android/widget/AbsListView.java
+@@ -39,6 +39,7 @@ import android.view.InputDevice;
+ import android.view.KeyEvent;
+ import android.view.Menu;
+ import android.view.MenuItem;
++import android.view.ContextMenu;
+ import android.view.MotionEvent;
+ import android.view.VelocityTracker;
+ import android.view.View;
+@@ -2335,7 +2336,7 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+ 
+ 				boolean handled = false;
+ 				if (sameWindow() && !mDataChanged) {
+-					handled = performLongPress(child, longPressPosition, longPressId);
++					handled = performLongPress(child, longPressPosition, longPressId, mMotionX, mMotionY);
+ 				}
+ 				if (handled) {
+ 					mTouchMode = TOUCH_MODE_REST;
+@@ -2373,8 +2374,31 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+ 		}
+ 	}
+ 
++	private ContextMenu.ContextMenuInfo mContextMenuInfo = null;
++
++	ContextMenu.ContextMenuInfo createContextMenuInfo(View view, int position, long id) {
++		return new AdapterContextMenuInfo(view, position, id);
++	}
++
+ 	boolean performLongPress(final View child,
+ 	                         final int longPressPosition, final long longPressId) {
++		return performLongPress(child, longPressPosition, longPressId, -1, -1);
++	}
++
++	/* View.performButtonActionOnTouchDown() for the item under the mouse */
++	@Override
++	protected boolean performButtonActionOnTouchDown(MotionEvent event) {
++		if (!event.isFromSource(InputDevice.SOURCE_MOUSE) || (event.getButtonState() & MotionEvent.BUTTON_SECONDARY) == 0)
++			return false;
++		final View child = getChildAt(mMotionPosition - mFirstPosition);
++		if (child != null && isLongClickable() && !mDataChanged)
++			performLongPress(child, mMotionPosition, mAdapter.getItemId(mMotionPosition), event.getX(), event.getY());
++		return true;
++	}
++
++	/* x and y: where the press was, or -1 for a key */
++	boolean performLongPress(final View child,
++	                         final int longPressPosition, final long longPressId, float x, float y) {
+ 		// CHOICE_MODE_MULTIPLE_MODAL takes over long press.
+ 		if (mChoiceMode == CHOICE_MODE_MULTIPLE_MODAL) {
+ 			if (mChoiceActionMode == null
+@@ -2390,6 +2414,95 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+ 			handled = mOnItemLongClickListener.onItemLongClick(AbsListView.this, child,
+ 			                                                   longPressPosition, longPressId);
+ 		}
++		if (!handled) {
++			mContextMenuInfo = createContextMenuInfo(child, longPressPosition, longPressId);
++			if (x != -1 && y != -1) {
++				handled = super.showContextMenuForChild(AbsListView.this, x, y);
++			} else {
++				handled = super.showContextMenuForChild(AbsListView.this);
++			}
++		}
++		if (handled) {
++			performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
++		}
++		return handled;
++	}
++
++	@Override
++	protected ContextMenu.ContextMenuInfo getContextMenuInfo() {
++		return mContextMenuInfo;
++	}
++
++	@Override
++	public boolean showContextMenu() {
++		return showContextMenuInternal(0, 0, false);
++	}
++
++	@Override
++	public boolean showContextMenu(float x, float y) {
++		return showContextMenuInternal(x, y, true);
++	}
++
++	private boolean showContextMenuInternal(float x, float y, boolean useOffsets) {
++		final int position = pointToPosition((int)x, (int)y);
++		if (position != INVALID_POSITION) {
++			final long id = mAdapter.getItemId(position);
++			View child = getChildAt(position - mFirstPosition);
++			if (child != null) {
++				mContextMenuInfo = createContextMenuInfo(child, position, id);
++				if (useOffsets) {
++					return super.showContextMenuForChild(this, x, y);
++				} else {
++					return super.showContextMenuForChild(this);
++				}
++			}
++		}
++		if (useOffsets) {
++			return super.showContextMenu(x, y);
++		} else {
++			return super.showContextMenu();
++		}
++	}
++
++	@Override
++	public boolean showContextMenuForChild(View originalView) {
++		if (isShowingContextMenuWithCoords()) {
++			return false;
++		}
++		return showContextMenuForChildInternal(originalView, 0, 0, false);
++	}
++
++	@Override
++	public boolean showContextMenuForChild(View originalView, float x, float y) {
++		return showContextMenuForChildInternal(originalView,x, y, true);
++	}
++
++	private boolean showContextMenuForChildInternal(View originalView, float x, float y,
++			boolean useOffsets) {
++		final int longPressPosition = getPositionForView(originalView);
++		if (longPressPosition < 0) {
++			return false;
++		}
++
++		final long longPressId = mAdapter.getItemId(longPressPosition);
++		boolean handled = false;
++
++		if (mOnItemLongClickListener != null) {
++			handled = mOnItemLongClickListener.onItemLongClick(this, originalView,
++					longPressPosition, longPressId);
++		}
++
++		if (!handled) {
++			final View child = getChildAt(longPressPosition - mFirstPosition);
++			mContextMenuInfo = createContextMenuInfo(child, longPressPosition, longPressId);
++
++			if (useOffsets) {
++				handled = super.showContextMenuForChild(originalView, x, y);
++			} else {
++				handled = super.showContextMenuForChild(originalView);
++			}
++		}
++
+ 		return handled;
+ 	}
+ 
+@@ -2945,10 +3058,11 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+ 			mLastY = Integer.MIN_VALUE;
+ 		}
+ 
+-		// if (mTouchMode == TOUCH_MODE_DOWN && mMotionPosition != INVALID_POSITION
+-		// 		&& performButtonActionOnTouchDown(ev)) {
+-		// 		removeCallbacks(mPendingCheckForTap);
+-		// }
++		if (mTouchMode == TOUCH_MODE_DOWN && mMotionPosition != INVALID_POSITION
++		    && performButtonActionOnTouchDown(ev)) {
++			removeCallbacks(mPendingCheckForTap);
++			mTouchMode = TOUCH_MODE_DONE_WAITING; // the release of the button is no click
++		}
+ 	}
+ 
+ 	private void onTouchMove(MotionEvent ev, MotionEvent vtev) {
+diff --git a/src/api-impl/com/android/internal/util/Predicate.java b/src/api-impl/com/android/internal/util/Predicate.java
+new file mode 100644
+index 0000000..746ace6
+--- /dev/null
++++ b/src/api-impl/com/android/internal/util/Predicate.java
+@@ -0,0 +1,7 @@
++package com.android.internal.util;
++
++/** Hidden in AOSP and gone since Android 9, but old apps (the crash reporter ACRA) use it: there it comes with
++ * the library android.test.runner, which the system adds to apps for older versions */
++public interface Predicate<T> {
++	boolean apply(T t);
++}
+diff --git a/src/api-impl/com/android/internal/view/menu/ContextMenuBuilder.java b/src/api-impl/com/android/internal/view/menu/ContextMenuBuilder.java
+new file mode 100644
+index 0000000..b265706
+--- /dev/null
++++ b/src/api-impl/com/android/internal/view/menu/ContextMenuBuilder.java
+@@ -0,0 +1,117 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.internal.view.menu;
++
++import android.content.Context;
++import android.graphics.drawable.Drawable;
++import android.os.IBinder;
++import android.view.ContextMenu;
++import android.view.View;
++
++/**
++ * Implementation of the {@link android.view.ContextMenu} interface.
++ * <p>
++ * Most clients of the menu framework will never need to touch this
++ * class.  However, if the client has a window that
++ * is not a content view of a Dialog or Activity (for example, the
++ * view was added directly to the window manager) and needs to show
++ * context menus, it will use this class.
++ * <p>
++ * To use this class, instantiate it via {@link #ContextMenuBuilder(Context)},
++ * and optionally populate it with any of your custom items.  Finally,
++ * call {@link #showDialog(View, IBinder)} which will populate the menu
++ * with a view's context menu items and show the context menu.
++ */
++public class ContextMenuBuilder extends MenuBuilder implements ContextMenu {
++    public ContextMenuBuilder(Context context) {
++        super(context);
++    }
++
++    public ContextMenu setHeaderIcon(Drawable icon) {
++        return (ContextMenu) super.setHeaderIconInt(icon);
++    }
++
++    public ContextMenu setHeaderIcon(int iconRes) {
++        return (ContextMenu) super.setHeaderIconInt(iconRes);
++    }
++
++    public ContextMenu setHeaderTitle(CharSequence title) {
++        return (ContextMenu) super.setHeaderTitleInt(title);
++    }
++
++    public ContextMenu setHeaderTitle(int titleRes) {
++        return (ContextMenu) super.setHeaderTitleInt(titleRes);
++    }
++
++    public ContextMenu setHeaderView(View view) {
++        return (ContextMenu) super.setHeaderViewInt(view);
++    }
++
++    /**
++     * Shows this context menu, allowing the optional original view (and its
++     * ancestors) to add items.
++     * 
++     * @param originalView Optional, the original view that triggered the
++     *        context menu.
++     * @param token Optional, the window token that should be set on the context
++     *        menu's window.
++     * @return If the context menu was shown, the {@link MenuDialogHelper} for
++     *         dismissing it. Otherwise, null.
++     */
++    public MenuDialogHelper showDialog(View originalView, IBinder token) {
++        if (originalView != null) {
++            // Let relevant views and their populate context listeners populate
++            // the context menu
++            originalView.createContextMenu(this);
++        }
++
++        if (getVisibleItems().size() > 0) {
++            
++            MenuDialogHelper helper = new MenuDialogHelper(this); 
++            helper.show(token);
++            
++            return helper;
++        }
++        
++        return null;
++    }
++    
++    public MenuPopupHelper showPopup(Context context, View originalView, float x, float y) {
++        if (originalView != null) {
++            // Let relevant views and their populate context listeners populate
++            // the context menu
++            originalView.createContextMenu(this);
++        }
++
++        if (getVisibleItems().size() > 0) {
++
++            int location[] = new int[2];
++            originalView.getLocationOnScreen(location);
++
++            final MenuPopupHelper helper = new MenuPopupHelper(
++                    context,
++                    this,
++                    originalView,
++                    false /* overflowOnly */,
++                    com.android.internal.R.attr.contextPopupMenuStyle);
++            helper.show(Math.round(x), Math.round(y));
++            return helper;
++        }
++
++        return null;
++    }
++}
+diff --git a/src/api-impl/com/android/internal/view/menu/ExpandedMenuView.java b/src/api-impl/com/android/internal/view/menu/ExpandedMenuView.java
+new file mode 100644
+index 0000000..47058ad
+--- /dev/null
++++ b/src/api-impl/com/android/internal/view/menu/ExpandedMenuView.java
+@@ -0,0 +1,78 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.internal.view.menu;
++
++
++import com.android.internal.view.menu.MenuBuilder.ItemInvoker;
++
++import android.content.Context;
++import android.content.res.TypedArray;
++import android.util.AttributeSet;
++import android.view.View;
++import android.widget.AdapterView;
++import android.widget.AdapterView.OnItemClickListener;
++import android.widget.ListView;
++
++/**
++ * The expanded menu view is a list-like menu with all of the available menu items.  It is opened
++ * by the user clicking no the 'More' button on the icon menu view.
++ */
++public final class ExpandedMenuView extends ListView implements ItemInvoker, MenuView, OnItemClickListener {
++    private MenuBuilder mMenu;
++
++    /** Default animations for this menu */
++    private int mAnimations;
++    
++    /**
++     * Instantiates the ExpandedMenuView that is linked with the provided MenuBuilder.
++     * @param menu The model for the menu which this MenuView will display
++     */
++    public ExpandedMenuView(Context context, AttributeSet attrs) {
++        super(context, attrs);
++        
++        TypedArray a = context.obtainStyledAttributes(attrs, com.android.internal.R.styleable.MenuView, 0, 0);
++        mAnimations = a.getResourceId(com.android.internal.R.styleable.MenuView_windowAnimationStyle, 0);
++        a.recycle();
++
++        setOnItemClickListener(this);
++    }
++
++    public void initialize(MenuBuilder menu) {
++        mMenu = menu;
++    }
++
++    @Override
++    protected void onDetachedFromWindow() {
++        super.onDetachedFromWindow();
++        
++        // Clear the cached bitmaps of children
++        setChildrenDrawingCacheEnabled(false);
++    }
++
++    public boolean invokeItem(MenuItemImpl item) {
++        return mMenu.performItemAction(item, 0);
++    }
++
++    public void onItemClick(AdapterView parent, View v, int position, long id) {
++        invokeItem((MenuItemImpl) getAdapter().getItem(position));
++    }
++
++    public int getWindowAnimations() {
++        return mAnimations;
++    }
++    
++}
+diff --git a/src/api-impl/com/android/internal/view/menu/ListMenuPresenter.java b/src/api-impl/com/android/internal/view/menu/ListMenuPresenter.java
+new file mode 100644
+index 0000000..fbfb0e8
+--- /dev/null
++++ b/src/api-impl/com/android/internal/view/menu/ListMenuPresenter.java
+@@ -0,0 +1,283 @@
++/*
++ * Copyright (C) 2011 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.internal.view.menu;
++
++import android.content.Context;
++import android.os.Bundle;
++import android.os.Parcelable;
++import android.util.SparseArray;
++import android.view.ContextThemeWrapper;
++import android.view.LayoutInflater;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.AdapterView;
++import android.widget.BaseAdapter;
++import android.widget.ListAdapter;
++
++import java.util.ArrayList;
++
++/**
++ * MenuPresenter for list-style menus.
++ */
++public class ListMenuPresenter implements MenuPresenter, AdapterView.OnItemClickListener {
++    private static final String TAG = "ListMenuPresenter";
++
++    Context mContext;
++    LayoutInflater mInflater;
++    MenuBuilder mMenu;
++
++    ExpandedMenuView mMenuView;
++
++    private int mItemIndexOffset;
++    int mThemeRes;
++    int mItemLayoutRes;
++
++    private Callback mCallback;
++    MenuAdapter mAdapter;
++
++    private int mId;
++
++    public static final String VIEWS_TAG = "android:menu:list";
++
++    /**
++     * Construct a new ListMenuPresenter.
++     * @param context Context to use for theming. This will supersede the context provided
++     *                to initForMenu when this presenter is added.
++     * @param itemLayoutRes Layout resource for individual item views.
++     */
++    public ListMenuPresenter(Context context, int itemLayoutRes) {
++        this(itemLayoutRes, 0);
++        mContext = context;
++        mInflater = LayoutInflater.from(mContext);
++    }
++
++    /**
++     * Construct a new ListMenuPresenter.
++     * @param itemLayoutRes Layout resource for individual item views.
++     * @param themeRes Resource ID of a theme to use for views.
++     */
++    public ListMenuPresenter(int itemLayoutRes, int themeRes) {
++        mItemLayoutRes = itemLayoutRes;
++        mThemeRes = themeRes;
++    }
++
++    @Override
++    public void initForMenu(Context context, MenuBuilder menu) {
++        if (mThemeRes != 0) {
++            mContext = new ContextThemeWrapper(context, mThemeRes);
++            mInflater = LayoutInflater.from(mContext);
++        } else if (mContext != null) {
++            mContext = context;
++            if (mInflater == null) {
++                mInflater = LayoutInflater.from(mContext);
++            }
++        }
++        mMenu = menu;
++        if (mAdapter != null) {
++            mAdapter.notifyDataSetChanged();
++        }
++    }
++
++    @Override
++    public MenuView getMenuView(ViewGroup root) {
++        if (mMenuView == null) {
++            mMenuView = new ExpandedMenuView(mContext, null); // AOSP inflates a layout with only this view
++            if (mAdapter == null) {
++                mAdapter = new MenuAdapter();
++            }
++            mMenuView.setAdapter(mAdapter);
++            mMenuView.setOnItemClickListener(this);
++        }
++        return mMenuView;
++    }
++
++    /**
++     * Call this instead of getMenuView if you want to manage your own ListView.
++     * For proper operation, the ListView hosting this adapter should add
++     * this presenter as an OnItemClickListener.
++     *
++     * @return A ListAdapter containing the items in the menu.
++     */
++    public ListAdapter getAdapter() {
++        if (mAdapter == null) {
++            mAdapter = new MenuAdapter();
++        }
++        return mAdapter;
++    }
++
++    @Override
++    public void updateMenuView(boolean cleared) {
++        if (mAdapter != null) mAdapter.notifyDataSetChanged();
++    }
++
++    @Override
++    public void setCallback(Callback cb) {
++        mCallback = cb;
++    }
++
++    @Override
++    public boolean onSubMenuSelected(SubMenuBuilder subMenu) {
++        if (!subMenu.hasVisibleItems()) return false;
++
++        // The window manager will give us a token.
++        new MenuDialogHelper(subMenu).show(null);
++        if (mCallback != null) {
++            mCallback.onOpenSubMenu(subMenu);
++        }
++        return true;
++    }
++
++    @Override
++    public void onCloseMenu(MenuBuilder menu, boolean allMenusAreClosing) {
++        if (mCallback != null) {
++            mCallback.onCloseMenu(menu, allMenusAreClosing);
++        }
++    }
++
++    int getItemIndexOffset() {
++        return mItemIndexOffset;
++    }
++
++    public void setItemIndexOffset(int offset) {
++        mItemIndexOffset = offset;
++        if (mMenuView != null) {
++            updateMenuView(false);
++        }
++    }
++
++    @Override
++    public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
++        mMenu.performItemAction(mAdapter.getItem(position), this, 0);
++    }
++
++    @Override
++    public boolean flagActionItems() {
++        return false;
++    }
++
++    public boolean expandItemActionView(MenuBuilder menu, MenuItemImpl item) {
++        return false;
++    }
++
++    public boolean collapseItemActionView(MenuBuilder menu, MenuItemImpl item) {
++        return false;
++    }
++
++    public void saveHierarchyState(Bundle outState) {
++        SparseArray<Parcelable> viewStates = new SparseArray<Parcelable>();
++        if (mMenuView != null) {
++            ((View) mMenuView).saveHierarchyState(viewStates);
++        }
++        outState.putSparseParcelableArray(VIEWS_TAG, viewStates);
++    }
++
++    public void restoreHierarchyState(Bundle inState) {
++        SparseArray<Parcelable> viewStates = inState.getSparseParcelableArray(VIEWS_TAG);
++        if (viewStates != null) {
++            ((View) mMenuView).restoreHierarchyState(viewStates);
++        }
++    }
++
++    public void setId(int id) {
++        mId = id;
++    }
++
++    @Override
++    public int getId() {
++        return mId;
++    }
++
++    @Override
++    public Parcelable onSaveInstanceState() {
++        if (mMenuView == null) {
++            return null;
++        }
++
++        Bundle state = new Bundle();
++        saveHierarchyState(state);
++        return state;
++    }
++
++    @Override
++    public void onRestoreInstanceState(Parcelable state) {
++        restoreHierarchyState((Bundle) state);
++    }
++
++    private class MenuAdapter extends BaseAdapter {
++        private int mExpandedIndex = -1;
++
++        public MenuAdapter() {
++            findExpandedIndex();
++        }
++
++        public int getCount() {
++            ArrayList<MenuItemImpl> items = mMenu.getNonActionItems();
++            int count = items.size() - mItemIndexOffset;
++            if (mExpandedIndex < 0) {
++                return count;
++            }
++            return count - 1;
++        }
++
++        public MenuItemImpl getItem(int position) {
++            ArrayList<MenuItemImpl> items = mMenu.getNonActionItems();
++            position += mItemIndexOffset;
++            if (mExpandedIndex >= 0 && position >= mExpandedIndex) {
++                position++;
++            }
++            return items.get(position);
++        }
++
++        public long getItemId(int position) {
++            // Since a menu item's ID is optional, we'll use the position as an
++            // ID for the item in the AdapterView
++            return position;
++        }
++
++        public View getView(int position, View convertView, ViewGroup parent) {
++            if (convertView == null) {
++                convertView = mInflater.inflate(mItemLayoutRes, parent, false);
++            }
++
++            MenuView.ItemView itemView = (MenuView.ItemView) convertView;
++            itemView.initialize(getItem(position), 0);
++            return convertView;
++        }
++
++        void findExpandedIndex() {
++            final MenuItemImpl expandedItem = mMenu.getExpandedItem();
++            if (expandedItem != null) {
++                final ArrayList<MenuItemImpl> items = mMenu.getNonActionItems();
++                final int count = items.size();
++                for (int i = 0; i < count; i++) {
++                    final MenuItemImpl item = items.get(i);
++                    if (item == expandedItem) {
++                        mExpandedIndex = i;
++                        return;
++                    }
++                }
++            }
++            mExpandedIndex = -1;
++        }
++
++        @Override
++        public void notifyDataSetChanged() {
++            findExpandedIndex();
++            super.notifyDataSetChanged();
++        }
++    }
++}
+diff --git a/src/api-impl/com/android/internal/view/menu/MenuDialogHelper.java b/src/api-impl/com/android/internal/view/menu/MenuDialogHelper.java
+new file mode 100644
+index 0000000..39d16e9
+--- /dev/null
++++ b/src/api-impl/com/android/internal/view/menu/MenuDialogHelper.java
+@@ -0,0 +1,167 @@
++/*
++ * Copyright (C) 2006 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.internal.view.menu;
++
++import android.app.AlertDialog;
++import android.app.Dialog;
++import android.content.DialogInterface;
++import android.os.IBinder;
++import android.view.KeyEvent;
++import android.view.View;
++import android.view.Window;
++import android.view.WindowManager;
++
++/**
++ * Presents a menu as a modal dialog.
++ */
++public class MenuDialogHelper implements MenuHelper, DialogInterface.OnKeyListener,
++        DialogInterface.OnClickListener, DialogInterface.OnDismissListener,
++        MenuPresenter.Callback {
++    private MenuBuilder mMenu;
++    private AlertDialog mDialog;
++    ListMenuPresenter mPresenter;
++    private MenuPresenter.Callback mPresenterCallback;
++    public MenuDialogHelper(MenuBuilder menu) {
++        mMenu = menu;
++    }
++
++    /**
++     * Shows menu as a dialog. 
++     * 
++     * @param windowToken Optional token to assign to the window.
++     */
++    public void show(IBinder windowToken) {
++        // Many references to mMenu, create local reference
++        final MenuBuilder menu = mMenu;
++        
++        // Get the builder for the dialog
++        final AlertDialog.Builder builder = new AlertDialog.Builder(menu.getContext());
++
++        mPresenter = new ListMenuPresenter(builder.getContext(),
++                com.android.internal.R.layout.list_menu_item_layout);
++
++        mPresenter.setCallback(this);
++        mMenu.addMenuPresenter(mPresenter);
++        builder.setAdapter(mPresenter.getAdapter(), this);
++
++        // Set the title
++        final View headerView = menu.getHeaderView();
++        if (headerView != null) {
++            // Menu's client has given a custom header view, use it
++            builder.setCustomTitle(headerView);
++        } else {
++            // Otherwise use the (text) title and icon
++            builder.setIcon(menu.getHeaderIcon()).setTitle(menu.getHeaderTitle());
++        }
++        
++        // Set the key listener
++        builder.setOnKeyListener(this);
++        
++        // Show the menu
++        mDialog = builder.create();
++        mDialog.setOnDismissListener(this);
++        
++        WindowManager.LayoutParams lp = mDialog.getWindow().getAttributes();
++        lp.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG;
++        if (windowToken != null) {
++            lp.token = windowToken;
++        }
++        lp.flags |= WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
++        
++        mDialog.show();
++    }
++    
++    public boolean onKey(DialogInterface dialog, int keyCode, KeyEvent event) {
++        if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_BACK) {
++            if (event.getAction() == KeyEvent.ACTION_DOWN
++                    && event.getRepeatCount() == 0) {
++                Window win = mDialog.getWindow();
++                if (win != null) {
++                    View decor = win.getDecorView();
++                    if (decor != null) {
++                        KeyEvent.DispatcherState ds = decor.getKeyDispatcherState();
++                        if (ds != null) {
++                            ds.startTracking(event, this);
++                            return true;
++                        }
++                    }
++                }
++            } else if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
++                Window win = mDialog.getWindow();
++                if (win != null) {
++                    View decor = win.getDecorView();
++                    if (decor != null) {
++                        KeyEvent.DispatcherState ds = decor.getKeyDispatcherState();
++                        if (ds != null && ds.isTracking(event)) {
++                            mMenu.close(true /* closeAllMenus */);
++                            dialog.dismiss();
++                            return true;
++                        }
++                    }
++                }
++            }
++        }
++
++        // Menu shortcut matching
++        return mMenu.performShortcut(keyCode, event, 0);
++
++    }
++
++    @Override
++    public void setPresenterCallback(MenuPresenter.Callback cb) {
++        mPresenterCallback = cb;
++    }
++
++    /**
++     * Dismisses the menu's dialog.
++     * 
++     * @see Dialog#dismiss()
++     */
++    @Override
++    public void dismiss() {
++        if (mDialog != null) {
++            mDialog.dismiss();
++        }
++    }
++
++    @Override
++    public void onDismiss(DialogInterface dialog) {
++        mPresenter.onCloseMenu(mMenu, true);
++    }
++
++    @Override
++    public void onCloseMenu(MenuBuilder menu, boolean allMenusAreClosing) {
++        if (allMenusAreClosing || menu == mMenu) {
++            dismiss();
++        }
++        if (mPresenterCallback != null) {
++            mPresenterCallback.onCloseMenu(menu, allMenusAreClosing);
++        }
++    }
++
++    @Override
++    public boolean onOpenSubMenu(MenuBuilder subMenu) {
++        if (mPresenterCallback != null) {
++            return mPresenterCallback.onOpenSubMenu(subMenu);
++        }
++        return false;
++    }
++
++    public void onClick(DialogInterface dialog, int which) {
++        mMenu.performItemAction((MenuItemImpl) mPresenter.getAdapter().getItem(which), 0);
++    }
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 28f1950..4c1d07d 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -2124,6 +2124,7 @@ srcs = [
+ 	'android/compat/Compatibility.java',
+ 	'android/util/ExceptionUtils.java',
+ 	'com/android/internal/util/FunctionalUtils.java',
++	'com/android/internal/util/Predicate.java',
+ 	'android/telephony/Annotation.java',
+ 	'android/telephony/AccessNetworkUtils.java',
+ 	'android/telephony/BarringInfo.java',
+@@ -2878,7 +2879,11 @@ srcs = [
+ 	'com/android/internal/view/menu/ActionMenuItemView.java',
+ 	'com/android/internal/view/menu/BaseMenuPresenter.java',
+ 	'com/android/internal/view/menu/CascadingMenuPopup.java',
++	'com/android/internal/view/menu/ContextMenuBuilder.java',
++	'com/android/internal/view/menu/ExpandedMenuView.java',
+ 	'com/android/internal/view/menu/ListMenuItemView.java',
++	'com/android/internal/view/menu/ListMenuPresenter.java',
++	'com/android/internal/view/menu/MenuDialogHelper.java',
+ 	'com/android/internal/view/menu/MenuAdapter.java',
+ 	'com/android/internal/view/menu/MenuBuilder.java',
+ 	'com/android/internal/view/menu/MenuHelper.java',

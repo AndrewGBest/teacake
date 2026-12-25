@@ -1,0 +1,289 @@
+From 41a72d857d67bb1ccecf6bd36ca0cef6eea50723 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 08:54:02 +0000
+Subject: [PATCH] Socket options, KeySetView, further element types
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../java/lang/annotation/ElementType.java     | 16 ++++-
+ .../main/java/java/net/DatagramSocket.java    | 61 ++++++++++++++++++
+ .../src/main/java/java/net/ServerSocket.java  | 59 +++++++++++++++++
+ .../ojluni/src/main/java/java/net/Socket.java | 63 +++++++++++++++++++
+ .../util/concurrent/ConcurrentHashMap.java    |  5 +-
+ .../java/java/util/logging/FileHandler.java   | 11 ++++
+ 6 files changed, 212 insertions(+), 3 deletions(-)
+
+diff --git a/libcore/ojluni/src/main/java/java/lang/annotation/ElementType.java b/libcore/ojluni/src/main/java/java/lang/annotation/ElementType.java
+index 4590f39e..4bb65377 100644
+--- a/libcore/ojluni/src/main/java/java/lang/annotation/ElementType.java
++++ b/libcore/ojluni/src/main/java/java/lang/annotation/ElementType.java
+@@ -107,5 +107,19 @@ public enum ElementType {
+      *
+      * @since 1.8
+      */
+-    TYPE_USE
++    TYPE_USE,
++
++    /**
++     * Module declaration.
++     *
++     * @since 9
++     */
++    MODULE,
++
++    /**
++     * Record component
++     *
++     * @since 16
++     */
++    RECORD_COMPONENT
+ }
+diff --git a/libcore/ojluni/src/main/java/java/net/DatagramSocket.java b/libcore/ojluni/src/main/java/java/net/DatagramSocket.java
+index 31a4db41..4684d3d5 100755
+--- a/libcore/ojluni/src/main/java/java/net/DatagramSocket.java
++++ b/libcore/ojluni/src/main/java/java/net/DatagramSocket.java
+@@ -1375,4 +1375,65 @@ class DatagramSocket implements java.io.Closeable {
+             throw errnoException.rethrowAsSocketException();
+         }
+     }
++
++    // Android-added (OpenJDK 9): setOption(), getOption() and supportedOptions().
++    private static java.util.Set<SocketOption<?>> options;
++
++    private static void checkOption(SocketOption<?> name) {
++        if (name == null) {
++            throw new NullPointerException();
++        }
++        if (!options().contains(name)) {
++            throw new UnsupportedOperationException("'" + name + "' not supported");
++        }
++    }
++
++    private static synchronized java.util.Set<SocketOption<?>> options() {
++        if (options == null) {
++            java.util.Set<SocketOption<?>> set = new java.util.HashSet<>();
++            set.add(StandardSocketOptions.SO_SNDBUF);
++            set.add(StandardSocketOptions.SO_RCVBUF);
++            set.add(StandardSocketOptions.SO_REUSEADDR);
++            set.add(StandardSocketOptions.SO_BROADCAST);
++            set.add(StandardSocketOptions.IP_TOS);
++            options = java.util.Collections.unmodifiableSet(set);
++        }
++        return options;
++    }
++
++    /**
++     * Sets the value of a socket option.
++     *
++     * @since 9
++     */
++    public <T> DatagramSocket setOption(SocketOption<T> name, T value) throws IOException {
++        checkOption(name);
++        if (isClosed()) {
++            throw new SocketException("Socket is closed");
++        }
++        getImpl().setOption(name, value);
++        return this;
++    }
++
++    /**
++     * Returns the value of a socket option.
++     *
++     * @since 9
++     */
++    public <T> T getOption(SocketOption<T> name) throws IOException {
++        checkOption(name);
++        if (isClosed()) {
++            throw new SocketException("Socket is closed");
++        }
++        return getImpl().getOption(name);
++    }
++
++    /**
++     * Returns a set of the socket options supported by this socket.
++     *
++     * @since 9
++     */
++    public java.util.Set<SocketOption<?>> supportedOptions() {
++        return options();
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/net/ServerSocket.java b/libcore/ojluni/src/main/java/java/net/ServerSocket.java
+index 20ae95a9..2d2f0cd7 100644
+--- a/libcore/ojluni/src/main/java/java/net/ServerSocket.java
++++ b/libcore/ojluni/src/main/java/java/net/ServerSocket.java
+@@ -929,4 +929,63 @@ class ServerSocket implements java.io.Closeable {
+     public FileDescriptor getFileDescriptor$() {
+         return impl.getFileDescriptor();
+     }
++
++    // Android-added (OpenJDK 9): setOption(), getOption() and supportedOptions().
++    private static java.util.Set<SocketOption<?>> options;
++
++    private static void checkOption(SocketOption<?> name) {
++        if (name == null) {
++            throw new NullPointerException();
++        }
++        if (!options().contains(name)) {
++            throw new UnsupportedOperationException("'" + name + "' not supported");
++        }
++    }
++
++    private static synchronized java.util.Set<SocketOption<?>> options() {
++        if (options == null) {
++            java.util.Set<SocketOption<?>> set = new java.util.HashSet<>();
++            set.add(StandardSocketOptions.SO_RCVBUF);
++            set.add(StandardSocketOptions.SO_REUSEADDR);
++            set.add(StandardSocketOptions.IP_TOS);
++            options = java.util.Collections.unmodifiableSet(set);
++        }
++        return options;
++    }
++
++    /**
++     * Sets the value of a socket option.
++     *
++     * @since 9
++     */
++    public <T> ServerSocket setOption(SocketOption<T> name, T value) throws IOException {
++        checkOption(name);
++        if (isClosed()) {
++            throw new SocketException("Socket is closed");
++        }
++        getImpl().setOption(name, value);
++        return this;
++    }
++
++    /**
++     * Returns the value of a socket option.
++     *
++     * @since 9
++     */
++    public <T> T getOption(SocketOption<T> name) throws IOException {
++        checkOption(name);
++        if (isClosed()) {
++            throw new SocketException("Socket is closed");
++        }
++        return getImpl().getOption(name);
++    }
++
++    /**
++     * Returns a set of the socket options supported by this socket.
++     *
++     * @since 9
++     */
++    public java.util.Set<SocketOption<?>> supportedOptions() {
++        return options();
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/net/Socket.java b/libcore/ojluni/src/main/java/java/net/Socket.java
+index 03e2b717..30783d02 100644
+--- a/libcore/ojluni/src/main/java/java/net/Socket.java
++++ b/libcore/ojluni/src/main/java/java/net/Socket.java
+@@ -1775,4 +1775,67 @@ class Socket implements java.io.Closeable {
+     public FileDescriptor getFileDescriptor$() {
+         return impl.getFileDescriptor();
+     }
++
++    // Android-added (OpenJDK 9): setOption(), getOption() and supportedOptions().
++    private static java.util.Set<SocketOption<?>> options;
++
++    private static void checkOption(SocketOption<?> name) {
++        if (name == null) {
++            throw new NullPointerException();
++        }
++        if (!options().contains(name)) {
++            throw new UnsupportedOperationException("'" + name + "' not supported");
++        }
++    }
++
++    private static synchronized java.util.Set<SocketOption<?>> options() {
++        if (options == null) {
++            java.util.Set<SocketOption<?>> set = new java.util.HashSet<>();
++            set.add(StandardSocketOptions.SO_RCVBUF);
++            set.add(StandardSocketOptions.SO_REUSEADDR);
++            set.add(StandardSocketOptions.SO_SNDBUF);
++            set.add(StandardSocketOptions.SO_KEEPALIVE);
++            set.add(StandardSocketOptions.SO_LINGER);
++            set.add(StandardSocketOptions.TCP_NODELAY);
++            set.add(StandardSocketOptions.IP_TOS);
++            options = java.util.Collections.unmodifiableSet(set);
++        }
++        return options;
++    }
++
++    /**
++     * Sets the value of a socket option.
++     *
++     * @since 9
++     */
++    public <T> Socket setOption(SocketOption<T> name, T value) throws IOException {
++        checkOption(name);
++        if (isClosed()) {
++            throw new SocketException("Socket is closed");
++        }
++        getImpl().setOption(name, value);
++        return this;
++    }
++
++    /**
++     * Returns the value of a socket option.
++     *
++     * @since 9
++     */
++    public <T> T getOption(SocketOption<T> name) throws IOException {
++        checkOption(name);
++        if (isClosed()) {
++            throw new SocketException("Socket is closed");
++        }
++        return getImpl().getOption(name);
++    }
++
++    /**
++     * Returns a set of the socket options supported by this socket.
++     *
++     * @since 9
++     */
++    public java.util.Set<SocketOption<?>> supportedOptions() {
++        return options();
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java b/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java
+index 239df12e..6ae45725 100644
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/ConcurrentHashMap.java
+@@ -1241,8 +1241,9 @@ public class ConcurrentHashMap<K,V> extends AbstractMap<K,V>
+      *
+      * @return the set view
+      */
+-    // NOTE: The upstream version of this function returns KeySetView (See http://b/28099367).
+-    public Set<K> keySet() {
++    // Apps built for Android 9 and newer call the one that returns KeySetView (AOSP: CovariantReturnType,
++    // presentAfter 28), others the Set<K> keySet() that javac makes for the interface (http://b/28099367).
++    public KeySetView<K,V> keySet() {
+         KeySetView<K,V> ks;
+         return (ks = keySet) != null ? ks : (keySet = new KeySetView<K,V>(this, null));
+     }
+diff --git a/libcore/ojluni/src/main/java/java/util/logging/FileHandler.java b/libcore/ojluni/src/main/java/java/util/logging/FileHandler.java
+index 9cae6554..a2551bc7 100644
+--- a/libcore/ojluni/src/main/java/java/util/logging/FileHandler.java
++++ b/libcore/ojluni/src/main/java/java/util/logging/FileHandler.java
+@@ -363,6 +363,17 @@ public class FileHandler extends StreamHandler {
+         openFiles();
+     }
+ 
++    /**
++     * As {@link #FileHandler(String, int, int, boolean)}; a file never gets larger than 2 GB here.
++     *
++     * @since 9
++     */
++    // Android-added (OpenJDK 9)
++    public FileHandler(String pattern, long limit, int count, boolean append)
++            throws IOException {
++        this(pattern, (int)Math.max(Math.min(limit, Integer.MAX_VALUE), limit < 0 ? -1 : 0), count, append);
++    }
++
+     /**
+      * Initialize a <tt>FileHandler</tt> to write to a set of files
+      * with optional append.  When (approximately) the given limit has
