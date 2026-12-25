@@ -1,0 +1,853 @@
+From 98ea0346c32b007b4aba77c7bc2a32bf5bf1cfe2 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 04:08:46 +0000
+Subject: [PATCH] Class loader of the threads, view layers with a paint or a
+ mask, NativeActivity's window messages, previews of videos and music, small
+ missing methods
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/android_app_NativeActivity.c | 60 +++++++----------
+ .../graphics/android_atl_GskCanvas.c          |  4 +-
+ .../graphics/android_view_RenderNode.c        |  3 +-
+ src/api-impl-jni/util.c                       |  2 +-
+ src/api-impl-jni/util.h                       | 11 ++++
+ src/api-impl-jni/views/android_view_View.c    |  2 +-
+ src/api-impl-jni/widgets/WrapperWidget.c      |  2 +-
+ src/api-impl/android/app/ActivityOptions.java | 12 ++++
+ src/api-impl/android/app/NativeActivity.java  |  4 +-
+ src/api-impl/android/app/Notification.java    |  3 +-
+ .../android/app/usage/UsageStatsManager.java  | 11 ++++
+ .../android/appwidget/AppWidgetHostView.java  |  9 +++
+ src/api-impl/android/atl/ATLLoadedApp.java    |  3 +
+ .../android/atl/ATLMediaContentProvider.java  | 45 +++++++++++++
+ src/api-impl/android/atl/GskCanvas.java       |  5 ++
+ .../android/content/pm/PackageInfo.java       |  9 ++-
+ .../InputMethodService.java                   | 37 +++++++++++
+ .../android/os/storage/StorageVolume.java     |  5 ++
+ src/api-impl/android/provider/MediaStore.java | 15 +++--
+ src/api-impl/android/provider/Settings.java   | 24 +++++++
+ .../android/telecom/TelecomManager.java       | 27 ++++++++
+ src/api-impl/android/text/format/Time.java    | 13 ++++
+ src/api-impl/android/view/SurfaceView.java    |  5 ++
+ src/api-impl/android/view/View.java           | 65 ++++++++++++++++++-
+ .../view/inputmethod/InputMethodManager.java  | 11 ++++
+ src/api-impl/android/widget/Switch.java       | 19 ++++++
+ src/api-impl/android/widget/TextView.java     |  7 +-
+ 27 files changed, 360 insertions(+), 53 deletions(-)
+
+diff --git a/src/api-impl-jni/android_app_NativeActivity.c b/src/api-impl-jni/android_app_NativeActivity.c
+index 25988cc..7718d4e 100644
+--- a/src/api-impl-jni/android_app_NativeActivity.c
++++ b/src/api-impl-jni/android_app_NativeActivity.c
+@@ -483,14 +483,7 @@ void Java_android_app_NativeActivity_onWindowFocusChangedNative(JNIEnv *env, job
+ 
+ void Java_android_app_NativeActivity_onSurfaceCreatedNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface)
+ {
+-	printf("STUB - onSurfaceCreated_native\n");
+-	/*	if (handle != 0) {
+-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
+-		code->setSurface(surface);
+-		if (code->nativeWindow != NULL && code->callbacks.onNativeWindowCreated != NULL) {
+-			code->callbacks.onNativeWindowCreated((ANativeActivity *)code, code->nativeWindow.get());
+-		}
+-	}*/
++	/* the window is made in onSurfaceChangedNative(), which follows and knows its size */
+ }
+ 
+ void Java_android_app_NativeActivity_onSurfaceChangedNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface,
+@@ -519,6 +512,8 @@ void Java_android_app_NativeActivity_onSurfaceChangedNative(JNIEnv *env, jobject
+ 				if (code->callbacks.onNativeWindowResized != NULL) {
+ 					code->callbacks.onNativeWindowResized((ANativeActivity *)code, code->nativeWindow);
+ 				}
++				code->lastWindowWidth = width;
++				code->lastWindowHeight = height;
+ 			}
+ 		}
+ 	}
+@@ -526,31 +521,27 @@ void Java_android_app_NativeActivity_onSurfaceChangedNative(JNIEnv *env, jobject
+ 
+ void Java_android_app_NativeActivity_onSurfaceRedrawNeededNative(JNIEnv *env, jobject clazz, jlong handle, jobject surface /*?*/)
+ {
+-	printf("STUB - onSurfaceRedrawNeeded_native\n");
+-	/*if (handle != 0) {
+-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
++	if (handle != 0) {
++		struct NativeCode *code = (struct NativeCode *)_PTR(handle);
+ 		if (code->nativeWindow != NULL && code->callbacks.onNativeWindowRedrawNeeded != NULL) {
+-			code->callbacks.onNativeWindowRedrawNeeded((ANativeActivity *)code, code->nativeWindow.get());
++			code->callbacks.onNativeWindowRedrawNeeded((ANativeActivity *)code, code->nativeWindow);
+ 		}
+-	}*/
++	}
+ }
+ 
+ void Java_android_app_NativeActivity_onSurfaceDestroyedNative(JNIEnv *env, jobject clazz, jlong handle)
+ {
+-	printf("STUB - onSurfaceDestroyed_native\n");
+-	/*if (handle != 0) {
+-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
++	if (handle != 0) {
++		struct NativeCode *code = (struct NativeCode *)_PTR(handle);
+ 		if (code->nativeWindow != NULL && code->callbacks.onNativeWindowDestroyed != NULL) {
+-			code->callbacks.onNativeWindowDestroyed(code,
+-					code->nativeWindow.get());
++			code->callbacks.onNativeWindowDestroyed((ANativeActivity *)code, code->nativeWindow);
+ 		}
+-		code->setSurface(NULL);
+-	}*/
++		NativeCode_setSurface(code, NULL);
++	}
+ }
+ 
+ void Java_android_app_NativeActivity_onInputQueueCreatedNative(JNIEnv *env, jobject clazz, jlong handle, jlong queue)
+ {
+-	printf("STUB - onInputChannelCreated_native\n");
+ 	if (handle != 0) {
+ 		struct NativeCode *code = (struct NativeCode *)_PTR(handle);
+ 		if (code->callbacks.onInputQueueCreated != NULL) {
+@@ -561,29 +552,28 @@ void Java_android_app_NativeActivity_onInputQueueCreatedNative(JNIEnv *env, jobj
+ 
+ void Java_android_app_NativeActivity_onInputQueueDestroyedNative(JNIEnv *env, jobject clazz, jlong handle, jlong queuePtr)
+ {
+-	printf("STUB - onInputChannelDestroyed_native\n");
+-	/*if (handle != 0) {
+-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
++	if (handle != 0) {
++		struct NativeCode *code = (struct NativeCode *)_PTR(handle);
+ 		if (code->callbacks.onInputQueueDestroyed != NULL) {
+-			AInputQueue* queue = reinterpret_cast<AInputQueue*>(queuePtr);
+-			code->callbacks.onInputQueueDestroyed((ANativeActivity *)code, queue);
++			code->callbacks.onInputQueueDestroyed((ANativeActivity *)code, (AInputQueue *)_PTR(queuePtr));
+ 		}
+-	}*/
++	}
+ }
+ 
+ void Java_android_app_NativeActivity_onContentRectChangedNative(JNIEnv *env, jobject clazz, jlong handle,
+                                                                 jint x, jint y, jint w, jint h)
+ {
+-	printf("STUB - onContentRectChanged_native\n");
+-	/*if (handle != 0) {
+-		struct NativeCode* code = (struct NativeCode*)_PTR(handle);
++	if (handle != 0) {
++		struct NativeCode *code = (struct NativeCode *)_PTR(handle);
+ 		if (code->callbacks.onContentRectChanged != NULL) {
+-			ARect rect;
++			struct {
++				int32_t left, top, right, bottom;
++			} rect; // ARect
+ 			rect.left = x;
+ 			rect.top = y;
+-			rect.right = x+w;
+-			rect.bottom = y+h;
+-			code->callbacks.onContentRectChanged((ANativeActivity *)code, &rect);
++			rect.right = x + w;
++			rect.bottom = y + h;
++			code->callbacks.onContentRectChanged((ANativeActivity *)code, (const void *)&rect);
+ 		}
+-	}*/
++	}
+ }
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index 8991cef..93ff3ee 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -440,7 +440,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1rotate(JNIEnv *env, jc
+ 	if (!isfinite(angle)) // GSK asserts on it
+ 		return;
+ 	GtkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+-	gtk_snapshot_rotate(snapshot, angle);
++	gtk_snapshot_rotate(snapshot, atl_angle(angle));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1save(JNIEnv *env, jclass this_class, jlong snapshot_ptr)
+@@ -463,7 +463,7 @@ static void draw_line(GdkSnapshot *snapshot, struct AndroidPaint *paint, jfloat
+ 	gtk_snapshot_save(snapshot);
+ 	gtk_snapshot_translate(snapshot, &GRAPHENE_POINT_INIT(x0, y0));
+ 	float rotation = atan2(y1 - y0, x1 - x0);
+-	gtk_snapshot_rotate(snapshot, rotation * 180 / M_PI);
++	gtk_snapshot_rotate(snapshot, atl_angle(rotation * 180 / M_PI));
+ 	float length = sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+ 	float stroke_width = gsk_stroke_get_line_width(paint->gsk_stroke);
+ 	gtk_snapshot_append_color(snapshot, &paint->color, &GRAPHENE_RECT_INIT(0, -stroke_width / 2, length, stroke_width));
+diff --git a/src/api-impl-jni/graphics/android_view_RenderNode.c b/src/api-impl-jni/graphics/android_view_RenderNode.c
+index 6da435c..d818c4c 100644
+--- a/src/api-impl-jni/graphics/android_view_RenderNode.c
++++ b/src/api-impl-jni/graphics/android_view_RenderNode.c
+@@ -2,6 +2,7 @@
+ #include <gtk/gtk.h>
+ 
+ #include "../defines.h"
++#include "../util.h"
+ #include "../widgets/WrapperWidget.h"
+ 
+ #include "../generated_headers/android_view_RenderNode.h"
+@@ -146,7 +147,7 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeTransform(JNIEnv *env
+ 	GskRenderNode *transformed_node;
+ 	/* hwui: translate, preRotate and preScale around the pivot; GSK applies the last operation first */
+ 	transform = gsk_transform_translate(transform, &GRAPHENE_POINT_INIT(translate_x + pivot_x, translate_y + pivot_y));
+-	transform = gsk_transform_rotate(transform, rotate);
++	transform = gsk_transform_rotate(transform, atl_angle(rotate));
+ 	transform = gsk_transform_scale(transform, scale_x, scale_y);
+ 	transform = gsk_transform_translate(transform, &GRAPHENE_POINT_INIT(-pivot_x, -pivot_y));
+ 	if (transform) {
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 8f46dc5..c587e68 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -815,7 +815,7 @@ void atl_snapshot_concat_matrix(GtkSnapshot *snapshot, const graphene_matrix_t *
+ 		if (sx && sy) {
+ 			double shear = (xx * xy + yx * yy) / sx;
+ 			GskTransform *transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(x0, y0));
+-			transform = gsk_transform_rotate(transform, atan2(yx, xx) * 180 / G_PI);
++			transform = gsk_transform_rotate(transform, atl_angle(atan2(yx, xx) * 180 / G_PI));
+ 			transform = gsk_transform_skew(transform, atan(shear / sy) * 180 / G_PI, 0);
+ 			transform = gsk_transform_scale(transform, sx, sy);
+ 			gtk_snapshot_transform(snapshot, transform);
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 133c780..c5d3ec7 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -1,6 +1,7 @@
+ #ifndef _UTILS_H_
+ #define _UTILS_H_
+ 
++#include <math.h>
+ #include <gtk/gtk.h>
+ 
+ #include <jni.h>
+@@ -84,6 +85,16 @@ void atl_display_info_init(GtkWidget *window);
+ PangoContext *atl_pango_context_hinted(void);
+ gboolean atl_pango_layout_placeholder(PangoLayout *layout, guint index, float place[4]);
+ gboolean atl_compute_point_in_window(GtkWidget *widget, const graphene_point_t *point_in, graphene_point_t *point_out);
++/* the angle in degrees within [0, 360): GSK adds 360 to a negative one, and aborts when a tiny one (-0.000001) becomes
++ * 360 by rounding */
++static inline float atl_angle(float degrees)
++{
++	degrees = fmodf(degrees, 360);
++	if (degrees < 0)
++		degrees += 360;
++	return degrees >= 0 && degrees < 360 ? degrees : 0; /* also for NaN */
++}
++
+ void atl_snapshot_concat_matrix(GtkSnapshot *snapshot, const graphene_matrix_t *matrix);
+ 
+ typedef void (*AtlFadeDone)(GtkWidget *widget);
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 4945b86..d3d9b48 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1228,7 +1228,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
+ 		if (_GET_BOOL_FIELD(wrapper->jobj, "pivotExplicit"))
+ 			pivot = GRAPHENE_POINT_INIT(_GET_FLOAT_FIELD(wrapper->jobj, "pivotX"), _GET_FLOAT_FIELD(wrapper->jobj, "pivotY"));
+ 		transform = gsk_transform_translate(transform, &pivot);
+-		transform = gsk_transform_rotate(transform, _GET_FLOAT_FIELD(wrapper->jobj, "rotation"));
++		transform = gsk_transform_rotate(transform, atl_angle(_GET_FLOAT_FIELD(wrapper->jobj, "rotation")));
+ 		transform = gsk_transform_scale(transform, _GET_FLOAT_FIELD(wrapper->jobj, "scaleX"), _GET_FLOAT_FIELD(wrapper->jobj, "scaleY"));
+ 		transform = gsk_transform_translate(transform, &GRAPHENE_POINT_INIT(-pivot.x, -pivot.y));
+ 	}
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 8962f05..681e088 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -496,7 +496,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 		_SET_INT_FIELD(wrapper->canvas, "width", wrapper->real_width);
+ 		_SET_INT_FIELD(wrapper->canvas, "height", wrapper->real_height);
+ 		_SET_BOOL_FIELD(wrapper->canvas, "drew_render_node", FALSE);
+-		J__View__draw(env, wrapper->jobj, wrapper->canvas);
++		J__View__drawWithLayer(env, wrapper->jobj, wrapper->canvas);
+ 		if ((*env)->ExceptionCheck(env)) {
+ 			(*env)->ExceptionDescribe(env);
+ 			(*env)->ExceptionClear(env);
+diff --git a/src/api-impl/android/app/ActivityOptions.java b/src/api-impl/android/app/ActivityOptions.java
+index 7fb7135..8fe6e58 100644
+--- a/src/api-impl/android/app/ActivityOptions.java
++++ b/src/api-impl/android/app/ActivityOptions.java
+@@ -268,4 +268,16 @@ public class ActivityOptions {
+ 	public static ActivityOptions makeLaunchIntoPip(PictureInPictureParams pictureInPictureParams) {
+ 		return new ActivityOptions();
+ 	}
++
++	private boolean mLockTaskMode;
++
++	/* kiosk mode, which ATL does not have (ActivityManager.getLockTaskModeState()) */
++	public ActivityOptions setLockTaskEnabled(boolean lockTaskMode) {
++		mLockTaskMode = lockTaskMode;
++		return this;
++	}
++
++	public boolean getLockTaskMode() {
++		return mLockTaskMode;
++	}
+ }
+diff --git a/src/api-impl/android/app/NativeActivity.java b/src/api-impl/android/app/NativeActivity.java
+index 54980cb..aef8ffe 100644
+--- a/src/api-impl/android/app/NativeActivity.java
++++ b/src/api-impl/android/app/NativeActivity.java
+@@ -316,7 +316,7 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback,
+ 	}
+ 
+ 	public void onGlobalLayout() {
+-		/*mNativeContentView.getLocationInWindow(mLocation);
++		mNativeContentView.getLocationInWindow(mLocation);
+ 		int w = mNativeContentView.getWidth();
+ 		int h = mNativeContentView.getHeight();
+ 		if (mLocation[0] != mLastContentX || mLocation[1] != mLastContentY
+@@ -329,7 +329,7 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback,
+ 				onContentRectChangedNative(mNativeHandle, mLastContentX,
+ 						mLastContentY, mLastContentWidth, mLastContentHeight);
+ 			}
+-		}*/
++		}
+ 	}
+ 
+ 	void setWindowFlags(int flags, int mask) {
+diff --git a/src/api-impl/android/app/Notification.java b/src/api-impl/android/app/Notification.java
+index 3873011..ad27e48 100644
+--- a/src/api-impl/android/app/Notification.java
++++ b/src/api-impl/android/app/Notification.java
+@@ -612,12 +612,13 @@ public class Notification implements Parcelable {
+ 			return notification.headsUpContentView;
+ 		}
+ 
+-		private void setFlag(int mask, boolean value) {
++		public Builder setFlag(int mask, boolean value) {
+ 			if (value) {
+ 				notification.flags |= mask;
+ 			} else {
+ 				notification.flags &= ~mask;
+ 			}
++			return this;
+ 		}
+ 
+ 		public Builder setWhen(long when) {
+diff --git a/src/api-impl/android/app/usage/UsageStatsManager.java b/src/api-impl/android/app/usage/UsageStatsManager.java
+index 62edc39..d0ec9f9 100644
+--- a/src/api-impl/android/app/usage/UsageStatsManager.java
++++ b/src/api-impl/android/app/usage/UsageStatsManager.java
+@@ -94,4 +94,15 @@ public class UsageStatsManager {
+ 	public boolean isAppInactive(String packageName) {
+ 		return false;
+ 	}
++
++	/* AOSP: one entry per package */
++	public java.util.Map<String, UsageStats> queryAndAggregateUsageStats(long beginTime, long endTime) {
++		java.util.Map<String, UsageStats> aggregated = new android.util.ArrayMap<>();
++		List<UsageStats> stats = queryUsageStats(INTERVAL_BEST, beginTime, endTime);
++		if (stats != null) {
++			for (UsageStats stat : stats)
++				aggregated.putIfAbsent(stat.getPackageName(), stat);
++		}
++		return aggregated;
++	}
+ }
+diff --git a/src/api-impl/android/appwidget/AppWidgetHostView.java b/src/api-impl/android/appwidget/AppWidgetHostView.java
+index f5d4d8f..d3f49b4 100644
+--- a/src/api-impl/android/appwidget/AppWidgetHostView.java
++++ b/src/api-impl/android/appwidget/AppWidgetHostView.java
+@@ -92,4 +92,13 @@ public class AppWidgetHostView extends FrameLayout {
+ 	public void setExecutor(java.util.concurrent.Executor executor) {}
+ 
+ 	public void setOnLightBackground(boolean onLightBackground) {}
++
++	/* AOSP: default_app_widget_padding_*, 8 dp each since API 31's values */
++	public static android.graphics.Rect getDefaultPaddingForWidget(Context context, android.content.ComponentName component, android.graphics.Rect padding) {
++		int size = Math.round(8 * context.getResources().getDisplayMetrics().density);
++		if (padding == null)
++			return new android.graphics.Rect(size, size, size, size);
++		padding.set(size, size, size, size);
++		return padding;
++	}
+ }
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index 58a671e..b849351 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -331,6 +331,9 @@ public final class ATLLoadedApp {
+ 		parseSplitApks(packageParser, pkg, mainApk, classLoader, outError);
+ 		if (primary) {
+ 			android.os.Process.setUidFor(pkg.applicationInfo);
++			/* AOSP LoadedApk.initializeJavaContextClassLoader(): ServiceLoader and the XML factories find the
++			 * app's own implementations through it; new threads inherit it */
++			Thread.currentThread().setContextClassLoader(classLoader);
+ 			primary_loading_pkg = pkg;
+ 		} else {
+ 			pkg.applicationInfo.uid = android.os.Process.myUid(); // all packages of the process, see PackageManager.getPackagesForUid()
+diff --git a/src/api-impl/android/atl/ATLMediaContentProvider.java b/src/api-impl/android/atl/ATLMediaContentProvider.java
+index c6de334..43ddbe6 100644
+--- a/src/api-impl/android/atl/ATLMediaContentProvider.java
++++ b/src/api-impl/android/atl/ATLMediaContentProvider.java
+@@ -968,6 +968,51 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 		}
+ 	}
+ 
++	/* AOSP MediaProvider: a picture of videos and audio files for ContentResolver.loadThumbnail(). Kept in the app's
++	 * cache folder until the file changes. Images are opened as they are; loadThumbnail() makes them smaller */
++	@Override
++	public android.content.res.AssetFileDescriptor openTypedAssetFile(Uri uri, String mimeTypeFilter, Bundle opts, CancellationSignal signal) throws FileNotFoundException {
++		final int match = MATCHER.match(uri);
++		final boolean wantsThumbnail = opts != null && opts.containsKey(ContentResolver.EXTRA_SIZE) && mimeTypeFilter != null && mimeTypeFilter.startsWith("image/");
++		if (!wantsThumbnail || (match != VIDEO_MEDIA_ID && match != AUDIO_MEDIA_ID && match != DOWNLOADS_ID && match != FILES_ID))
++			return super.openTypedAssetFile(uri, mimeTypeFilter, opts, signal);
++		final String type = getType(uri);
++		final boolean video = type != null && type.startsWith("video/");
++		if (!video && (type == null || !type.startsWith("audio/")))
++			return super.openTypedAssetFile(uri, mimeTypeFilter, opts, signal);
++		File file;
++		long id;
++		try (Cursor c = queryItem(uri, new String[] {"_data", "_id"})) {
++			if (c == null)
++				throw new FileNotFoundException("No item at " + uri);
++			file = new File(c.getString(0));
++			id = c.getLong(1);
++		}
++		final android.graphics.Point point = opts.getParcelable(ContentResolver.EXTRA_SIZE);
++		final android.util.Size size = new android.util.Size(point.x, point.y);
++		final File dir = new File(getContext().getCacheDir(), "atl_thumbnails");
++		final File thumbnail = new File(dir, id + "-" + file.lastModified() + "-" + file.length() + "-" + size + ".jpg");
++		try {
++			if (!thumbnail.exists()) {
++				android.graphics.Bitmap bitmap = video ? android.media.ThumbnailUtils.createVideoThumbnail(file, size, signal)
++				                                       : android.media.ThumbnailUtils.createAudioThumbnail(file, size, signal);
++				dir.mkdirs();
++				File part = File.createTempFile("part", null, dir);
++				try (FileOutputStream out = new FileOutputStream(part)) {
++					bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out);
++				}
++				if (!part.renameTo(thumbnail))
++					throw new IOException("Cannot store " + thumbnail);
++			}
++			ParcelFileDescriptor fd = ParcelFileDescriptor.open(thumbnail, ParcelFileDescriptor.MODE_READ_ONLY);
++			return new android.content.res.AssetFileDescriptor(fd, 0, android.content.res.AssetFileDescriptor.UNKNOWN_LENGTH);
++		} catch (IOException e) {
++			FileNotFoundException notFound = new FileNotFoundException(e.toString());
++			notFound.initCause(e);
++			throw notFound;
++		}
++	}
++
+ 	private static Handler handler;
+ 
+ 	private static synchronized Handler getHandler() {
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index 95ceee0..ae13545 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -201,6 +201,9 @@ public class GskCanvas extends DisplayListCanvas {
+ 		}
+ 	}
+ 
++	/* set when a Porter-Duff mode was left out for want of a layer, see View.drawWithLayer() */
++	public boolean blend_without_layer;
++
+ 	/* AOSP Paint.setXfermode(): the Porter-Duff mode combines the drawing with what the layer holds, and like
+ 	 * Skia only where the drawing covers (for a bitmap its destination rectangle). GSK composite node: mask =
+ 	 * the coverage, drawn opaque, child = the drawing. Only inside saveLayer() or a bitmap; elsewhere the GSK
+@@ -208,6 +211,8 @@ public class GskCanvas extends DisplayListCanvas {
+ 	 * The separable blend modes (MULTIPLY, SCREEN, ...) stay SRC_OVER as well. */
+ 	protected boolean drawComposited(Paint paint, Drawing coverage, Drawing drawing) {
+ 		int op;
++		if (!compositing && layers == 0 && !offscreen && compositeOp(paint) >= 0)
++			blend_without_layer = true;
+ 		if (compositing || (layers == 0 && !offscreen) || (op = compositeOp(paint)) < 0 || !native_pushComposite(snapshot, op))
+ 			return drawBlurred(paint, coverage);
+ 		Paint coverage_paint = new Paint(paint);
+diff --git a/src/api-impl/android/content/pm/PackageInfo.java b/src/api-impl/android/content/pm/PackageInfo.java
+index ebc5488..c41ecf9 100644
+--- a/src/api-impl/android/content/pm/PackageInfo.java
++++ b/src/api-impl/android/content/pm/PackageInfo.java
+@@ -271,8 +271,15 @@ public class PackageInfo implements Parcelable {
+ 		return 0;
+ 	}
+ 
++	public int versionCodeMajor;
++
++	public void setLongVersionCode(long longVersionCode) {
++		versionCodeMajor = (int)(longVersionCode >> 32);
++		versionCode = (int)longVersionCode;
++	}
++
+ 	public long getLongVersionCode() {
+-		return versionCode;
++		return (long)versionCodeMajor << 32 | versionCode & 0xffffffffL;
+ 	}
+ 
+ 	public SigningInfo signingInfo = new SigningInfo();
+diff --git a/src/api-impl/android/inputmethodservice/InputMethodService.java b/src/api-impl/android/inputmethodservice/InputMethodService.java
+index 4290da2..1a3659d 100644
+--- a/src/api-impl/android/inputmethodservice/InputMethodService.java
++++ b/src/api-impl/android/inputmethodservice/InputMethodService.java
+@@ -374,4 +374,41 @@ public class InputMethodService extends AbstractInputMethodService {
+ 
+ 	public class InputMethodImpl extends AbstractInputMethodImpl {
+ 	}
++
++	/* the extracted text of the full screen mode, which ATL does not have (onEvaluateFullscreenMode()) */
++	public void setExtractViewShown(boolean shown) {}
++
++	public boolean isExtractViewShown() {
++		return false;
++	}
++
++	public void onUpdateExtractingVisibility(EditorInfo ei) {}
++
++	public void onUpdateExtractingViews(EditorInfo ei) {}
++
++	private int mBackDisposition = BACK_DISPOSITION_DEFAULT;
++
++	public void setBackDisposition(int disposition) {
++		mBackDisposition = disposition;
++	}
++
++	public int getBackDisposition() {
++		return mBackDisposition;
++	}
++
++	public void onViewClicked(boolean focusChanged) {}
++
++	public void onUpdateEditorToolType(int toolType) {}
++
++	public final void requestShowSelf(int flags) {
++		showWindow(true);
++	}
++
++	public void sendDownUpKeyEvents(int keyEventCode) {
++		InputConnection ic = getCurrentInputConnection();
++		if (ic == null)
++			return;
++		ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, keyEventCode));
++		ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, keyEventCode));
++	}
+ }
+diff --git a/src/api-impl/android/os/storage/StorageVolume.java b/src/api-impl/android/os/storage/StorageVolume.java
+index f651351..bdce1a9 100644
+--- a/src/api-impl/android/os/storage/StorageVolume.java
++++ b/src/api-impl/android/os/storage/StorageVolume.java
+@@ -179,6 +179,11 @@ public class StorageVolume implements android.os.Parcelable {
+ 	}
+ 
+ 	/* AOSP createOpenDocumentTreeIntent() */
++	/* AOSP since API 29 (ActivityManager then answers RESULT_CANCELED): null, "not available for this volume" */
++	public Intent createAccessIntent(String directoryName) {
++		return null;
++	}
++
+ 	public Intent createOpenDocumentTreeIntent() {
+ 		final String rootId = isEmulated() ? DocumentsContract.EXTERNAL_STORAGE_PRIMARY_EMULATED_ROOT_ID : mFsUuid;
+ 		final Uri rootUri = DocumentsContract.buildRootUri(DocumentsContract.EXTERNAL_STORAGE_PROVIDER_AUTHORITY, rootId);
+diff --git a/src/api-impl/android/provider/MediaStore.java b/src/api-impl/android/provider/MediaStore.java
+index 10ae374..8420688 100644
+--- a/src/api-impl/android/provider/MediaStore.java
++++ b/src/api-impl/android/provider/MediaStore.java
+@@ -434,11 +434,16 @@ public class MediaStore {
+ 			public static final int FULL_SCREEN_KIND = ThumbnailConstants.FULL_SCREEN_KIND;
+ 			public static final int MICRO_KIND = ThumbnailConstants.MICRO_KIND;
+ 
+-			public static Bitmap getThumbnail(ContentResolver contentResolver, long videoId, int kind, BitmapFactory.Options options) throws IOException {
+-				Uri uri = Media.EXTERNAL_CONTENT_URI.buildUpon().appendPath(String.valueOf(videoId)).build();
+-				try (ParcelFileDescriptor fd = contentResolver.openFileDescriptor(uri, "r")) {
+-					return BitmapFactory.decodeFileDescriptor(fd.getFileDescriptor(), null, options);
+-				}
++			/* AOSP MediaStore.Video.Thumbnails.getThumbnail: both forms go to InternalThumbnails.getThumbnail */
++			@Deprecated
++			public static Bitmap getThumbnail(ContentResolver cr, long origId, int kind, BitmapFactory.Options options) {
++				Uri uri = ContentUris.withAppendedId(Media.EXTERNAL_CONTENT_URI, origId);
++				return InternalThumbnails.getThumbnail(cr, uri, kind, options);
++			}
++
++			@Deprecated
++			public static Bitmap getThumbnail(ContentResolver cr, long origId, long groupId, int kind, BitmapFactory.Options options) {
++				return getThumbnail(cr, origId, kind, options);
+ 			}
+ 		}
+ 	}
+diff --git a/src/api-impl/android/provider/Settings.java b/src/api-impl/android/provider/Settings.java
+index 28c7d9a..8dd72f5 100644
+--- a/src/api-impl/android/provider/Settings.java
++++ b/src/api-impl/android/provider/Settings.java
+@@ -238,6 +238,14 @@ public class Settings {
+ 			return putString(cr, key, Integer.toString(value));
+ 		}
+ 
++		public static boolean putLong(ContentResolver cr, String key, long value) {
++			return putString(cr, key, Long.toString(value));
++		}
++
++		public static boolean putFloat(ContentResolver cr, String key, float value) {
++			return putString(cr, key, Float.toString(value));
++		}
++
+ 		public static boolean putString(ContentResolver cr, String key, String value) {
+ 			throw new SecurityException("Permission denial: writing to settings requires " + "android.permission.WRITE_SECURE_SETTINGS");
+ 		}
+@@ -438,6 +446,14 @@ public class Settings {
+ 			return putString(cr, key, Integer.toString(value));
+ 		}
+ 
++		public static boolean putLong(ContentResolver cr, String key, long value) {
++			return putString(cr, key, Long.toString(value));
++		}
++
++		public static boolean putFloat(ContentResolver cr, String key, float value) {
++			return putString(cr, key, Float.toString(value));
++		}
++
+ 		public static boolean putString(ContentResolver cr, String key, String value) {
+ 			throw new SecurityException("Permission denial: writing to settings requires " + "android.permission.WRITE_SETTINGS");
+ 		}
+@@ -594,6 +610,14 @@ public class Settings {
+ 			return putString(cr, key, Integer.toString(value));
+ 		}
+ 
++		public static boolean putLong(ContentResolver cr, String key, long value) {
++			return putString(cr, key, Long.toString(value));
++		}
++
++		public static boolean putFloat(ContentResolver cr, String key, float value) {
++			return putString(cr, key, Float.toString(value));
++		}
++
+ 		public static boolean putString(ContentResolver cr, String key, String value) {
+ 			throw new SecurityException("Permission denial: writing to settings requires " + "android.permission.WRITE_SECURE_SETTINGS");
+ 		}
+diff --git a/src/api-impl/android/telecom/TelecomManager.java b/src/api-impl/android/telecom/TelecomManager.java
+index 6aa3b34..48e7583 100644
+--- a/src/api-impl/android/telecom/TelecomManager.java
++++ b/src/api-impl/android/telecom/TelecomManager.java
+@@ -162,4 +162,31 @@ public class TelecomManager {
+ 	public boolean isInManagedCall() {
+ 		return false;
+ 	}
++
++	/* as above, without a telecom service */
++	public boolean handleMmi(String dialString) {
++		return false;
++	}
++
++	public boolean handleMmi(String dialString, PhoneAccountHandle accountHandle) {
++		return false;
++	}
++
++	public android.content.Intent createManageBlockedNumbersIntent() {
++		return null;
++	}
++
++	public String getVoiceMailNumber(PhoneAccountHandle accountHandle) {
++		return null;
++	}
++
++	public String getLine1Number(PhoneAccountHandle accountHandle) {
++		return null;
++	}
++
++	public boolean isVoiceMailNumber(PhoneAccountHandle accountHandle, String number) {
++		return false;
++	}
++
++	public void silenceRinger() {}
+ }
+diff --git a/src/api-impl/android/text/format/Time.java b/src/api-impl/android/text/format/Time.java
+index dc2a3aa..cdaaf4c 100644
+--- a/src/api-impl/android/text/format/Time.java
++++ b/src/api-impl/android/text/format/Time.java
+@@ -547,4 +547,17 @@ public class Time {
+ 		default: return "%" + f;
+ 		}
+ 	}
++
++	/* AOSP */
++	public long setJulianDay(int julianDay) {
++		long millis = (julianDay - EPOCH_JULIAN_DAY) * DateUtils.DAY_IN_MILLIS;
++		set(millis);
++		int approximateDay = getJulianDay(millis, gmtoff);
++		int diff = julianDay - approximateDay;
++		monthDay += diff;
++		hour = 0;
++		minute = 0;
++		second = 0;
++		return normalize(true);
++	}
+ }
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index 12ac2aa..fe5904b 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -46,6 +46,11 @@ public class SurfaceView extends View {
+ 		for (SurfaceHolder.Callback c : getSurfaceCallbacks()) {
+ 			c.surfaceChanged(mSurfaceHolder, mRequestedFormat, width, height);
+ 		}
++		/* AOSP: a new or resized surface has nothing drawn on it yet */
++		for (SurfaceHolder.Callback c : getSurfaceCallbacks()) {
++			if (c instanceof SurfaceHolder.Callback2)
++				((SurfaceHolder.Callback2)c).surfaceRedrawNeededAsync(mSurfaceHolder, () -> {});
++		}
+ 	}
+ 
+ 	/* AOSP: a copy, a callback may add or remove callbacks (SurfaceHolder.removeCallback() in surfaceDestroyed()) */
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 73b0829..d351219 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -5452,6 +5452,28 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	public void setVerticalScrollbarThumbDrawable(Drawable drawable) {
+ 		mVerticalScrollbarThumbDrawable = drawable;
+ 	}
++	private Drawable mVerticalScrollbarTrackDrawable, mHorizontalScrollbarThumbDrawable, mHorizontalScrollbarTrackDrawable;
++	public void setVerticalScrollbarTrackDrawable(Drawable drawable) {
++		mVerticalScrollbarTrackDrawable = drawable;
++	}
++	public Drawable getVerticalScrollbarTrackDrawable() {
++		return mVerticalScrollbarTrackDrawable;
++	}
++	public void setHorizontalScrollbarThumbDrawable(Drawable drawable) {
++		mHorizontalScrollbarThumbDrawable = drawable;
++	}
++	public Drawable getHorizontalScrollbarThumbDrawable() {
++		return mHorizontalScrollbarThumbDrawable;
++	}
++	public void setHorizontalScrollbarTrackDrawable(Drawable drawable) {
++		mHorizontalScrollbarTrackDrawable = drawable;
++	}
++	/* AOSP: for views that offer extra data for a key of AccessibilityNodeInfo.getAvailableExtraData() */
++	public void addExtraDataToAccessibilityNodeInfo(android.view.accessibility.AccessibilityNodeInfo info, String extraDataKey,
++	                                                android.os.Bundle arguments) {}
++	public Drawable getHorizontalScrollbarTrackDrawable() {
++		return mHorizontalScrollbarTrackDrawable;
++	}
+ 	public Drawable getVerticalScrollbarThumbDrawable() {
+ 		return mVerticalScrollbarThumbDrawable;
+ 	}
+@@ -7652,19 +7674,58 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	private int mLayerType;
+ 	private Paint mLayerPaint;
+ 
+-	/* AOSP View.setLayerType(): the hardware layer of the view; a GTK widget renders into its own surface
+-	 * already, the type and the paint are kept and returned */
++	/* AOSP View.setLayerType(): the view is drawn into a layer of its own, and that with the paint. The layer is made
++	 * only where it shows, see drawWithLayer() */
+ 	public void setLayerType(int layerType, Paint paint) {
+ 		if (layerType < 0 || layerType > 2) {
+ 			throw new IllegalArgumentException("Layer type can only be one of: LAYER_TYPE_NONE, "
+ 							   + "LAYER_TYPE_SOFTWARE or LAYER_TYPE_HARDWARE");
+ 		}
++		boolean changed = mLayerType != layerType || mLayerPaint != paint;
+ 		mLayerType = layerType;
+ 		mLayerPaint = paint;
++		if (changed && (paint != null || mLayerBlends))
++			layerChanged();
+ 	}
+ 
+ 	public void setLayerPaint(Paint paint) {
+ 		mLayerPaint = paint;
++		if (mLayerType != LAYER_TYPE_NONE)
++			layerChanged();
++	}
++
++	private void layerChanged() {
++		if (widget != 0 && layerPaintShows())
++			gtk(() -> native_drawThroughJava(widget));
++		invalidate();
++	}
++
++	private boolean layerPaintShows() {
++		return mLayerType != LAYER_TYPE_NONE && mLayerPaint != null && (mLayerPaint.getColorFilter() != null || mLayerPaint.getAlpha() != 255);
++	}
++
++	/* the view drew with a Porter-Duff mode while it had a layer: it combines with what the view drew before (masks,
++	 * erasers), so the drawing needs a real layer */
++	private boolean mLayerBlends;
++
++	@Export
++	void drawWithLayer(Canvas canvas) {
++		android.atl.GskCanvas gsk = (android.atl.GskCanvas)canvas;
++		if (mLayerType != LAYER_TYPE_NONE && (mLayerBlends || layerPaintShows())) {
++			int count = canvas.saveLayer(0, 0, getWidth(), getHeight(), mLayerPaint);
++			try {
++				draw(canvas);
++			} finally {
++				canvas.restoreToCount(count);
++			}
++			return;
++		}
++		gsk.blend_without_layer = false;
++		draw(canvas);
++		if (gsk.blend_without_layer && mLayerType != LAYER_TYPE_NONE) {
++			mLayerBlends = true; // from the next frame on
++			post(this::invalidate);
++		}
+ 	}
+ 
+ 	public int getLayerType() {
+diff --git a/src/api-impl/android/view/inputmethod/InputMethodManager.java b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+index 8a0e348..9d5e92e 100644
+--- a/src/api-impl/android/view/inputmethod/InputMethodManager.java
++++ b/src/api-impl/android/view/inputmethod/InputMethodManager.java
+@@ -274,4 +274,15 @@ public class InputMethodManager {
+ 	public void invalidateInput(View view) {
+ 		restartInput(view);
+ 	}
++
++	/* an input method cannot start another one, as setInputMethodAndSubtype() */
++	public void setInputMethod(IBinder token, String id) {}
++
++	public void showSoftInputFromInputMethod(IBinder token, int flags) {
++		toggleSoftInputFromWindow(token, SHOW_FORCED, 0);
++	}
++
++	public void hideSoftInputFromInputMethod(IBinder token, int flags) {
++		hideSoftInputFromWindow(token, flags);
++	}
+ }
+diff --git a/src/api-impl/android/widget/Switch.java b/src/api-impl/android/widget/Switch.java
+index 4effda4..2a5c115 100644
+--- a/src/api-impl/android/widget/Switch.java
++++ b/src/api-impl/android/widget/Switch.java
+@@ -370,4 +370,23 @@ public class Switch extends CompoundButton {
+ 	public android.content.res.ColorStateList getTrackTintList() {
+ 		return mTrackTint;
+ 	}
++
++	/* AOSP draws the on and off texts on the thumb when set; ATL's switch draws none (AOSP's default) */
++	private boolean mShowText;
++
++	public void setShowText(boolean showText) {
++		mShowText = showText;
++	}
++
++	public boolean getShowText() {
++		return mShowText;
++	}
++
++	public void setThumbResource(int resId) {
++		setThumbDrawable(getContext().getDrawable(resId));
++	}
++
++	public void setTrackResource(int resId) {
++		setTrackDrawable(getContext().getDrawable(resId));
++	}
+ }
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 0e48ebe..c4c97d8 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -1003,7 +1003,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 	public void setLinkTextColor(ColorStateList colorStateList) {
+ 		linkTextColor = colorStateList;
+ 		if (mTransformed instanceof Spanned)
+-			setPangoMarkup((Spanned)mTransformed);
++			updateNativeText();
+ 	}
+ 
+ 	public final ColorStateList getLinkTextColors() {
+@@ -4158,4 +4158,9 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 	public boolean isOffsetMappingAvailable() {
+ 		return false;
+ 	}
++
++	public boolean isInputMethodTarget() {
++		android.view.inputmethod.InputMethodManager imm = getContext().getSystemService(android.view.inputmethod.InputMethodManager.class);
++		return imm != null && imm.isActive(this);
++	}
+ }

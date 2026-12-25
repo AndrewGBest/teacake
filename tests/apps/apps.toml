@@ -598,3 +598,27 @@ name = "Grocy"
 package = "xyz.zedler.patrick.grocy"
 kind = "network"
 steps = ["see Self-hosted", "tap 96 97", "gone Self-hosted"]
+
+[[app]]
+name = "Meditate"
+package = "io.github.janekbt.Meditate"
+kind = "tool"
+steps = ["see Presets", "tap 50 94", "gone Presets"]
+
+[[app]]
+name = "Exfilac"
+package = "com.io7m.exfilac.main"
+kind = "network"
+steps = ["see No buckets", "tap 86 96", "gone No buckets"]
+
+[[app]]
+name = "Breathly"
+package = "com.mmazzarolo.breathly"
+kind = "tool"
+steps = ["see Relax", "tap 50 87", "gone Relax"]
+
+[[app]]
+name = "Chord Reader 2"
+package = "org.hollowbamboo.chordreader2"
+kind = "tool"
+steps = ["see bluetooth page", "tap 69 67", "gone bluetooth page"]
