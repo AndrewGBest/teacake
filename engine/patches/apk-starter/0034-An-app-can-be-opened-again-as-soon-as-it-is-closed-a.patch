@@ -1,0 +1,133 @@
+From a10e916977440fff0c5d736850500acac01b8041 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 23:54:05 +0000
+Subject: [PATCH] An app can be opened again as soon as it is closed, also
+ while its code is compiled; an app that is updated, removed or loses its data
+ is closed
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/cli.py | 32 +++++++++++++++++++++++++++++---
+ tests/test_cli.py      | 17 +++++++++++++++++
+ 2 files changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index 5ae48ed..9d9097c 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -30,7 +30,9 @@ from .run import (read_build_info, run_atl)
+ 
+ VERSION = "0.9.7"
+ COMPILE_GRACE_S = 20.0      # how long the end of the app waits for the full compile that runs in the background
+-RUNNING_TRIES = 20          # seconds that a second start waits for the first one to show up
++RUNNING_TRIES = 80          # a second start waits this often for the first one to show up or to end,
++RUNNING_PAUSE_S = 0.25      # so long each time
++STOP_TRIES = 12             # an app that does not end by itself is left running after that
+ COMPILE_DELAY_S = 10.0      # after a start, so that a slow computer has the first seconds for the app itself
+ APP_ID = "io.github.Jimbambuli.ApkStarter"
+ # A test build's menu entries and windows are its own (profile), so they do not replace those of stable.
+@@ -310,6 +312,7 @@ def install_parts(paths: Paths, info: ApkInfo, parts: tuple[tuple[str, Path], ..
+     from . import portal
+     with package_lock(paths, info.package):
+         check_signer(paths, info)
++        _stop_running(paths, info.package)
+         install_app(paths, info, parts, installer)
+         with contextlib.suppress(OSError):          # the first start then needs not parse the APK (F182)
+             cached_apk_info(paths, paths.apk(info.package), lang, lambda p, _l: dataclasses.replace(info, path=p))
+@@ -428,6 +431,7 @@ def _delete_data(paths: Paths, pkg: str) -> None:
+ def clear_data(paths: Paths, pkg: str) -> None:
+     """Delete the app data; the app stays installed."""
+     with package_lock(paths, pkg):
++        _stop_running(paths, pkg)
+         _delete_data(paths, pkg)
+ 
+ 
+@@ -438,6 +442,7 @@ def remove_app(paths: Paths, pkg: str, purge: bool) -> list[str]:
+     with package_lock(paths, pkg):
+         if not paths.meta(pkg).exists() and not paths.apk(pkg).exists():
+             raise UsageError(_("not installed: {package}").format(package=pkg))
++        _stop_running(paths, pkg)
+         try:
+             if MENU_ENTRIES:
+                 portal.uninstall_launcher(pkg)
+@@ -663,13 +668,32 @@ def _show_running(paths: Paths, pkg: str, app_id: str, env: Mapping[str, str]) -
+                 return True
+         except OSError:
+             return True
+-        time.sleep(1)
++        time.sleep(RUNNING_PAUSE_S)
+         if lock := alarms.hold(str(_running_lock(paths, pkg))):
+             lock.close()
+             return False
+     return True
+ 
+ 
++def _stop_running(paths: Paths, pkg: str) -> None:
++    """An app that is updated, removed or loses its data does not run on, as on Android."""
++    lock = str(_running_lock(paths, pkg))
++    if not os.path.exists(lock):
++        return
++    app_id = f"{ENTRY_PREFIX}.{pkg}"
++    path = "/" + app_id.replace(".", "/").replace("-", "_")
++    for attempt in range(STOP_TRIES):
++        if free := alarms.hold(lock):
++            free.close()
++            return
++        if attempt % 4 == 0:                            # it may be starting: it takes its name late
++            with contextlib.suppress(OSError):
++                subprocess.run(["gdbus", "call", "--session", "--dest", app_id, "--object-path", path, "--timeout", "2",
++                                "--method", "org.freedesktop.Application.ActivateAction", "forceStop", "[]", "{}"],
++                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++        time.sleep(RUNNING_PAUSE_S)
++
++
+ def _running_lock(paths: Paths, pkg: str) -> Path:
+     return paths.lock(pkg).with_suffix(".running")
+ 
+@@ -721,7 +745,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+     else:
+         parts = []
+     app_id = f"{ENTRY_PREFIX}.{info.package}"
+-    running = alarms.hold(str(_running_lock(paths, info.package)))      # until this process ends
++    running = alarms.hold(str(_running_lock(paths, info.package)))      # until the app has ended
+     if running is None and args.alarm:
+         return 0                                    # the open app sees to its alarms itself
+     if running is None and not atl_args and level is None:      # (ATL hands a link over)
+@@ -784,6 +808,8 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+         _tell_crash(env, info.label, rc, ended.get("gpu_lost", False))
+         return rc
+     finally:
++        if running is not None:                     # the app can be opened again while this process still compiles
++            running.close()
+         if debug_dir is not None:                   # one archive, as soon as the app has ended
+             try:
+                 diag.pack(paths, debug_dir, full=level == "debug-full")
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 3b8a9f1..4906d93 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -843,6 +843,23 @@ def test_start_ends_soon_after_the_app_even_when_the_background_compile_is_still
+     assert time.monotonic() - began < 3
+ 
+ 
++def test_the_app_can_be_opened_again_while_the_background_compile_of_the_closed_one_is_still_running(box, monkeypatch):
++    import apk_starter.cli as cli
++    paths = apk_starter.paths.Paths.from_env(box.env)
++    free = []
++
++    def compile_later(*_args):
++        for _ in range(100):                        # the app itself has ended soon
++            if lock := cli.alarms.hold(str(cli._running_lock(paths, PKG))):
++                lock.close()
++                free.append(True)
++                return
++            time.sleep(0.05)
++    monkeypatch.setattr(cli, "_compile_later", compile_later)
++    assert main([str(box.apk)], env=box.env) == 0
++    assert free == [True]
++
++
+ def test_start_marks_its_app_as_first_while_it_prepares(box, monkeypatch):
+     """The app being started pauses every other compile from before the runtime check until its own code and
+     libraries are there; the background FULL compile afterwards is not part of that."""

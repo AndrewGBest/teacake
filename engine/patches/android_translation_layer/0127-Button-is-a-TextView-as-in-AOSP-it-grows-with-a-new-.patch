@@ -1,0 +1,378 @@
+From e36832f832fc5f843d8855fd8417920bf2be381e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 23:35:43 +0000
+Subject: [PATCH] Button is a TextView as in AOSP: it grows with a new text,
+ shows spans, and is no GtkButton any more
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_widget_Button.c           | 82 ++-----------------
+ .../widgets/android_widget_CompoundButton.c   |  8 --
+ .../widgets/android_widget_TextView.c         | 22 ++---
+ src/api-impl/android/widget/Button.java       | 76 +----------------
+ .../android/widget/CompoundButton.java        |  2 -
+ src/api-impl/android/widget/TextView.java     |  4 +-
+ .../css/default-stylesheet.css                | 12 +--
+ 7 files changed, 16 insertions(+), 190 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_widget_Button.c b/src/api-impl-jni/widgets/android_widget_Button.c
+index c855039..8e41db3 100644
+--- a/src/api-impl-jni/widgets/android_widget_Button.c
++++ b/src/api-impl-jni/widgets/android_widget_Button.c
+@@ -1,86 +1,14 @@
+ #include <gtk/gtk.h>
+ 
+ #include "../defines.h"
+-#include "../util.h"
+-
+-#include "WrapperWidget.h"
+ 
+ #include "../generated_headers/android_widget_Button.h"
++#include "../generated_headers/android_widget_TextView.h"
+ 
+-static GtkLabel *box_get_label(JNIEnv *env, GtkWidget *box)
+-{
+-	GtkWidget *label = gtk_widget_get_last_child(GTK_WIDGET(box));
+-	if (!GTK_IS_LABEL(label))
+-		label = gtk_widget_get_prev_sibling(label);
+-	return GTK_LABEL(label);
+-}
+-
++/* a TextView that screen readers announce as a button */
+ JNIEXPORT jlong JNICALL Java_android_widget_Button_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+-	const char *text = attribute_set_get_string(env, attrs, "text", NULL);
+-
+-	GtkWidget *wrapper = g_object_ref_sink(wrapper_widget_new());
+-	GtkWidget *button = gtk_button_new();
+-	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+-	gtk_button_set_child(GTK_BUTTON(button), box);
+-	GtkWidget *label = gtk_label_new(text);
+-	gtk_label_set_wrap(GTK_LABEL(label), TRUE); // like any TextView, up to maxWidth or the parent's width
+-	/* the text is centered in the space next to the compound drawable, as on Android */
+-	gtk_widget_set_hexpand(label, TRUE);
+-	gtk_box_append(GTK_BOX(box), label);
+-	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), button);
+-	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+-
+-	return _INTPTR(button);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_Button_native_1setText(JNIEnv *env, jobject this, jlong widget_ptr, jobject text)
+-{
+-	GtkButton *button = GTK_BUTTON(_PTR(widget_ptr));
+-
+-	const char *nativeText = ((*env)->GetStringUTFChars(env, text, NULL));
+-	atl_safe_gtk_label_set_text(box_get_label(env, gtk_button_get_child(button)), nativeText);
+-	((*env)->ReleaseStringUTFChars(env, text, nativeText));
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_Button_native_1setTextSize(JNIEnv *env, jobject this, jlong widget_ptr, jfloat size)
+-{
+-	GtkButton *button = GTK_BUTTON(_PTR(widget_ptr));
+-	GtkLabel *label = box_get_label(env, gtk_button_get_child(button));
+-	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
+-	PangoAttrList *attrs = old_attrs ? pango_attr_list_copy(old_attrs) : pango_attr_list_new();
+-
+-	pango_attr_list_change(attrs, pango_attr_size_new_absolute(size * PANGO_SCALE));
+-	gtk_label_set_attributes(label, attrs);
+-	pango_attr_list_unref(attrs);
+-}
+-
+-static void clicked_cb(GtkWidget *button, gpointer user_data)
+-{
+-	JNIEnv *env = get_jni_env();
+-	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(button));
+-
+-	J__InputTrace__userTouch(env, wrapper->jobj, 0);
+-	J__View__performClick(env, wrapper->jobj);
+-
+-	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
+-		(*env)->ExceptionClear(env);
+-	}
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_Button_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+-{
+-	GtkWidget *button = GTK_WIDGET(_PTR(widget_ptr));
+-	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(button));
+-	wrapper_widget_consume_touch_events(wrapper); // Android button consumes touch events
+-	g_signal_handlers_disconnect_matched(button, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, clicked_cb, NULL);
+-
+-	g_signal_connect(button, "clicked", G_CALLBACK(clicked_cb), NULL);
+-}
+-
+-JNIEXPORT jobject JNICALL Java_android_widget_Button_native_1getText(JNIEnv *env, jobject this)
+-{
+-	GtkButton *button = GTK_BUTTON(_PTR(_GET_LONG_FIELD(this, "widget")));
+-	return (*env)->NewStringUTF(env, gtk_label_get_text(box_get_label(env, gtk_button_get_child(button))));
++	jlong widget = Java_android_widget_TextView_native_1constructor(env, this, context, attrs);
++	g_object_set(GTK_WIDGET(_PTR(widget)), "accessible-role", GTK_ACCESSIBLE_ROLE_BUTTON, NULL);
++	return widget;
+ }
+diff --git a/src/api-impl-jni/widgets/android_widget_CompoundButton.c b/src/api-impl-jni/widgets/android_widget_CompoundButton.c
+index 67e9966..3d7b49e 100644
+--- a/src/api-impl-jni/widgets/android_widget_CompoundButton.c
++++ b/src/api-impl-jni/widgets/android_widget_CompoundButton.c
+@@ -1,17 +1,9 @@
+ #include <gtk/gtk.h>
+ 
+-#include "../generated_headers/android_view_View.h"
+ #include "../generated_headers/android_widget_CompoundButton.h"
+ #include "../generated_headers/android_widget_TextView.h"
+ 
+-/* a CompoundButton is a Button in Java, but has the label of a TextView here */
+-
+ JNIEXPORT jlong JNICALL Java_android_widget_CompoundButton_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	return Java_android_widget_TextView_native_1constructor(env, this, context, attrs);
+ }
+-
+-JNIEXPORT void JNICALL Java_android_widget_CompoundButton_nativeSetOnClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+-{
+-	Java_android_view_View_nativeSetOnClickListener(env, this, widget_ptr);
+-}
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 833e30c..cb88813 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -147,7 +147,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextSize(JNIEnv *
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setPaintFlags(JNIEnv *env, jobject this, jint flags)
+ {
+ 	GtkWidget *box = _PTR(_GET_LONG_FIELD(this, "widget"));
+-	if (!GTK_IS_BOX(box)) // EditText (GtkText) and Button have widgets of their own
++	if (!GTK_IS_BOX(box)) // EditText (GtkText) has a widget of its own
+ 		return;
+ 	GtkLabel *label = box_get_label(env, box);
+ 	if (!label)
+@@ -163,8 +163,6 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setPaintFlags(JNIEnv
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setWrap(JNIEnv *env, jobject this, jboolean wrap)
+ {
+ 	GtkWidget *box = _PTR(_GET_LONG_FIELD(this, "widget"));
+-	if (GTK_IS_BUTTON(box)) // the box of its label is in the GtkButton
+-		box = gtk_button_get_child(GTK_BUTTON(box));
+ 	if (!GTK_IS_BOX(box)) // EditText (GtkText) has a widget of its own
+ 		return;
+ 	GtkLabel *label = box_get_label(env, box);
+@@ -175,7 +173,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setWrap(JNIEnv *env,
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLines(JNIEnv *env, jobject this, jint lines, jint ellipsize_mode)
+ {
+ 	GtkWidget *widget = _PTR(_GET_LONG_FIELD(this, "widget"));
+-	GtkLabel *label = box_get_label(env, GTK_IS_BUTTON(widget) ? gtk_button_get_child(GTK_BUTTON(widget)) : widget);
++	GtkLabel *label = box_get_label(env, widget);
+ 	if (!label)
+ 		return;
+ 	gtk_label_set_lines(label, lines);
+@@ -185,8 +183,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLines(JNIEnv *env
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAlignment(JNIEnv *env, jobject this, jfloat xalign, jfloat yalign, jfloat start)
+ {
+ 	GtkWidget *widget = _PTR(_GET_LONG_FIELD(this, "widget"));
+-	/* a Button has the box of its label in a GtkButton */
+-	GtkLabel *label = box_get_label(env, GTK_IS_BUTTON(widget) ? gtk_button_get_child(GTK_BUTTON(widget)) : widget);
++	GtkLabel *label = box_get_label(env, widget);
+ 	if (!label)
+ 		return;
+ 	gtk_label_set_xalign(label, xalign);
+@@ -239,12 +236,11 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setFontPadding(JNIEn
+ 	g_object_set_data_full(G_OBJECT(label), "font_padding_style_provider", css_provider, g_object_unref);
+ }
+ 
+-/* the letter spacing of the label in pixels (TextView.setLetterSpacing() in ems times the text size); the label of a
+- * Button is the one in the GtkButton's box */
++/* the letter spacing of the label in pixels (TextView.setLetterSpacing() in ems times the text size) */
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLetterSpacing(JNIEnv *env, jobject this, jlong widget_ptr, jfloat spacing)
+ {
+ 	GtkWidget *widget = _PTR(widget_ptr);
+-	GtkLabel *label = box_get_label(env, GTK_IS_BUTTON(widget) ? gtk_button_get_child(GTK_BUTTON(widget)) : widget);
++	GtkLabel *label = box_get_label(env, widget);
+ 	if (!label)
+ 		return;
+ 	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
+@@ -362,8 +358,6 @@ JNIEXPORT jboolean JNICALL Java_android_widget_TextView_native_1getPlaceholderPo
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setCompoundDrawablePadding(JNIEnv *env, jobject this, jlong widget_ptr, jint pad)
+ {
+ 	GtkWidget *box = GTK_WIDGET(_PTR(widget_ptr));
+-	if (GTK_IS_BUTTON(box)) // a Button has the box of text and drawable in a GtkButton
+-		box = gtk_button_get_child(GTK_BUTTON(box));
+ 	if (GTK_IS_BOX(box))
+ 		gtk_box_set_spacing(GTK_BOX(box), pad);
+ }
+@@ -486,12 +480,10 @@ static void box_set_compound_drawable(GtkWidget *box, gboolean first, jobject dr
+ }
+ 
+ /* the box holds the label with at most one drawable before and one after it: left and right side by side,
+- * else top and bottom above each other (a Button has the box in a GtkButton) */
++ * else top and bottom above each other */
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setCompoundDrawables(JNIEnv *env, jobject this, jlong widget_ptr, jobject left, jobject top, jobject right, jobject bottom)
+ {
+ 	GtkWidget *box = GTK_WIDGET(_PTR(widget_ptr));
+-	if (GTK_IS_BUTTON(box))
+-		box = gtk_button_get_child(GTK_BUTTON(box));
+ 	gboolean horizontal = left || right;
+ 	gtk_orientable_set_orientation(GTK_ORIENTABLE(box), horizontal ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL);
+ 	/* AOSP: the text has the space between the paddings of the drawables, the gravity places it there */
+@@ -506,7 +498,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setCompoundDrawables
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setSelectable(JNIEnv *env, jobject this, jlong widget_ptr, jboolean selectable)
+ {
+ 	GtkWidget *widget = _PTR(widget_ptr);
+-	GtkLabel *label = box_get_label(env, GTK_IS_BUTTON(widget) ? gtk_button_get_child(GTK_BUTTON(widget)) : widget);
++	GtkLabel *label = box_get_label(env, widget);
+ 	if (!label)
+ 		return;
+ 	gtk_label_set_selectable(label, selectable);
+diff --git a/src/api-impl/android/widget/Button.java b/src/api-impl/android/widget/Button.java
+index e3d2cce..d70a041 100644
+--- a/src/api-impl/android/widget/Button.java
++++ b/src/api-impl/android/widget/Button.java
+@@ -1,10 +1,9 @@
+ package android.widget;
+ 
+ import android.content.Context;
+-import android.content.res.TypedArray;
+ import android.util.AttributeSet;
+-import android.view.MotionEvent;
+ 
++/* as in AOSP a TextView with a style of its own: background, gravity, clickable and focusable come from the theme */
+ public class Button extends TextView {
+ 
+ 	public Button(Context context) {
+@@ -23,81 +22,8 @@ public class Button extends TextView {
+ 
+ 	public Button(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+ 		super(context, attrs, defStyleAttr, defStyleRes);
+-
+-		TypedArray a = context.obtainStyledAttributes(attrs, com.android.internal.R.styleable.TextView, defStyleAttr, defStyleRes);
+-		if (a.hasValue(com.android.internal.R.styleable.TextView_text)) {
+-			setText(a.getText(com.android.internal.R.styleable.TextView_text));
+-		}
+-
+-		a.recycle();
+-
+-		/* AOSP's Button draws only its background drawable and nothing without one (background="@null"): the
+-		 * GtkButton never draws a frame, shadow or focus ring of its own, nor its own background */
+-		gtk(() -> native_addClass(widget, "ATL-no-border"));
+-		if (getBackground() == null)
+-			gtk(() -> native_setBackgroundDrawable(widget, 0));
+-	}
+-
+-	/* CompoundButton has the label of a TextView in place of the GtkButton */
+-	private boolean hasGtkButton() {
+-		return !(this instanceof CompoundButton);
+ 	}
+ 
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+-	public native void native_setText(long widget, String text);
+-	@Override
+-	protected native void nativeSetOnClickListener(long widget);
+-
+-	/* whether the GtkButton gets the touches of the current gesture (decided at its ACTION_DOWN) */
+-	private boolean touchOnGtkPath = true;
+-
+-	/* the GtkButton clicks by itself when GTK delivers it the touch; when another view lies over it in GTK's pick (a
+-	 * full-size overlay that does not consume the touch, which the Java dispatch passed as AOSP's does), GTK never
+-	 * delivers it, so the touch is AOSP's: View.onTouchEvent() presses and clicks */
+-	@Override
+-	public boolean onTouchEvent(MotionEvent event) {
+-		if (!hasGtkButton())
+-			return super.onTouchEvent(event);
+-		if (event.getActionMasked() == MotionEvent.ACTION_DOWN)
+-			touchOnGtkPath = native_gtkEventReaches();
+-		if (!touchOnGtkPath)
+-			return super.onTouchEvent(event);
+-		return native_gtkEventPropagation();
+-	}
+-
+-	@Override
+-	public void setText(CharSequence text) {
+-		if (!hasGtkButton()) {
+-			super.setText(text);
+-			return;
+-		}
+-		/* AOSP TextView.setText(): a null text is the empty text (icon-only buttons set null) */
+-		String label = text == null ? "" : text.toString();
+-		this.label = label;
+-		gtk(() -> native_setText(widget, label));
+-	}
+-
+-	private String label; // for getText() off the main thread; no initializer, TextView's constructor sets the text
+-
+-	@Override
+-	public CharSequence getText() {
+-		if (!hasGtkButton())
+-			return super.getText();
+-		return gtkReady() ? native_getText() : label == null ? "" : label;
+-	}
+-	private native CharSequence native_getText();
+-
+-	/* the label of the GtkButton takes the size as an absolute Pango size in pixels; without it GTK's default font
+-	 * (in points) follows gtk-xft-dpi, which Android's sp do not */
+-	@Override
+-	protected void applyNativeTextSize(float size) {
+-		if (!hasGtkButton()) {
+-			super.applyNativeTextSize(size);
+-			return;
+-		}
+-		gtk(() -> native_setTextSize(widget, size));
+-	}
+-
+-	private native void native_setTextSize(long widget, float size);
+ }
+diff --git a/src/api-impl/android/widget/CompoundButton.java b/src/api-impl/android/widget/CompoundButton.java
+index a21af51..61249f8 100644
+--- a/src/api-impl/android/widget/CompoundButton.java
++++ b/src/api-impl/android/widget/CompoundButton.java
+@@ -62,8 +62,6 @@ public abstract class CompoundButton extends Button implements Checkable {
+ 
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+-	@Override
+-	protected native void nativeSetOnClickListener(long widget);
+ 
+ 	@Override
+ 	public void toggle() {
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index bc74392..8f2682d 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -386,7 +386,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		if (mParagraphSelection != null)
+ 			mParagraphSelection.onTextChanged();
+ 		/* (Button and EditText have widgets of their own, not the label) */
+-		if (mTransformed instanceof Spanned && !(this instanceof Button || this instanceof EditText) && hasParagraphSpans((Spanned)mTransformed)) {
++		if (mTransformed instanceof Spanned && !(this instanceof EditText) && hasParagraphSpans((Spanned)mTransformed)) {
+ 			showParagraphLayout(true);
+ 			return;
+ 		}
+@@ -2218,7 +2218,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		stopMarquee();
+ 		int width = getWidth() - getCompoundPaddingLeft() - getCompoundPaddingRight();
+ 		if (mEllipsize != TextUtils.TruncateAt.MARQUEE || width <= 0 || !(isSelected() || isFocused()) || !isAttachedToWindow() || mParagraphText
+-		    || mTransformed == null || !(mSingleLine || (mMaxMode == LINES && mMaximum == 1)) || this instanceof Button || this instanceof EditText)
++		    || mTransformed == null || !(mSingleLine || (mMaxMode == LINES && mMaximum == 1)) || this instanceof EditText)
+ 			return;
+ 		int lineWidth = (int)Math.ceil(Layout.getDesiredWidth(mTransformed, getPaint()));
+ 		if (lineWidth <= width)
+diff --git a/src/main-executable/css/default-stylesheet.css b/src/main-executable/css/default-stylesheet.css
+index 1a648a8..a8b2723 100644
+--- a/src/main-executable/css/default-stylesheet.css
++++ b/src/main-executable/css/default-stylesheet.css
+@@ -1,15 +1,5 @@
+-/* Border Styling */
+-/* Button, ImageButton: only the Android background is drawn (buttonStyle's btn_default_material, a color, an
+- * app's drawable, or none): it shows the states as on Android, GTK's frame, shadow and focus ring are not drawn */
+-.ATL-no-border {
+-	border: unset;
+-	box-shadow: none;
+-	outline: none;
+-}
+-
+ /* Text styling */
+-/* text-transform does not carry over to child widgets (GTK 4.18), and the label of a Button
+- * is inside a box in the button */
++/* text-transform does not carry over to child widgets (GTK 4.18), and the label is inside a box */
+ .ATL-text-uppercase label {
+ 	text-transform: uppercase;
+ }

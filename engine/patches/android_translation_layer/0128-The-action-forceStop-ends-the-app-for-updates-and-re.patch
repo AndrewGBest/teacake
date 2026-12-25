@@ -1,0 +1,41 @@
+From 7bd162e9d9c128973ca60f8fe222db19be9bc010 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 23:54:05 +0000
+Subject: [PATCH] The action forceStop ends the app, for updates and removals
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/main-executable/actions.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/main-executable/actions.c b/src/main-executable/actions.c
+index b8a97c2..df3976b 100644
+--- a/src/main-executable/actions.c
++++ b/src/main-executable/actions.c
+@@ -1,6 +1,7 @@
+ #include <gio/gio.h>
+ #include <gtk/gtk.h>
+ #include <jni.h>
++#include <unistd.h>
+ 
+ #include "../api-impl-jni/defines.h"
+ #include "../api-impl-jni/util.h"
+@@ -50,10 +51,17 @@ static void action_send_broadcast(GSimpleAction *action, GVariant *parameter, gp
+ 	}
+ }
+ 
++/* ActivityManager.forceStopPackage(): Android kills the process of an app that is updated, removed or loses its data */
++static void action_force_stop(GSimpleAction *action, GVariant *parameter, gpointer user_data)
++{
++	_exit(0);
++}
++
+ const GActionEntry action_entries[] = {
+ 	{"startActivity", action_start_activity, INTENT_G_VARIANT_TYPE_STRING},
+ 	{ "startService",  action_start_service, INTENT_G_VARIANT_TYPE_STRING},
+ 	{"sendBroadcast", action_send_broadcast, INTENT_G_VARIANT_TYPE_STRING},
++	{    "forceStop",     action_force_stop,                         NULL},
+ };
+ 
+ const int action_entries_count = ARRAY_SIZE(action_entries);
