@@ -1,0 +1,285 @@
+From df12930c20c7c433d49c600d4476217d4c9c59c1 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 00:52:36 +0000
+Subject: [PATCH] TetheringManager of a device that cannot share its connection
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android/app/SystemServiceRegistry.java    |   7 +
+ .../android/net/TetheringInterface.java       |  73 +++++++++
+ .../android/net/TetheringManager.java         | 153 ++++++++++++++++++
+ src/api-impl/meson.build                      |   2 +
+ 4 files changed, 235 insertions(+)
+ create mode 100644 src/api-impl/android/net/TetheringInterface.java
+ create mode 100644 src/api-impl/android/net/TetheringManager.java
+
+diff --git a/src/api-impl/android/app/SystemServiceRegistry.java b/src/api-impl/android/app/SystemServiceRegistry.java
+index 56d6be0..5fa42c0 100644
+--- a/src/api-impl/android/app/SystemServiceRegistry.java
++++ b/src/api-impl/android/app/SystemServiceRegistry.java
+@@ -665,6 +665,13 @@ public final class SystemServiceRegistry {
+                 return new TelephonyRegistryManager(ctx);
+             }});
+ 
++        registerService(Context.TETHERING_SERVICE, android.net.TetheringManager.class,
++                new CachedServiceFetcher<android.net.TetheringManager>() {
++            @Override
++            public android.net.TetheringManager createService(ContextImpl ctx) {
++                return new android.net.TetheringManager();
++            }});
++
+         registerService(Context.NSD_SERVICE, NsdManager.class,
+                 new CachedServiceFetcher<NsdManager>() {
+             @Override
+diff --git a/src/api-impl/android/net/TetheringInterface.java b/src/api-impl/android/net/TetheringInterface.java
+new file mode 100644
+index 0000000..ef2e357
+--- /dev/null
++++ b/src/api-impl/android/net/TetheringInterface.java
+@@ -0,0 +1,73 @@
++package android.net;
++
++import android.net.wifi.SoftApConfiguration;
++import android.os.Parcel;
++import android.os.Parcelable;
++import java.util.Objects;
++
++/** AOSP TetheringInterface: an interface that shares the connection */
++public final class TetheringInterface implements Parcelable {
++	private final int mType;
++	private final String mInterface;
++	private final SoftApConfiguration mSoftApConfig;
++
++	public TetheringInterface(int type, String iface, SoftApConfiguration softApConfig) {
++		mType = type;
++		mInterface = Objects.requireNonNull(iface);
++		mSoftApConfig = softApConfig;
++	}
++
++	public int getType() {
++		return mType;
++	}
++
++	public String getInterface() {
++		return mInterface;
++	}
++
++	public SoftApConfiguration getSoftApConfiguration() {
++		return mSoftApConfig;
++	}
++
++	@Override
++	public int describeContents() {
++		return 0;
++	}
++
++	@Override
++	public void writeToParcel(Parcel dest, int flags) {
++		dest.writeInt(mType);
++		dest.writeString(mInterface);
++		dest.writeParcelable(mSoftApConfig, flags);
++	}
++
++	public static final Creator<TetheringInterface> CREATOR = new Creator<TetheringInterface>() {
++		@Override
++		public TetheringInterface createFromParcel(Parcel in) {
++			return new TetheringInterface(in.readInt(), in.readString(), (SoftApConfiguration)in.readParcelable(SoftApConfiguration.class.getClassLoader()));
++		}
++
++		@Override
++		public TetheringInterface[] newArray(int size) {
++			return new TetheringInterface[size];
++		}
++	};
++
++	@Override
++	public int hashCode() {
++		return Objects.hash(mType, mInterface, mSoftApConfig);
++	}
++
++	@Override
++	public boolean equals(Object obj) {
++		if (!(obj instanceof TetheringInterface))
++			return false;
++		TetheringInterface other = (TetheringInterface)obj;
++		return mType == other.mType && mInterface.equals(other.mInterface) && Objects.equals(mSoftApConfig, other.mSoftApConfig);
++	}
++
++	@Override
++	public String toString() {
++		return "TetheringInterface {mType=" + mType + ", mInterface=" + mInterface + "}";
++	}
++}
+diff --git a/src/api-impl/android/net/TetheringManager.java b/src/api-impl/android/net/TetheringManager.java
+new file mode 100644
+index 0000000..3ecbea8
+--- /dev/null
++++ b/src/api-impl/android/net/TetheringManager.java
+@@ -0,0 +1,153 @@
++package android.net;
++
++import android.net.wifi.SoftApConfiguration;
++import android.os.Parcel;
++import android.os.Parcelable;
++import java.util.Collections;
++import java.util.Objects;
++import java.util.Set;
++import java.util.concurrent.Executor;
++
++/** AOSP TetheringManager as on a device that cannot share its connection: the desktop does that, not an app */
++public class TetheringManager {
++	public static final int CONNECTIVITY_SCOPE_GLOBAL = 1;
++	public static final int TETHERING_WIFI = 0;
++	public static final int TETHER_ERROR_DHCPSERVER_ERROR = 12;
++	public static final int TETHER_ERROR_DISABLE_FORWARDING_ERROR = 9;
++	public static final int TETHER_ERROR_DUPLICATE_REQUEST = 18;
++	public static final int TETHER_ERROR_ENABLE_FORWARDING_ERROR = 8;
++	public static final int TETHER_ERROR_ENTITLEMENT_UNKNOWN = 13;
++	public static final int TETHER_ERROR_IFACE_CFG_ERROR = 10;
++	public static final int TETHER_ERROR_INTERNAL_ERROR = 5;
++	public static final int TETHER_ERROR_NO_ACCESS_TETHERING_PERMISSION = 15;
++	public static final int TETHER_ERROR_NO_CHANGE_TETHERING_PERMISSION = 14;
++	public static final int TETHER_ERROR_NO_ERROR = 0;
++	public static final int TETHER_ERROR_PROVISIONING_FAILED = 11;
++	public static final int TETHER_ERROR_SERVICE_UNAVAIL = 2;
++	public static final int TETHER_ERROR_TETHER_IFACE_ERROR = 6;
++	public static final int TETHER_ERROR_UNAVAIL_IFACE = 4;
++	public static final int TETHER_ERROR_UNKNOWN_IFACE = 1;
++	public static final int TETHER_ERROR_UNKNOWN_REQUEST = 17;
++	public static final int TETHER_ERROR_UNKNOWN_TYPE = 16;
++	public static final int TETHER_ERROR_UNSUPPORTED = 3;
++	public static final int TETHER_ERROR_UNTETHER_IFACE_ERROR = 7;
++
++	public TetheringManager() {}
++
++	public interface StartTetheringCallback {
++		default void onTetheringStarted() {}
++		default void onTetheringFailed(int error) {}
++	}
++
++	public interface StopTetheringCallback {
++		default void onStopTetheringSucceeded() {}
++		default void onStopTetheringFailed(int error) {}
++	}
++
++	public interface TetheringEventCallback {
++		default void onTetheredInterfacesChanged(Set<TetheringInterface> interfaces) {}
++		// the system API's, which apps with more rights implement
++		default void onTetheringSupported(boolean supported) {}
++	}
++
++	public static final class TetheringRequest implements Parcelable {
++		private final int mType;
++		private final SoftApConfiguration mSoftApConfig;
++
++		private TetheringRequest(int type, SoftApConfiguration softApConfig) {
++			mType = type;
++			mSoftApConfig = softApConfig;
++		}
++
++		public static class Builder {
++			private final int mType;
++			private SoftApConfiguration mSoftApConfig;
++
++			public Builder(int type) {
++				mType = type;
++			}
++
++			public Builder setSoftApConfiguration(SoftApConfiguration softApConfig) {
++				if (mType != TETHERING_WIFI)
++					throw new IllegalArgumentException("SoftApConfiguration can only be set if type is TETHERING_WIFI");
++				mSoftApConfig = softApConfig;
++				return this;
++			}
++
++			public TetheringRequest build() {
++				return new TetheringRequest(mType, mSoftApConfig);
++			}
++		}
++
++		public int getTetheringType() {
++			return mType;
++		}
++
++		public SoftApConfiguration getSoftApConfiguration() {
++			return mSoftApConfig;
++		}
++
++		@Override
++		public int describeContents() {
++			return 0;
++		}
++
++		@Override
++		public void writeToParcel(Parcel dest, int flags) {
++			dest.writeInt(mType);
++			dest.writeParcelable(mSoftApConfig, flags);
++		}
++
++		public static final Creator<TetheringRequest> CREATOR = new Creator<TetheringRequest>() {
++			@Override
++			public TetheringRequest createFromParcel(Parcel in) {
++				return new TetheringRequest(in.readInt(), (SoftApConfiguration)in.readParcelable(SoftApConfiguration.class.getClassLoader()));
++			}
++
++			@Override
++			public TetheringRequest[] newArray(int size) {
++				return new TetheringRequest[size];
++			}
++		};
++
++		@Override
++		public int hashCode() {
++			return Objects.hash(mType, mSoftApConfig);
++		}
++
++		@Override
++		public boolean equals(Object obj) {
++			return obj instanceof TetheringRequest && mType == ((TetheringRequest)obj).mType && Objects.equals(mSoftApConfig, ((TetheringRequest)obj).mSoftApConfig);
++		}
++
++		@Override
++		public String toString() {
++			return "TetheringRequest [ type= " + mType + " ]";
++		}
++	}
++
++	public void registerTetheringEventCallback(Executor executor, TetheringEventCallback callback) {
++		Objects.requireNonNull(executor);
++		Objects.requireNonNull(callback);
++		executor.execute(() -> {
++			callback.onTetheringSupported(false);
++			callback.onTetheredInterfacesChanged(Collections.<TetheringInterface>emptySet());
++		});
++	}
++
++	public void unregisterTetheringEventCallback(TetheringEventCallback callback) {}
++
++	public void startTethering(TetheringRequest request, Executor executor, StartTetheringCallback callback) {
++		executor.execute(() -> callback.onTetheringFailed(TETHER_ERROR_UNSUPPORTED));
++	}
++
++	public void startTethering(int type, Executor executor, StartTetheringCallback callback) {
++		startTethering(new TetheringRequest.Builder(type).build(), executor, callback);
++	}
++
++	public void stopTethering(TetheringRequest request, Executor executor, StopTetheringCallback callback) {
++		executor.execute(() -> callback.onStopTetheringFailed(TETHER_ERROR_UNKNOWN_REQUEST));
++	}
++
++	public void stopTethering(int type) {}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 147f207..6ed5371 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -1164,6 +1164,8 @@ srcs = [
+ 	'android/net/SSLSessionCache.java',
+ 	'android/net/StaticIpConfiguration.java',
+ 	'android/net/TelephonyNetworkSpecifier.java',
++	'android/net/TetheringInterface.java',
++	'android/net/TetheringManager.java',
+ 	'android/net/TrafficStats.java',
+ 	'android/net/Uri.java',
+ 	'android/net/UriCodec.java',

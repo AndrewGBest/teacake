@@ -1,0 +1,497 @@
+From 43fbd6c6f6e02f4962b4485c5e9ac146f1d775eb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 01:13:48 +0000
+Subject: [PATCH] Linux 7.1: an app has no way to the portal that starts
+ processes; the Starter starts WebKit's for it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ data/flatpak-spawn                  |  23 ++++++
+ io.github.Jimbambuli.ApkStarter.yml |  21 +++++
+ src/apk_starter/confine.py          |  80 +++++++++++++++---
+ src/apk_starter/isolation.py        |  21 +++--
+ src/apk_starter/webproc.py          | 121 ++++++++++++++++++++++++++++
+ tests/test_confine.py               |  53 +++++++++++-
+ 6 files changed, 302 insertions(+), 17 deletions(-)
+ create mode 100755 data/flatpak-spawn
+ create mode 100644 src/apk_starter/webproc.py
+
+diff --git a/data/flatpak-spawn b/data/flatpak-spawn
+new file mode 100755
+index 0000000..1aad7c9
+--- /dev/null
++++ b/data/flatpak-spawn
+@@ -0,0 +1,23 @@
++#!/usr/bin/python3 -IS
++"""flatpak-spawn for WebKit in an app's area: asks the Starter outside (webproc.py)."""
++import array
++import json
++import os
++import socket
++import sys
++
++files = [0, 1, 2]
++for argument in sys.argv[1:]:
++    if not argument.startswith("--"):
++        break
++    if argument.startswith("--forward-fd="):
++        files.append(int(argument[13:]))
++with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as starter:
++    starter.connect(os.environ["APK_STARTER_RELAY"])
++    starter.sendmsg([json.dumps({"spawn": sys.argv[1:]}).encode()],
++                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", files))])
++    for fd in files[3:]:
++        os.close(fd)                            # WebKit sees the end of its process by the end of this file
++    answer = starter.recv(4, socket.MSG_WAITALL)
++status = int.from_bytes(answer, "little", signed=True) if len(answer) == 4 else 1
++sys.exit(status if status >= 0 else 128 - status)
+diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
+index c1110e7..941636b 100644
+--- a/io.github.Jimbambuli.ApkStarter.yml
++++ b/io.github.Jimbambuli.ApkStarter.yml
+@@ -344,10 +344,31 @@ modules:
+         commit: 28d3e5486465e018d6e6e8ac7e5d5755753dd71b
+         dest: atl-src
+ 
++  # The filter of an app's session bus (confine.py). It gives its own messages the last 65536 serial numbers, and closes
++  # the connection of a client that uses them. Flatpak's proxy stands in front of it and does the same, so this copy
++  # takes the 65536 before them.
++  - name: xdg-dbus-proxy
++    buildsystem: meson
++    config-opts:
++      - -Dtests=false
++      - -Dman=disabled
++    post-install:
++      - install -d /app/libexec/apk-starter
++      - mv /app/bin/xdg-dbus-proxy /app/libexec/apk-starter/xdg-dbus-proxy
++    sources:
++      - type: archive
++        url: https://github.com/flatpak/xdg-dbus-proxy/releases/download/0.1.9/xdg-dbus-proxy-0.1.9.tar.xz
++        sha256: 5450dda586ec3bb3ca709d311e845487883faa3b09cf562608d7e84f4311dced
++      - type: shell
++        commands:
++          - sed -i 's/G_MAXUINT32 - 65536/G_MAXUINT32 - 131072/' flatpak-proxy.c
++          - grep -q 'G_MAXUINT32 - 131072' flatpak-proxy.c
++
+   - name: apk-starter
+     buildsystem: simple
+     build-commands:
+       - install -Dm755 apk-starter /app/bin/apk-starter
++      - install -Dm755 data/flatpak-spawn /app/libexec/apk-starter/flatpak-spawn
+       - mkdir -p /app/share/apk-starter
+       - cp -r src/apk_starter /app/share/apk-starter/apk_starter
+       - install -Dm644 data/build-info /app/share/apk-starter/build-info
+diff --git a/src/apk_starter/confine.py b/src/apk_starter/confine.py
+index 12f691d..6ac9773 100644
+--- a/src/apk_starter/confine.py
++++ b/src/apk_starter/confine.py
+@@ -15,9 +15,12 @@ An app can use:
+ 
+ Install, uninstall and starting another app go over a socket to the Starter, which stays outside (isolation.py).
+ 
+-What it does not close: the app has the desktop's session bus as the Flatpak has it, so a program made to break out can
+-have the portal start a process beside it (org.freedesktop.portal.Flatpak, which WebKit needs); and what a display
+-server or sound server lets every program do."""
++From Linux 7.1 on Landlock also guards sockets. There the app reaches the session bus through a filter (as in isolation.py)
++that leaves out org.freedesktop.portal.Flatpak, which would start a process outside of all this; WebKit's processes are
++started by the Starter (webproc.py). On an older kernel a program made to break out can use it.
++
++What it does not close: what a display server or sound server lets every program do."""
++import configparser
+ import ctypes
+ import errno
+ import os
+@@ -31,10 +34,11 @@ import sys
+ from collections.abc import Callable, Iterable, Mapping
+ from pathlib import Path
+ 
+-from . import androidroot, isolation, shaders
++from . import androidroot, isolation, shaders, webproc
+ from .apkinfo import ApkInfo
+ from .paths import Paths
+ 
++WEBKIT = "libexec/apk-starter"          # the folder of data/flatpak-spawn
+ OFF_ENV = "APK_STARTER_CONFINE"         # "0": as before, every app can read what the Flatpak can
+ P = "android.permission."
+ ALL_FILES = ("MANAGE_EXTERNAL_STORAGE", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE")
+@@ -50,10 +54,12 @@ CAMERAS = ("video", "media", "v4l")
+ CREATE_RULESET, ADD_RULE, RESTRICT_SELF = 444, 445, 446
+ VERSION = 1                             # LANDLOCK_CREATE_RULESET_VERSION
+ PATH_BENEATH = 1
++SOCKETS = 9                             # the version that guards sockets
+ EXECUTE, WRITE_FILE, READ_FILE, READ_DIR, TRUNCATE = 1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 14
+ ALL = (1 << 15) - 1                     # up to TRUNCATE (version 3)
+ READ = EXECUTE | READ_FILE | READ_DIR
+-FILE = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE       # what a rule for a single file may hold
++CONNECT = 1 << 16                       # LANDLOCK_ACCESS_FS_RESOLVE_UNIX (version 9)
++FILE = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | CONNECT        # what a rule for a single file may hold
+ PR_SET_NO_NEW_PRIVS, PR_SET_SECCOMP = 38, 22
+ 
+ # asm/unistd: socket, io_uring_setup (could open sockets past the filter; Android keeps it from apps as well)
+@@ -80,8 +86,9 @@ def has(info: ApkInfo, denied: Iterable[str], names: Iterable[str]) -> bool:
+     return any(P + n in info.permissions and P + n not in off for n in names)
+ 
+ 
+-def _ruleset(rules: list[tuple[Path, int]]) -> int:
+-    handled = ALL if landlock_version() >= 3 else ALL & ~TRUNCATE
++def _ruleset(rules: list[tuple[Path, int]], sockets: bool = False) -> int:
++    version = landlock_version()
++    handled = (ALL if version >= 3 else ALL & ~TRUNCATE) | (CONNECT if sockets else 0)
+     attr = struct.pack("Q", handled)
+     ruleset = _libc.syscall(CREATE_RULESET, attr, ctypes.c_size_t(len(attr)), 0)
+     if ruleset < 0:
+@@ -120,6 +127,20 @@ def _filter(internet: bool) -> bytes:
+     return b"".join(struct.pack("HBBI", *line) for line in program)
+ 
+ 
++def _sockets(folders: Iterable[Path], without: Iterable[Path]) -> list[Path]:
++    """The sockets of the desktop that the Flatpak has: display, sound, system bus, ..."""
++    out, left_out = [], {p.resolve() for p in without}
++    for folder in folders:
++        for where, dirs, files in os.walk(folder):
++            # the host's files and the document portal hold thousands of files and no sockets
++            dirs[:] = [d for d in dirs if d not in ("host", "doc")]
++            for name in files:
++                path = Path(where, name)
++                if path.is_socket() and path.resolve() not in left_out:
++                    out.append(path)
++    return out
++
++
+ def app_folder(info: ApkInfo) -> str:
+     """The name of the app's folder in Downloads."""
+     return (re.sub(r"[/\x00-\x1f\"$`\\]", "", info.label).strip(" .") or info.package)[:80]
+@@ -134,7 +155,8 @@ class Confined(isolation.Sandbox):
+         self.graphics = graphics or env         # the app's environment, which chooses GTK's renderer
+         self.info, self.denied, self.files = info, tuple(denied), tuple(files)
+         # the process IDs of two Flatpak instances are often the same
+-        self.relay = self.sockets / f"{secrets.token_hex(8)}.relay"
++        name = secrets.token_hex(8)
++        self.relay, self.bus = self.sockets / f"{name}.relay", self.sockets / f"{name}.bus"
+         self.saved: Path | None = None          # the app's folder in Downloads
+         self.apply: Callable[[], None] | None = None
+ 
+@@ -152,8 +174,39 @@ class Confined(isolation.Sandbox):
+             shutil.rmtree(cache, ignore_errors=True)
+         isolation._link(cache, shared)
+         shaders.copy_to(self.paths, self.graphics, self.home / "cache")
+-        self.apply = self._prepare(self._rules())
++        if landlock_version() >= SOCKETS:
++            self._start_proxy()
+         self._start_relay()
++        self.apply = self._prepare(self._rules())
++
++    def bus_rules(self) -> list[str]:
++        """What the Flatpak may do on the session bus (its manifest and what Flatpak always allows), without
++        org.freedesktop.portal.Flatpak."""
++        info = configparser.ConfigParser(delimiters=("=",), interpolation=None)
++        info.optionxform = str
++        info.read("/.flatpak-info", encoding="utf-8")
++        rules = ["--filter"]
++        if name := self.env.get("FLATPAK_ID"):
++            rules += [f"--own={name}", f"--own={name}.*"]
++        if info.has_section("Session Bus Policy"):
++            rules += [f"--{policy}={name}" for name, policy in info["Session Bus Policy"].items()
++                      if policy in ("see", "talk", "own")]
++        return [*rules, *(f"--talk=org.freedesktop.portal.{name}" for name in ("Desktop", "Documents", "IBus", "Fcitx"))]
++
++    def spawn(self, request: dict, fds: list[int], caller: socket.socket) -> int:
++        argv = request["spawn"]
++        if self._proxy is None or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
++            raise ValueError("malformed request")
++        wanted = webproc.Request(argv, has(self.info, (), ("INTERNET",)))
++        if len(fds) != len(wanted.forward):
++            raise ValueError("malformed request")
++        rw, ro, _rw_try, _ro_try = self.exposed()
++        exposed = webproc.open_exposed(wanted.expose, rw, ro)
++        try:
++            return webproc.run(wanted, fds, exposed, caller, self.env["DBUS_SESSION_BUS_ADDRESS"])
++        finally:
++            for fd in (*exposed[0], *exposed[1]):
++                os.close(fd)
+ 
+     def _user_dirs(self) -> dict[str, Path]:
+         home = Path(self.env.get("HOME", "/"))
+@@ -178,6 +231,10 @@ class Confined(isolation.Sandbox):
+         # GLib and GTK read what the Flatpak may do; without it GLib says that there is no network
+         ro.append(Path("/.flatpak-info"))
+         rules += [(p, READ) for p in [*ro, code, *self.files]] + [(p, ALL) for p in rw]
++        if self._proxy is not None:
++            real = Path(self.env["DBUS_SESSION_BUS_ADDRESS"].partition("path=")[2].partition(",")[0])
++            rules += [(p, CONNECT) for p in (self.bus, self.relay, Path("/tmp/.X11-unix"),
++                                             *_sockets((Path("/run"), Path(self.env.get("XDG_RUNTIME_DIR", "/run"))), (real,)))]
+         for name, folder in self._user_dirs().items():
+             if name not in MEDIA or not folder.is_dir():
+                 continue
+@@ -195,7 +252,7 @@ class Confined(isolation.Sandbox):
+ 
+     def _prepare(self, rules: list[tuple[Path, int]]) -> Callable[[], None]:
+         """Everything is made here: between fork() and exec() only the three calls remain."""
+-        ruleset = _ruleset(rules)
++        ruleset = _ruleset(rules, self._proxy is not None)
+         self._ruleset_fd = ruleset
+         code = _filter(has(self.info, (), ("INTERNET",)))
+         buffer = ctypes.create_string_buffer(code, len(code))
+@@ -215,6 +272,9 @@ class Confined(isolation.Sandbox):
+         kept = {k: env[k] for k in isolation.NOT_INHERITED if k in env and k != isolation.RELAY_ENV}
+         if self.saved is not None:
+             kept["ATL_SAVE_DIR"] = str(self.saved)
++        if self._proxy is not None:
++            kept["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={self.bus}"
++            kept["PATH"] = f"{self.paths.prefix / WEBKIT}:{env.get('PATH', '/usr/bin')}"
+         return {**super().child_env(env), **kept}
+ 
+     def close(self) -> None:
+diff --git a/src/apk_starter/isolation.py b/src/apk_starter/isolation.py
+index 56ae85f..0efb036 100644
+--- a/src/apk_starter/isolation.py
++++ b/src/apk_starter/isolation.py
+@@ -201,18 +201,24 @@ class Sandbox:
+     def __exit__(self, *_exc) -> None:
+         self.close()
+ 
+-    def _start_proxy(self) -> None:
+-        bus = self.env.get("DBUS_SESSION_BUS_ADDRESS")
+-        if not bus or shutil.which(PROXY) is None:
+-            return
++    def bus_rules(self) -> list[str]:
+         flatpak_id = self.env.get("FLATPAK_ID", "")
+         rules = ["--filter", f"--own={self.app_id}", f"--own=org.mpris.MediaPlayer2.{self.app_id}",
+                  "--talk=org.freedesktop.portal.Desktop", "--talk=org.freedesktop.secrets"]
+         if flatpak_id:
+             rules.append(f"--own={flatpak_id}")      # ATL's notifications (Flatpak name, queued)
++        return rules
++
++    def _start_proxy(self) -> None:
++        bus = self.env.get("DBUS_SESSION_BUS_ADDRESS")
++        ours = self.paths.prefix / "libexec/apk-starter" / PROXY     # why: see the Flatpak's manifest
++        proxy = str(ours) if ours.exists() else shutil.which(PROXY)
++        if not bus or proxy is None:
++            return
++        rules = self.bus_rules()
+         r, w = os.pipe()
+         try:
+-            self._proxy = subprocess.Popen([PROXY, f"--fd={w}", bus, str(self.bus), *rules], pass_fds=(w,),
++            self._proxy = subprocess.Popen([proxy, f"--fd={w}", bus, str(self.bus), *rules], pass_fds=(w,),
+                                            stdin=subprocess.DEVNULL)
+         finally:
+             os.close(w)
+@@ -241,7 +247,7 @@ class Sandbox:
+         try:
+             with conn:
+                 request, fds = _receive(conn)
+-                rc = self.run_request(request, fds)
++                rc = self.spawn(request, fds, conn) if "spawn" in request else self.run_request(request, fds)
+                 conn.sendall(rc.to_bytes(4, "little", signed=True))
+         except (OSError, ValueError) as e:
+             print(f"apk-starter: request of {self.pkg} refused: {e}", file=sys.stderr, flush=True)
+@@ -249,6 +255,9 @@ class Sandbox:
+             for fd in fds:
+                 os.close(fd)
+ 
++    def spawn(self, request: dict, fds: list[int], caller: socket.socket) -> int:
++        raise ValueError("no processes for WebKit here")            # see confine.py
++
+     def run_request(self, request: dict, fds: list[int]) -> int:
+         """One request of the app (its stdout and stderr are fds[0:2], install files fds[2:]): exit status."""
+         argv = request.get("argv")
+diff --git a/src/apk_starter/webproc.py b/src/apk_starter/webproc.py
+new file mode 100644
+index 0000000..5ae1397
+--- /dev/null
++++ b/src/apk_starter/webproc.py
+@@ -0,0 +1,121 @@
++"""WebKit's processes for an app that must not reach org.freedesktop.portal.Flatpak itself.
++
++WebKit starts each web process with flatpak-spawn --sandbox, so that a web page cannot reach what the app can. The
++portal behind it would as well start a program without --sandbox, with all that the Flatpak may do: the one way out of an
++app's area (confine.py). So the app has no access to it. In its PATH there is another flatpak-spawn (data/flatpak-spawn),
++which asks the Starter over the relay's socket, and the Starter asks the portal, for a sandbox and nothing else:
++
++- it sees the paths that the app itself can use, passed on as open files, so nothing can be exchanged after the check;
++- it has no session bus, on which the portal could be asked again;
++- it has the internet only if the app has."""
++import os
++import socket
++from collections.abc import Iterable, Sequence
++from pathlib import Path
++
++PORTAL = "org.freedesktop.portal.Flatpak"
++OBJECT = "/org/freedesktop/portal/Flatpak"
++SANDBOX, NO_NETWORK, WATCH_BUS, EXPOSE_PIDS = 4, 8, 16, 32          # flatpak-portal's flags
++SHARE = {"share-display": 1, "share-sound": 2, "share-gpu": 4, "allow-a11y": 16}
++
++
++class Request:
++    """The arguments of a flatpak-spawn --sandbox, checked: ValueError for everything else."""
++
++    def __init__(self, argv: Sequence[str], internet: bool):
++        self.flags, self.share = WATCH_BUS | (0 if internet else NO_NETWORK), 0
++        self.env: dict[str, str] = {}
++        self.directory = "/"
++        self.a11y_names: list[str] = []
++        self.expose: list[tuple[str, bool]] = []                    # path, may it be written
++        self.forward: list[int] = [0, 1, 2]
++        rest = list(argv)
++        while rest and rest[0].startswith("--"):
++            name, given, value = rest.pop(0).partition("=")
++            if name == "--":
++                break
++            if name in ("--sandbox", "--no-network", "--expose-pids", "--watch-bus") and not given:
++                self.flags |= {"--sandbox": SANDBOX, "--no-network": NO_NETWORK, "--expose-pids": EXPOSE_PIDS}.get(name, 0)
++            elif name == "--env" and "=" in value:
++                key, _is, content = value.partition("=")
++                self.env[key] = content
++            elif name == "--directory":
++                self.directory = value
++            elif name == "--forward-fd" and value.isdecimal():
++                self.forward.append(int(value))
++            elif name == "--sandbox-flag" and value in SHARE:
++                self.share |= SHARE[value]
++            elif name == "--sandbox-flag" and value == "allow-dbus":
++                pass                                                # see above
++            elif name == "--sandbox-a11y-own-name":
++                self.a11y_names.append(value)
++            elif name in ("--sandbox-expose-path", "--sandbox-expose-path-try"):
++                self.expose.append((value, True))
++            elif name in ("--sandbox-expose-path-ro", "--sandbox-expose-path-ro-try"):
++                self.expose.append((value, False))
++            else:
++                raise ValueError(f"not an option of WebKit: {name}")
++        if not self.flags & SANDBOX or not rest:
++            raise ValueError("only a program in a sandbox")
++        self.command = rest
++
++
++def open_exposed(expose: Iterable[tuple[str, bool]], rw: Iterable[Path], ro: Iterable[Path]) -> tuple[list[int], list[int]]:
++    """Descriptors of the paths that the app can use itself, (to write, to read); the others are left out."""
++    writable = [p.resolve() for p in rw]
++    readable = [*writable, *(p.resolve() for p in ro)]
++    out: tuple[list[int], list[int]] = ([], [])
++    for path, write in expose:
++        try:
++            # the portal takes only descriptors that were opened without following a link
++            fd = os.open(os.path.realpath(path), os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
++        except OSError:
++            continue
++        real = Path(os.readlink(f"/proc/self/fd/{fd}"))
++        if any(real.is_relative_to(p) for p in (writable if write else readable)):
++            out[0 if write else 1].append(fd)
++        else:
++            os.close(fd)
++    return out
++
++
++def run(request: Request, fds: Sequence[int], exposed: tuple[list[int], list[int]], caller: socket.socket,
++        address: str) -> int:
++    """Asks the portal and waits for the end of the process: its exit status. It ends with the caller."""
++    from gi.repository import Gio, GLib
++    context = GLib.MainContext.new()
++    context.push_thread_default()
++    try:
++        bus = Gio.DBusConnection.new_for_address_sync(
++            address, Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
++            None, None)
++        try:
++            ended: dict[int, int] = {}
++            bus.signal_subscribe(PORTAL, PORTAL, "SpawnExited", OBJECT, None, Gio.DBusSignalFlags.NONE,
++                                 lambda *a: ended.update([a[5].unpack()]))
++            files = Gio.UnixFDList.new()
++            handles = {number: files.append(fd) for number, fd in zip(request.forward, fds, strict=True)}
++            options = {"sandbox-flags": GLib.Variant("u", request.share)}
++            for name, group in zip(("sandbox-expose-fd", "sandbox-expose-fd-ro"), exposed):
++                if group:
++                    options[name] = GLib.Variant("ah", [files.append(fd) for fd in group])
++            if request.a11y_names:
++                options["sandbox-a11y-own-names"] = GLib.Variant("as", request.a11y_names)
++            arguments = GLib.Variant("(ayaaya{uh}a{ss}ua{sv})", (
++                os.fsencode(request.directory) + b"\0", [os.fsencode(a) + b"\0" for a in request.command], handles,
++                request.env, request.flags, options))
++            answer, _files = bus.call_with_unix_fd_list_sync(
++                PORTAL, OBJECT, PORTAL, "Spawn", arguments, GLib.VariantType("(u)"), Gio.DBusCallFlags.NONE, -1,
++                files, None)
++            pid = answer.unpack()[0]
++            wake = GLib.unix_fd_source_new(caller.fileno(), GLib.IOCondition.IN | GLib.IOCondition.HUP)
++            gone = []
++            wake.set_callback(lambda *_a: gone.append(True) or False)
++            wake.attach(context)
++            while pid not in ended and not gone:
++                context.iteration(True)
++            return os.waitstatus_to_exitcode(ended[pid]) if pid in ended else 1
++        finally:
++            bus.close_sync(None)                                    # WATCH_BUS: the process ends with it
++    finally:
++        context.pop_thread_default()
+diff --git a/tests/test_confine.py b/tests/test_confine.py
+index 254f2b4..fbd1cea 100644
+--- a/tests/test_confine.py
++++ b/tests/test_confine.py
+@@ -1,11 +1,13 @@
+ """confine.py: what an app can and cannot reach. The kernel decides here, so the tests run real processes."""
++import os
++import socket
+ import subprocess
+ import sys
+ from pathlib import Path
+ 
+ import pytest
+ 
+-from apk_starter import confine
++from apk_starter import confine, webproc
+ from apk_starter.apkinfo import ApkInfo
+ from apk_starter.paths import Paths
+ 
+@@ -115,3 +117,52 @@ def test_glib_may_read_what_the_flatpak_can_do(home):
+     confined.sockets.mkdir(parents=True)
+     confined._prepare_home(confined._desktop_config())
+     assert (Path("/.flatpak-info"), confine.READ) in confined._rules()
++
++
++def test_webkit_gets_a_sandbox_and_nothing_else():
++    wanted = webproc.Request(["--watch-bus", "--sandbox", "--forward-fd=41", "--env=A=b=c", "--sandbox-flag=share-gpu",
++                              "--sandbox-flag=allow-dbus", "--sandbox-expose-path-ro=/x", "--directory=/", "WebProcess",
++                              "--sandbox-flag=share-sound"], internet=False)
++    assert wanted.command == ["WebProcess", "--sandbox-flag=share-sound"]
++    assert wanted.flags == webproc.SANDBOX | webproc.WATCH_BUS | webproc.NO_NETWORK
++    assert (wanted.share, wanted.forward, wanted.env) == (4, [0, 1, 2, 41], {"A": "b=c"})
++    assert wanted.expose == [("/x", False)]
++    for argv in (["cat"], ["--host", "cat"], ["--sandbox"], ["--sandbox", "--app-path=/x", "cat"],
++                 ["--", "--sandbox", "cat"]):
++        with pytest.raises(ValueError):
++            webproc.Request(argv, internet=True)
++
++
++def test_webkit_sees_only_what_the_app_may_use(tmp_path):
++    own, other = tmp_path / "own", tmp_path / "other"
++    own.mkdir()
++    other.mkdir()
++    (own / "link").symlink_to(other)
++    shared = tmp_path / "shared"
++    shared.mkdir()
++    rw, ro = webproc.open_exposed([(str(own), True), (str(own / "link"), True), (str(other), False), (str(shared), True),
++                                   (str(shared), False), ("/this_path_doesnt_exist", False)], [own], [shared])
++    assert [os.readlink(f"/proc/self/fd/{fd}") for fd in rw + ro] == [str(own), str(shared)]
++    for fd in rw + ro:
++        os.close(fd)
++
++
++@pytest.mark.skipif(confine.landlock_version() < confine.SOCKETS, reason="needs Linux 7.1")
++def test_only_the_filtered_bus(home, monkeypatch):
++    """The Flatpak's own session bus, where org.freedesktop.portal.Flatpak would start anything, is out of reach."""
++    with socket.socket(socket.AF_UNIX) as bus:
++        bus.bind(str(home / "bus"))
++        bus.listen()
++        monkeypatch.setattr(confine.isolation.Sandbox, "_start_proxy",
++                            lambda self: (setattr(self, "_proxy", subprocess.Popen(["true"])),
++                                          setattr(self, "filtered", socket.socket(socket.AF_UNIX)),
++                                          self.filtered.bind(str(self.bus)), self.filtered.listen()))
++        script = f"import os, socket; socket.socket(socket.AF_UNIX).connect(" \
++                 f"os.environ['DBUS_SESSION_BUS_ADDRESS'][10:]); print('filtered'); " \
++                 f"socket.socket(socket.AF_UNIX).connect({str(home / 'bus')!r})"
++        paths = Paths(home / "data", home / "cache", Path("/app"))
++        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={home / 'bus'}"}
++        with confine.Confined(paths, info(), "id", env, ()) as confined:
++            done = subprocess.run([sys.executable, "-c", script], env=confined.child_env(env), cwd="/",
++                                  preexec_fn=confined.apply, capture_output=True, text=True)
++    assert done.stdout == "filtered\n" and "PermissionError" in done.stderr

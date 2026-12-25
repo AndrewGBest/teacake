@@ -48,7 +48,7 @@ steps = ["tap 9 54", "tap 70 67", "tap 9 67", "tap 50 92", "see 28"]
 name = "Fossify Notes"
 package = "org.fossify.notes"
 kind = "tool"
-steps = ["tap 50 50", "type Milk and bread", "see Milk and bread"]
+steps = ["tap 50 50", "type Milk and bread", "key Return", "type Apples", "see Milk and bread Apples"]
 
 [[app]]
 name = "Fossify Gallery"
@@ -60,7 +60,7 @@ steps = ["wait 5", "tap 12 33", "wait 2", "tap 12 33", "wait 3", "tap 85.7 9.6",
 name = "Markor"
 package = "net.gsantner.markor"
 kind = "tool"
-steps = ["tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "try OK", "tap 41 96", "tap 50 50", "type Hello Markor", "see Hello Markor"]
+steps = ["tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "tap 95 94", "tap OK", "tap 41 96", "tap 50 50", "type Hello Markor", "see Hello Markor"]
 
 [[app]]
 name = "Material Files"

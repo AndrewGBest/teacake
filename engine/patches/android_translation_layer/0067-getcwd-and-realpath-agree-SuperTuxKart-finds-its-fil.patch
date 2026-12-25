@@ -1,0 +1,209 @@
+From 13a10d8d362d663e125b24f176fa42eb289508c6 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 01:30:28 +0000
+Subject: [PATCH] getcwd() and realpath() agree: SuperTuxKart finds its files
+ again; the default app icon for old SDK levels; an adapter that stays off for
+ apps that insist on Bluetooth
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/widgets/AtlEdit.c            |  2 +-
+ .../android/bluetooth/BluetoothAdapter.java   |  5 +-
+ .../android/content/res/Resources.java        |  5 ++
+ .../bluetooth/btservice/AdapterService.java   | 20 +++++++
+ src/main-executable/saved_files.c             | 59 ++++++++++++-------
+ tests/saved_files_test.py                     |  1 +
+ 6 files changed, 68 insertions(+), 24 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/AtlEdit.c b/src/api-impl-jni/widgets/AtlEdit.c
+index 51555da..2a64083 100644
+--- a/src/api-impl-jni/widgets/AtlEdit.c
++++ b/src/api-impl-jni/widgets/AtlEdit.c
+@@ -167,7 +167,7 @@ static void atl_edit_measure(GtkWidget *widget, GtkOrientation orientation, int
+ 		height = MAX(height, edit->min_lines * edit->line_height);
+ 	*natural = height;
+ 	*natural_baseline = edit->baseline;
+-	*minimum_baseline = -1;
++	*minimum_baseline = 0; // as the minimum height
+ }
+ 
+ static GtkSizeRequestMode atl_edit_get_request_mode(GtkWidget *widget)
+diff --git a/src/api-impl/android/bluetooth/BluetoothAdapter.java b/src/api-impl/android/bluetooth/BluetoothAdapter.java
+index dc26104..8869316 100644
+--- a/src/api-impl/android/bluetooth/BluetoothAdapter.java
++++ b/src/api-impl/android/bluetooth/BluetoothAdapter.java
+@@ -91,10 +91,11 @@ public final class BluetoothAdapter {
+ 		mAttributionSource = AdapterService.context().getAttributionSource();
+ 	}
+ 
+-	/* null without Bluetooth (BluetoothManager service missing in AOSP) */
++	/* null without Bluetooth (BluetoothManager service missing in AOSP), except for an app that a device without
++	 * Bluetooth could not even install: such apps do not check for null, so they get an adapter that stays off */
+ 	public static synchronized BluetoothAdapter getDefaultAdapter() {
+ 		if (sAdapter == null) {
+-			if (!AdapterService.isAvailable())
++			if (!AdapterService.isAvailable() && !AdapterService.isRequired())
+ 				return null;
+ 			sAdapter = new BluetoothAdapter();
+ 		}
+diff --git a/src/api-impl/android/content/res/Resources.java b/src/api-impl/android/content/res/Resources.java
+index ff672bf..33b04f0 100644
+--- a/src/api-impl/android/content/res/Resources.java
++++ b/src/api-impl/android/content/res/Resources.java
+@@ -1279,6 +1279,11 @@ public class Resources {
+ 		if (found) {
+ 			return;
+ 		}
++		/* aapt puts the framework's default app icon into drawable-v26 only, as an adaptive icon, so an app that sees
++		 * an older SDK_INT does not find it. The same icon is there as pictures. */
++		if (id == com.android.internal.R.drawable.sym_def_app_icon && mAssets.getResourceValue(com.android.internal.R.mipmap.sym_def_app_icon, 0, outValue, resolveRefs)) {
++			return;
++		}
+ 		if (mSystem != null && mSystem.mAssets == this.mAssets)
+ 			throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id) + " (System assets)");
+ 		throw new NotFoundException("Resource ID #0x" + Integer.toHexString(id));
+diff --git a/src/api-impl/com/android/bluetooth/btservice/AdapterService.java b/src/api-impl/com/android/bluetooth/btservice/AdapterService.java
+index f63fc1e..2237c21 100644
+--- a/src/api-impl/com/android/bluetooth/btservice/AdapterService.java
++++ b/src/api-impl/com/android/bluetooth/btservice/AdapterService.java
+@@ -1,14 +1,17 @@
+ package com.android.bluetooth.btservice;
+ 
+ import android.Manifest;
++import android.atl.ATLLoadedApp;
+ import android.bluetooth.BluetoothAdapter;
+ import android.bluetooth.BluetoothClass;
+ import android.bluetooth.BluetoothDevice;
+ import android.bluetooth.BluetoothProfile;
+ import android.content.Context;
+ import android.content.Intent;
++import android.content.pm.FeatureInfo;
+ import android.content.pm.PackageInfo;
+ import android.content.pm.PackageManager;
++import android.content.pm.PackageParser;
+ import android.os.Build;
+ import android.os.Handler;
+ import android.os.Looper;
+@@ -88,6 +91,23 @@ public final class AdapterService implements Bluez.Observer {
+ 		return b.isPresent() && b.adapterPath() != null;
+ 	}
+ 
++	/* true if the app asks for a device with Bluetooth: with uses-feature, or, as aapt and the stores count it, with a
++	 * Bluetooth permission and no word on the feature */
++	public static boolean isRequired() {
++		PackageParser.Package pkg = ATLLoadedApp.getPrimaryApplication().pkg;
++		boolean mentioned = false;
++		if (pkg.reqFeatures != null) {
++			for (FeatureInfo feature : pkg.reqFeatures) {
++				if (!PackageManager.FEATURE_BLUETOOTH.equals(feature.name) && !PackageManager.FEATURE_BLUETOOTH_LE.equals(feature.name))
++					continue;
++				if ((feature.flags & FeatureInfo.FLAG_REQUIRED) != 0)
++					return true;
++				mentioned = true;
++			}
++		}
++		return !mentioned && (pkg.requestedPermissions.contains(Manifest.permission.BLUETOOTH) || pkg.requestedPermissions.contains(Manifest.permission.BLUETOOTH_CONNECT));
++	}
++
+ 	public Bluez bluez() {
+ 		return bluez;
+ 	}
+diff --git a/src/main-executable/saved_files.c b/src/main-executable/saved_files.c
+index 0d919af..5e570bb 100644
+--- a/src/main-executable/saved_files.c
++++ b/src/main-executable/saved_files.c
+@@ -3,8 +3,9 @@
+  *
+  * In the app's external storage such a directory is a real one that holds links: to everything in the user's folder and
+  * to everything the app saved before. An app that lists or reads it needs nothing more. Only what makes, renames or
+- * deletes an entry in it is caught here, and realpath(), which would tell the app where the links lead: the functions of
+- * glibc with the same names, which this program, as the first one in the search order, replaces for all libraries in it. */
++ * deletes an entry in it is caught here, and realpath() and getcwd(), which would tell the app where the links lead: the
++ * functions of glibc with the same names, which this program, as the first one in the search order, replaces for all
++ * libraries in it. */
+ #ifndef _GNU_SOURCE
+ #define _GNU_SOURCE
+ #endif
+@@ -53,7 +54,7 @@ static struct {
+ };
+ static const char *save_dir; // NULL: nothing is caught
+ 
+-/* folders and what the app knows them as, for realpath() */
++/* folders and what the app knows them as, for realpath() and getcwd() */
+ #define STORAGE "/storage/emulated/0"
+ static struct {
+ 	char *real;
+@@ -519,26 +520,42 @@ int rename(const char *from, const char *to)
+ 	return 0;
+ }
+ 
++/* write what the app knows `path` as to `shown`, which has room for PATH_MAX bytes; false: it knows the path itself */
++static bool show_path(const char *path, char *shown)
++{
++	for (int i = 0; i < shown_count; i++) {
++		size_t len = strlen(shown_as[i].real);
++		if (!strncmp(path, shown_as[i].real, len) && (!path[len] || path[len] == '/'))
++			return snprintf(shown, PATH_MAX, "%s%s", shown_as[i].shown, path + len) < PATH_MAX;
++	}
++	return false;
++}
++
+ char *realpath(const char *path, char *resolved)
+ {
+ 	REAL(realpath);
+-	char *result = real(path, resolved);
+-	for (int i = 0; result && i < shown_count; i++) {
+-		size_t len = strlen(shown_as[i].real);
+-		if (strncmp(result, shown_as[i].real, len) || (result[len] && result[len] != '/'))
+-			continue;
+-		size_t shown_len = strlen(shown_as[i].shown), rest = strlen(result + len);
+-		if (shown_len + rest >= PATH_MAX)
+-			break;
+-		if (!resolved && shown_len > len) { // the caller frees it
+-			char *larger = realloc(result, shown_len + rest + 1);
+-			if (!larger)
+-				break;
+-			result = larger;
+-		}
+-		memmove(result + shown_len, result + len, rest + 1);
+-		memcpy(result, shown_as[i].shown, shown_len);
+-		break;
++	char *result = real(path, resolved), shown[PATH_MAX];
++	if (!result || !show_path(result, shown))
++		return result;
++	if (resolved)
++		return strcpy(resolved, shown);
++	free(result);
++	return strdup(shown); // the caller frees it
++}
++
++/* the same path as realpath(): SuperTuxKart takes the one for the start of the other */
++char *getcwd(char *buf, size_t size)
++{
++	REAL(getcwd);
++	char path[PATH_MAX], shown[PATH_MAX];
++	if (!shown_count || !real(path, sizeof(path)) || !show_path(path, shown))
++		return real(buf, size);
++	size_t needed = strlen(shown) + 1;
++	if ((buf || size) && size < needed) {
++		errno = buf && !size ? EINVAL : ERANGE;
++		return NULL;
+ 	}
+-	return result;
++	if (!buf && !(buf = malloc(size ? size : needed)))
++		return NULL;
++	return memcpy(buf, shown, needed);
+ }
+diff --git a/tests/saved_files_test.py b/tests/saved_files_test.py
+index 863e759..6b937df 100644
+--- a/tests/saved_files_test.py
++++ b/tests/saved_files_test.py
+@@ -15,6 +15,7 @@ def fails(function, *args):
+         return errno.errorcode[e.errno]
+ assert sorted(os.listdir("Music")) == ["Album", "song.mp3"]
+ assert open("Music/song.mp3").read() == "song"
++assert os.path.basename(os.getcwd()) == "app"
+ # the user's files are for reading
+ assert fails(os.unlink, "Music/song.mp3") == "EROFS"
+ assert fails(os.rename, "Music/song.mp3", "Music/other") == "EROFS"

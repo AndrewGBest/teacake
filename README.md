@@ -131,10 +131,14 @@ area of its own that the Linux kernel guards (Landlock and seccomp):
 What this does not do yet:
 
 - Android asks you when an app wants a permission. Here, what the manifest names
-  is granted, except for the three above; you can switch permissions off for each app in APK Starter's window.
-- An app that is made to break out still has ways: it can ask the desktop to
-  start another program in APK Starter's Flatpak, which can read the data of the
-  other Android apps there. On X11, any program can also watch the keyboard.
+  is granted, except for the three above; you can switch permissions off for
+  each app in APK Starter's window.
+- Before Linux 7.1, an app that is made to break out still has a way: it can ask
+  the desktop to start another program in APK Starter's Flatpak, which can read
+  the data of the other Android apps there. From Linux 7.1 on the kernel can
+  guard that way too, and Teacake makes use of it (tested in parts so far, not
+  yet on a computer with that kernel).
+- On X11, any program can watch the keyboard. Wayland does not have this fault.
 - The question for the microphone does not stop an app that is made to break
   out: it can reach the desktop's sound server directly.
 

@@ -1,0 +1,1911 @@
+From 767afd66aa83f4e099eee145f1243c752bafaac1 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 00:52:36 +0000
+Subject: [PATCH] EditText edits texts of several lines in a GtkTextView, with
+ their character spans
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |   1 +
+ src/api-impl-jni/views/android_view_View.c    |  17 +-
+ src/api-impl-jni/widgets/AtlEdit.c            | 827 ++++++++++++++++++
+ src/api-impl-jni/widgets/AtlEdit.h            |  64 ++
+ src/api-impl-jni/widgets/WrapperWidget.c      |   6 +-
+ .../widgets/android_widget_EditText.c         | 332 ++++---
+ .../widgets/android_widget_TextView.c         |  13 +-
+ src/api-impl/android/widget/EditText.java     | 244 +++++-
+ src/api-impl/android/widget/TextView.java     |  11 +-
+ .../css/default-stylesheet.css                |  13 +
+ 10 files changed, 1339 insertions(+), 189 deletions(-)
+ create mode 100644 src/api-impl-jni/widgets/AtlEdit.c
+ create mode 100644 src/api-impl-jni/widgets/AtlEdit.h
+
+diff --git a/meson.build b/meson.build
+index 4ad1dbc..6a2663d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -336,6 +336,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/views/android_view_ViewGroup.c',
+                                                                   	'src/api-impl-jni/views/android_view_ViewTreeObserver.c',
+                                                                   	'src/api-impl-jni/views/android_view_WindowManagerImpl.c',
++                                                                  	'src/api-impl-jni/widgets/AtlEdit.c',
+                                                                   	'src/api-impl-jni/widgets/WrapperWidget.c',
+                                                                   	'src/api-impl-jni/widgets/android_view_SurfaceView.c',
+                                                                   	'src/api-impl-jni/widgets/android_view_SurfaceView_remote.c',
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 1ced6a2..4945b86 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -8,6 +8,7 @@
+ 
+ #include "../app/android_app_Activity.h"
+ #include "../views/AndroidLayout.h"
++#include "../widgets/AtlEdit.h"
+ #include "../widgets/WrapperWidget.h"
+ 
+ #include "../generated_headers/android_view_MotionEvent.h"
+@@ -1369,7 +1370,13 @@ static void on_long_click(GtkGestureLongPress *gesture, double x, double y, gpoi
+ {
+ 	JNIEnv *env = get_jni_env();
+ 	GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+-	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(widget));
++	/* the gesture of an EditText is on the text widget inside of it */
++	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_ancestor(widget, wrapper_widget_get_type()));
++	graphene_point_t point;
++	if (gtk_widget_compute_point(widget, wrapper->child, &GRAPHENE_POINT_INIT(x, y), &point)) {
++		x = point.x;
++		y = point.y;
++	}
+ 
+ 	J__InputTrace__userTouch(env, wrapper->jobj, 1);
+ 	bool ret = J__View__performLongClick(env, wrapper->jobj, x, y);
+@@ -1383,7 +1390,7 @@ static void on_long_click(GtkGestureLongPress *gesture, double x, double y, gpoi
+ 		gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+ 	/* AOSP: the rest of a touch whose long press selected (Editor) belongs to the selection. A GtkText would go on
+ 	 * with its drag from the press and move the selection's end to the pointer: its drag gesture stops here */
+-	if (ret && GTK_IS_TEXT(widget)) {
++	if (ret && (GTK_IS_TEXT(widget) || GTK_IS_TEXT_VIEW(widget))) {
+ 		GListModel *controllers = gtk_widget_observe_controllers(widget);
+ 		for (guint i = 0; i < g_list_model_get_n_items(controllers); i++) {
+ 			GtkEventController *other = g_list_model_get_item(controllers, i);
+@@ -1405,7 +1412,7 @@ static void on_long_click_update(GtkGesture *gesture, GdkEventSequence *sequence
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_nativeSetOnLongClickListener(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+-	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	GtkWidget *widget = atl_edit_inner(GTK_WIDGET(_PTR(widget_ptr)));
+ 	GtkEventController *old_controller = g_object_get_data(G_OBJECT(widget), "on_long_click_listener");
+ 	if (old_controller)
+ 		return;
+@@ -1417,7 +1424,7 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetOnLongClickListener(JNIEn
+ 	gtk_widget_add_controller(widget, controller);
+ 	/* an EditText's GtkText claims the press with its click gesture (cursor, selection), which denies the
+ 	 * sequence to the other gestures of the widget: grouped with it, the long press sees the press as well */
+-	if (GTK_IS_TEXT(widget)) {
++	if (GTK_IS_TEXT(widget) || GTK_IS_TEXT_VIEW(widget)) {
+ 		GListModel *controllers = gtk_widget_observe_controllers(widget);
+ 		for (guint i = 0; i < g_list_model_get_n_items(controllers); i++) {
+ 			GtkEventController *other = g_list_model_get_item(controllers, i);
+@@ -1662,7 +1669,7 @@ JNIEXPORT jboolean JNICALL Java_android_view_View_nativeIsFocused(JNIEnv *env, j
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GtkWidget *wrapper = gtk_widget_get_parent(widget);
+-	return gtk_widget_has_focus(widget) || gtk_widget_has_focus(wrapper);
++	return gtk_widget_has_focus(atl_edit_inner(widget)) || gtk_widget_has_focus(wrapper);
+ }
+ 
+ /* View.clearFocus(): the window has no focus widget then (the focus-out reaches the view as for any other loss) */
+diff --git a/src/api-impl-jni/widgets/AtlEdit.c b/src/api-impl-jni/widgets/AtlEdit.c
+new file mode 100644
+index 0000000..51555da
+--- /dev/null
++++ b/src/api-impl-jni/widgets/AtlEdit.c
+@@ -0,0 +1,827 @@
++#include <math.h>
++
++#include "AtlEdit.h"
++
++/* A GtkTextView asks for the height its text had at the last width; the AtlEdit measures the text itself, and gives
++ * the view what the app's layout grants, which may be less (the text scrolls then). */
++G_DECLARE_FINAL_TYPE(AtlTextView, atl_text_view, ATL, TEXT_VIEW, GtkTextView)
++struct _AtlTextView {
++	GtkTextView parent_instance;
++};
++G_DEFINE_TYPE(AtlTextView, atl_text_view, GTK_TYPE_TEXT_VIEW)
++
++static void atl_text_view_measure(GtkWidget *widget, GtkOrientation orientation, int for_size, int *minimum, int *natural, int *minimum_baseline, int *natural_baseline)
++{
++	*minimum = *natural = 0;
++}
++
++static void atl_text_view_class_init(AtlTextViewClass *class)
++{
++	GTK_WIDGET_CLASS(class)->measure = atl_text_view_measure;
++}
++
++static void atl_text_view_init(AtlTextView *view)
++{
++}
++
++struct _AtlEdit {
++	GtkWidget parent_instance;
++	const struct atl_edit_callbacks *callbacks;
++
++	GtkWidget *text; /* the GtkText of a single line, or NULL */
++
++	/* the GtkTextView of several lines and what belongs to it, or NULL */
++	GtkWidget *scroller;
++	GtkWidget *view;
++	GtkWidget *hint_label;
++	GtkTextBuffer *buffer;
++	guint scroll_policy_idle;
++	PangoAttrList *span_attributes; /* of the spans, for measuring */
++	GPtrArray *span_tags;
++	gboolean composing;
++
++	char *hint;
++	guint32 hint_color;
++	gboolean has_hint_color;
++	float text_size;
++	float xalign, yalign;
++	int min_lines, max_lines;
++	gboolean editable, filtered, password;
++
++	/* the last measures of the text; the serial counts what changes them */
++	guint serial;
++	guint height_serial;
++	int height_width, height, baseline, line_height;
++	guint width_serial;
++	int width;
++};
++G_DEFINE_TYPE(AtlEdit, atl_edit, GTK_TYPE_WIDGET)
++
++GtkWidget *atl_edit_inner(GtkWidget *widget)
++{
++	if (!widget || !ATL_IS_EDIT(widget))
++		return widget;
++	AtlEdit *edit = ATL_EDIT(widget);
++	return edit->text ? edit->text : edit->view;
++}
++
++gboolean atl_edit_get_multiline(AtlEdit *edit)
++{
++	return edit->view != NULL;
++}
++
++/* ---- measuring ---- */
++
++static PangoLayout *make_layout(AtlEdit *edit, int width)
++{
++	char *text = atl_edit_get_text(edit);
++	PangoLayout *layout = gtk_widget_create_pango_layout(edit->view, text);
++	g_free(text);
++	if (edit->span_attributes)
++		pango_layout_set_attributes(layout, edit->span_attributes);
++	pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
++	pango_layout_set_width(layout, width < 0 ? -1 : MAX(width, 1) * PANGO_SCALE);
++	return layout;
++}
++
++/* like GtkTextLayout: the sum of the paragraphs' heights in whole pixels. It wraps a line with the cursor at its end
++ * like one without it. */
++static void measure_height(AtlEdit *edit, int width)
++{
++	if (edit->height_serial == edit->serial && edit->height_width == width)
++		return;
++	PangoLayout *layout = make_layout(edit, width);
++	PangoLayoutIter *iter = pango_layout_get_iter(layout);
++	int height = 0, paragraph = 0;
++	int line_height = 0;
++	edit->baseline = PANGO_PIXELS(pango_layout_iter_get_baseline(iter));
++	do {
++		PangoRectangle line;
++		pango_layout_iter_get_line_extents(iter, NULL, &line);
++		if (pango_layout_iter_get_line_readonly(iter)->is_paragraph_start) {
++			height += PANGO_PIXELS(paragraph);
++			paragraph = 0;
++		}
++		if (!line_height)
++			line_height = PANGO_PIXELS(line.height);
++		paragraph += line.height;
++	} while (pango_layout_iter_next_line(iter));
++	height += PANGO_PIXELS(paragraph);
++	pango_layout_iter_free(iter);
++	g_object_unref(layout);
++	edit->height = height;
++	edit->line_height = line_height;
++	edit->height_width = width;
++	edit->height_serial = edit->serial;
++}
++
++static int measure_width(AtlEdit *edit)
++{
++	if (edit->width_serial != edit->serial) {
++		PangoLayout *layout = make_layout(edit, -1);
++		PangoRectangle extents;
++		pango_layout_get_extents(layout, NULL, &extents);
++		g_object_unref(layout);
++		edit->width = PANGO_PIXELS_CEIL(extents.width);
++		edit->width_serial = edit->serial;
++	}
++	return edit->width;
++}
++
++int atl_edit_get_content_height(AtlEdit *edit, int width)
++{
++	if (!edit->view)
++		return 0;
++	measure_height(edit, width);
++	int height = edit->height;
++	if (gtk_widget_get_child_visible(edit->hint_label)) {
++		int hint_height, minimum_width;
++		gtk_widget_measure(edit->hint_label, GTK_ORIENTATION_HORIZONTAL, -1, &minimum_width, NULL, NULL, NULL);
++		gtk_widget_measure(edit->hint_label, GTK_ORIENTATION_VERTICAL, width < 0 ? -1 : MAX(width, minimum_width), NULL, &hint_height, NULL, NULL);
++		height = MAX(height, hint_height);
++	}
++	return height;
++}
++
++static void atl_edit_measure(GtkWidget *widget, GtkOrientation orientation, int for_size, int *minimum, int *natural, int *minimum_baseline, int *natural_baseline)
++{
++	AtlEdit *edit = ATL_EDIT(widget);
++	if (edit->text) {
++		gtk_widget_measure(edit->text, orientation, for_size, minimum, natural, minimum_baseline, natural_baseline);
++		return;
++	}
++	*minimum = 0;
++	if (orientation == GTK_ORIENTATION_HORIZONTAL) {
++		*natural = measure_width(edit);
++		if (gtk_widget_get_child_visible(edit->hint_label)) {
++			int hint_width;
++			gtk_widget_measure(edit->hint_label, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &hint_width, NULL, NULL);
++			*natural = MAX(*natural, hint_width);
++		}
++		return;
++	}
++	int height = atl_edit_get_content_height(edit, for_size);
++	if (edit->max_lines > 0)
++		height = MIN(height, edit->max_lines * edit->line_height);
++	if (edit->min_lines > 0)
++		height = MAX(height, edit->min_lines * edit->line_height);
++	*natural = height;
++	*natural_baseline = edit->baseline;
++	*minimum_baseline = -1;
++}
++
++static GtkSizeRequestMode atl_edit_get_request_mode(GtkWidget *widget)
++{
++	return ATL_EDIT(widget)->text ? GTK_SIZE_REQUEST_CONSTANT_SIZE : GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
++}
++
++static void atl_edit_size_allocate(GtkWidget *widget, int width, int height, int baseline)
++{
++	AtlEdit *edit = ATL_EDIT(widget);
++	if (edit->text) {
++		gtk_widget_size_allocate(edit->text, &(GtkAllocation){0, 0, width, height}, baseline);
++		return;
++	}
++	/* the vertical gravity, when the text leaves room */
++	int y = 0;
++	if (edit->yalign > 0)
++		y = MAX(0, (int)((height - atl_edit_get_content_height(edit, width)) * edit->yalign));
++	gtk_widget_size_allocate(edit->scroller, &(GtkAllocation){0, y, width, height - y}, -1);
++	if (gtk_widget_get_child_visible(edit->hint_label)) {
++		int minimum_width, minimum_height;
++		gtk_widget_measure(edit->hint_label, GTK_ORIENTATION_HORIZONTAL, -1, &minimum_width, NULL, NULL, NULL);
++		int hint_width = MAX(width, minimum_width);
++		gtk_widget_measure(edit->hint_label, GTK_ORIENTATION_VERTICAL, hint_width, &minimum_height, NULL, NULL, NULL);
++		gtk_widget_size_allocate(edit->hint_label, &(GtkAllocation){0, y, hint_width, MAX(height - y, minimum_height)}, -1);
++	}
++}
++
++static void content_changed(AtlEdit *edit)
++{
++	edit->serial++;
++	gtk_widget_queue_resize(GTK_WIDGET(edit));
++}
++
++static void atl_edit_css_changed(GtkWidget *widget, GtkCssStyleChange *change)
++{
++	GTK_WIDGET_CLASS(atl_edit_parent_class)->css_changed(widget, change);
++	ATL_EDIT(widget)->serial++; /* the font may be another one */
++}
++
++/* ---- focus: the AtlEdit stands for the widget in it ---- */
++
++static gboolean atl_edit_grab_focus(GtkWidget *widget)
++{
++	return gtk_widget_grab_focus(atl_edit_inner(widget));
++}
++
++static gboolean atl_edit_focus(GtkWidget *widget, GtkDirectionType direction)
++{
++	GtkWidget *inner = atl_edit_inner(widget);
++	if (gtk_widget_has_focus(inner) || !gtk_widget_get_can_focus(widget))
++		return FALSE;
++	return gtk_widget_grab_focus(inner);
++}
++
++static void on_has_focus(GObject *inner, GParamSpec *pspec, AtlEdit *edit)
++{
++	g_object_notify(G_OBJECT(edit), "has-focus");
++}
++
++/* ---- the hint of several lines ---- */
++
++static void update_hint(AtlEdit *edit)
++{
++	if (edit->text) {
++		gtk_text_set_placeholder_text(GTK_TEXT(edit->text), edit->hint);
++		if (!edit->has_hint_color)
++			return;
++	} else {
++		gboolean visible = edit->hint && *edit->hint && !edit->composing && gtk_text_buffer_get_char_count(edit->buffer) == 0;
++		gtk_label_set_text(GTK_LABEL(edit->hint_label), edit->hint ? edit->hint : "");
++		gtk_label_set_xalign(GTK_LABEL(edit->hint_label), edit->xalign);
++		if (visible != gtk_widget_get_child_visible(edit->hint_label)) {
++			gtk_widget_set_child_visible(edit->hint_label, visible);
++			gtk_widget_queue_resize(GTK_WIDGET(edit));
++		}
++	}
++	/* the placeholder is an internal label of the GtkText, which neither a style provider nor the attributes of the
++	 * entry reach, so the hint color and the text's attributes go to the label */
++	for (GtkWidget *child = edit->text ? gtk_widget_get_first_child(edit->text) : edit->hint_label; child; child = edit->text ? gtk_widget_get_next_sibling(child) : NULL) {
++		if (!GTK_IS_LABEL(child))
++			continue;
++		PangoAttrList *text_attributes = edit->text ? gtk_text_get_attributes(GTK_TEXT(edit->text)) : NULL;
++		PangoAttrList *attributes = text_attributes ? pango_attr_list_copy(text_attributes) : pango_attr_list_new();
++		if (edit->has_hint_color) {
++			guint32 color = edit->hint_color;
++			pango_attr_list_change(attributes, pango_attr_foreground_new(((color >> 16) & 0xff) * 257, ((color >> 8) & 0xff) * 257, (color & 0xff) * 257));
++			pango_attr_list_change(attributes, pango_attr_foreground_alpha_new(MAX(1, ((color >> 24) & 0xff) * 257)));
++		}
++		gtk_label_set_attributes(GTK_LABEL(child), attributes);
++		pango_attr_list_unref(attributes);
++	}
++}
++
++void atl_edit_set_hint(AtlEdit *edit, const char *hint)
++{
++	g_free(edit->hint);
++	edit->hint = g_strdup(hint);
++	update_hint(edit);
++}
++
++const char *atl_edit_get_hint(AtlEdit *edit)
++{
++	return edit->hint;
++}
++
++void atl_edit_set_hint_color(AtlEdit *edit, guint32 argb)
++{
++	edit->hint_color = argb;
++	edit->has_hint_color = TRUE;
++	update_hint(edit);
++}
++
++/* ---- the text ---- */
++
++static void on_text_changed(GtkEditable *text, AtlEdit *edit)
++{
++	edit->callbacks->changed(edit, gtk_editable_get_text(text));
++}
++
++static void on_text_selection(GObject *text, GParamSpec *pspec, AtlEdit *edit)
++{
++	edit->callbacks->selection_changed(edit);
++}
++
++static void on_text_activate(GtkText *text, AtlEdit *edit)
++{
++	edit->callbacks->enter(edit);
++}
++
++/* InputFilters: if they change what is about to be inserted, insert the filtered text instead (the pattern from the
++ * GtkEditable documentation) */
++static void on_text_insert(GtkEditable *text, const char *inserted, int length, int *position, AtlEdit *edit)
++{
++	if (!edit->filtered)
++		return;
++	char *filtered = edit->callbacks->filter(edit, inserted, length, *position);
++	if (!filtered)
++		return;
++	g_signal_handlers_block_by_func(text, on_text_insert, edit);
++	gtk_editable_insert_text(text, filtered, -1, position);
++	g_signal_handlers_unblock_by_func(text, on_text_insert, edit);
++	g_signal_stop_emission_by_name(text, "insert-text");
++	g_free(filtered);
++}
++
++static void on_buffer_insert(GtkTextBuffer *buffer, GtkTextIter *location, char *inserted, int length, AtlEdit *edit)
++{
++	if (!edit->filtered)
++		return;
++	char *filtered = edit->callbacks->filter(edit, inserted, length, gtk_text_iter_get_offset(location));
++	if (!filtered)
++		return;
++	g_signal_stop_emission_by_name(buffer, "insert-text");
++	g_signal_handlers_block_by_func(buffer, on_buffer_insert, edit);
++	gtk_text_buffer_insert(buffer, location, filtered, -1); // sets the location behind the text
++	g_signal_handlers_unblock_by_func(buffer, on_buffer_insert, edit);
++	g_free(filtered);
++}
++
++static void on_buffer_changed(GtkTextBuffer *buffer, AtlEdit *edit)
++{
++	content_changed(edit);
++	update_hint(edit);
++	char *text = atl_edit_get_text(edit);
++	edit->callbacks->changed(edit, text);
++	g_free(text);
++}
++
++static void on_buffer_mark_set(GtkTextBuffer *buffer, GtkTextIter *location, GtkTextMark *mark, AtlEdit *edit)
++{
++	if (mark == gtk_text_buffer_get_insert(buffer) || mark == gtk_text_buffer_get_selection_bound(buffer))
++		edit->callbacks->selection_changed(edit);
++}
++
++/* typing moves the cursor without setting the mark */
++static void on_buffer_cursor(GObject *buffer, GParamSpec *pspec, AtlEdit *edit)
++{
++	edit->callbacks->selection_changed(edit);
++}
++
++static void on_preedit_changed(GtkTextView *view, char *preedit, AtlEdit *edit)
++{
++	edit->composing = preedit && *preedit;
++	update_hint(edit);
++}
++
++/* Enter goes to the EditText like in a single line: a listener may take it, otherwise it types the line break. The
++ * input method comes first: Enter also ends a composition. */
++static gboolean on_view_key(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state, AtlEdit *edit)
++{
++	if (keyval != GDK_KEY_Return && keyval != GDK_KEY_KP_Enter && keyval != GDK_KEY_ISO_Enter)
++		return GDK_EVENT_PROPAGATE;
++	if (!edit->editable)
++		return GDK_EVENT_PROPAGATE;
++	GdkEvent *event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller));
++	if (!gtk_text_view_im_context_filter_keypress(GTK_TEXT_VIEW(edit->view), event))
++		edit->callbacks->enter(edit);
++	return GDK_EVENT_STOP;
++}
++
++/* a GtkScrolledWindow without scrollbars takes the wheel even when there is nothing to scroll; a scrolling view
++ * around the EditText should get it then */
++static gboolean update_scroll_policy(gpointer user_data)
++{
++	AtlEdit *edit = ATL_EDIT(user_data);
++	edit->scroll_policy_idle = 0;
++	if (edit->scroller) {
++		GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(edit->scroller));
++		gboolean scrolls = gtk_adjustment_get_upper(adjustment) > gtk_adjustment_get_page_size(adjustment);
++		gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(edit->scroller), GTK_POLICY_EXTERNAL, scrolls ? GTK_POLICY_EXTERNAL : GTK_POLICY_NEVER);
++	}
++	return G_SOURCE_REMOVE;
++}
++
++static void on_scroll_range(GtkAdjustment *adjustment, AtlEdit *edit)
++{
++	GtkPolicyType policy;
++	gtk_scrolled_window_get_policy(GTK_SCROLLED_WINDOW(edit->scroller), NULL, &policy);
++	gboolean scrolls = gtk_adjustment_get_upper(adjustment) > gtk_adjustment_get_page_size(adjustment);
++	if (scrolls != (policy == GTK_POLICY_EXTERNAL) && !edit->scroll_policy_idle)
++		edit->scroll_policy_idle = g_idle_add(update_scroll_policy, edit);
++}
++
++static void apply_text_size(AtlEdit *edit)
++{
++	if (edit->text_size <= 0)
++		return;
++	if (edit->text) {
++		PangoAttrList *old_attributes = gtk_text_get_attributes(GTK_TEXT(edit->text));
++		PangoAttrList *attributes = old_attributes ? pango_attr_list_copy(old_attributes) : pango_attr_list_new();
++		pango_attr_list_change(attributes, pango_attr_size_new_absolute(edit->text_size * PANGO_SCALE));
++		gtk_text_set_attributes(GTK_TEXT(edit->text), attributes);
++		pango_attr_list_unref(attributes);
++		return;
++	}
++	/* a text of several lines (also an empty one) and its hint inherit the size */
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++	GtkCssProvider *provider = gtk_css_provider_new();
++	char size[G_ASCII_DTOSTR_BUF_SIZE];
++	g_ascii_formatd(size, sizeof(size), "%.3f", edit->text_size);
++	char *css = g_strdup_printf("* { font-size: %spx; }", size);
++	gtk_css_provider_load_from_string(provider, css);
++	g_free(css);
++	GtkStyleContext *style_context = gtk_widget_get_style_context(GTK_WIDGET(edit));
++	GtkStyleProvider *old_provider = g_object_get_data(G_OBJECT(edit), "text_size_style_provider");
++	if (old_provider)
++		gtk_style_context_remove_provider(style_context, old_provider);
++	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++	g_object_set_data_full(G_OBJECT(edit), "text_size_style_provider", provider, g_object_unref);
++#pragma GCC diagnostic pop
++	content_changed(edit);
++}
++
++void atl_edit_set_text_size(AtlEdit *edit, float size)
++{
++	edit->text_size = size;
++	apply_text_size(edit);
++}
++
++static void apply_alignment(AtlEdit *edit)
++{
++	if (edit->text) {
++		gtk_editable_set_alignment(GTK_EDITABLE(edit->text), edit->xalign);
++		return;
++	}
++	gtk_text_view_set_justification(GTK_TEXT_VIEW(edit->view), edit->xalign == 0.5f ? GTK_JUSTIFY_CENTER : edit->xalign == 1.f ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
++	update_hint(edit);
++	gtk_widget_queue_allocate(GTK_WIDGET(edit));
++}
++
++void atl_edit_set_alignment(AtlEdit *edit, float xalign, float yalign)
++{
++	if (edit->xalign == xalign && edit->yalign == yalign)
++		return;
++	edit->xalign = xalign;
++	edit->yalign = yalign;
++	apply_alignment(edit);
++}
++
++float atl_edit_get_yalign(AtlEdit *edit)
++{
++	return edit->yalign;
++}
++
++void atl_edit_set_lines(AtlEdit *edit, int min_lines, int max_lines)
++{
++	edit->min_lines = min_lines;
++	edit->max_lines = max_lines;
++}
++
++void atl_edit_set_filtered(AtlEdit *edit, gboolean filtered)
++{
++	edit->filtered = filtered;
++}
++
++void atl_edit_set_editable(AtlEdit *edit, gboolean editable)
++{
++	edit->editable = editable;
++	if (edit->text) {
++		gtk_editable_set_editable(GTK_EDITABLE(edit->text), editable);
++	} else {
++		gtk_text_view_set_editable(GTK_TEXT_VIEW(edit->view), editable);
++		gtk_text_view_set_cursor_visible(GTK_TEXT_VIEW(edit->view), editable);
++	}
++}
++
++void atl_edit_set_password(AtlEdit *edit, gboolean password)
++{
++	edit->password = password;
++	if (!edit->text)
++		return;
++	gtk_text_set_visibility(GTK_TEXT(edit->text), !password);
++	gtk_text_set_input_purpose(GTK_TEXT(edit->text), password ? GTK_INPUT_PURPOSE_PASSWORD : GTK_INPUT_PURPOSE_FREE_FORM);
++}
++
++char *atl_edit_get_text(AtlEdit *edit)
++{
++	if (edit->text)
++		return g_strdup(gtk_entry_buffer_get_text(gtk_text_get_buffer(GTK_TEXT(edit->text))));
++	GtkTextIter start, end;
++	gtk_text_buffer_get_bounds(edit->buffer, &start, &end);
++	return gtk_text_buffer_get_text(edit->buffer, &start, &end, TRUE);
++}
++
++void atl_edit_set_text(AtlEdit *edit, const char *text)
++{
++	if (edit->text) {
++		gtk_entry_buffer_set_text(gtk_text_get_buffer(GTK_TEXT(edit->text)), text, -1);
++		return;
++	}
++	char *valid = g_utf8_make_valid(text, -1);
++	/* undo does not bring back the text from before the app's change */
++	gtk_text_buffer_begin_irreversible_action(edit->buffer);
++	gtk_text_buffer_set_text(edit->buffer, valid, -1);
++	gtk_text_buffer_end_irreversible_action(edit->buffer);
++	g_free(valid);
++	GtkTextIter start; // as the new text of a GtkText and of AOSP's EditText: the cursor is at its start
++	gtk_text_buffer_get_start_iter(edit->buffer, &start);
++	gtk_text_buffer_place_cursor(edit->buffer, &start);
++}
++
++void atl_edit_replace_text(AtlEdit *edit, int start, int end, const char *text)
++{
++	if (edit->text) {
++		GtkEditable *editable = GTK_EDITABLE(edit->text);
++		int position = start;
++		gtk_editable_delete_text(editable, start, end);
++		gtk_editable_insert_text(editable, text, -1, &position);
++		gtk_editable_set_position(editable, position);
++		return;
++	}
++	char *valid = g_utf8_make_valid(text, -1);
++	GtkTextIter from, to;
++	gtk_text_buffer_get_iter_at_offset(edit->buffer, &from, start);
++	gtk_text_buffer_get_iter_at_offset(edit->buffer, &to, end);
++	gtk_text_buffer_begin_user_action(edit->buffer);
++	gtk_text_buffer_delete(edit->buffer, &from, &to);
++	gtk_text_buffer_insert(edit->buffer, &from, valid, -1);
++	gtk_text_buffer_place_cursor(edit->buffer, &from);
++	gtk_text_buffer_end_user_action(edit->buffer);
++	gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(edit->view), gtk_text_buffer_get_insert(edit->buffer));
++	g_free(valid);
++}
++
++void atl_edit_get_selection(AtlEdit *edit, int *start, int *end)
++{
++	if (edit->text) {
++		GtkEditable *editable = GTK_EDITABLE(edit->text);
++		if (!gtk_editable_get_selection_bounds(editable, start, end))
++			*start = *end = gtk_editable_get_position(editable);
++		return;
++	}
++	GtkTextIter from, to;
++	gtk_text_buffer_get_selection_bounds(edit->buffer, &from, &to);
++	*start = gtk_text_iter_get_offset(&from);
++	*end = gtk_text_iter_get_offset(&to);
++}
++
++void atl_edit_select(AtlEdit *edit, int start, int end)
++{
++	if (edit->text) {
++		if (start == end)
++			gtk_editable_set_position(GTK_EDITABLE(edit->text), start);
++		else
++			gtk_editable_select_region(GTK_EDITABLE(edit->text), start, end);
++		return;
++	}
++	GtkTextIter bound, insert;
++	gtk_text_buffer_get_iter_at_offset(edit->buffer, &bound, start);
++	gtk_text_buffer_get_iter_at_offset(edit->buffer, &insert, end);
++	gtk_text_buffer_select_range(edit->buffer, &insert, &bound);
++	gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(edit->view), gtk_text_buffer_get_insert(edit->buffer));
++}
++
++gboolean atl_edit_get_cursor(AtlEdit *edit, graphene_rect_t *rect)
++{
++	if (!edit->view)
++		return FALSE;
++	GdkRectangle strong;
++	int x, y;
++	gtk_text_view_get_cursor_locations(GTK_TEXT_VIEW(edit->view), NULL, &strong, NULL);
++	gtk_text_view_buffer_to_window_coords(GTK_TEXT_VIEW(edit->view), GTK_TEXT_WINDOW_WIDGET, strong.x, strong.y, &x, &y);
++	return gtk_widget_compute_bounds(edit->view, GTK_WIDGET(edit), rect) && (graphene_rect_init(rect, rect->origin.x + x, rect->origin.y + y, 1, strong.height), TRUE);
++}
++
++/* ---- spans ---- */
++
++void atl_edit_set_spans(AtlEdit *edit, const struct atl_edit_span *spans, int count)
++{
++	if (!edit->view || (!count && !edit->span_tags->len))
++		return;
++	GtkTextTagTable *table = gtk_text_buffer_get_tag_table(edit->buffer);
++	for (guint i = 0; i < edit->span_tags->len; i++)
++		gtk_text_tag_table_remove(table, edit->span_tags->pdata[i]);
++	g_ptr_array_set_size(edit->span_tags, 0);
++	g_clear_pointer(&edit->span_attributes, pango_attr_list_unref);
++	if (count)
++		edit->span_attributes = pango_attr_list_new();
++	char *text = atl_edit_get_text(edit);
++	int length = gtk_text_buffer_get_char_count(edit->buffer);
++	/* one tag for all spans of the same look: an editor's syntax colours are few, its spans many */
++	GHashTable *tags = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
++	int last_offset = 0;
++	const char *last = text;
++	for (int i = 0; i < count; i++) {
++		const struct atl_edit_span *span = &spans[i];
++		int start = CLAMP(span->start, 0, length), end = CLAMP(span->end, 0, length);
++		if (start >= end)
++			continue;
++		gint64 look = (gint64)span->style << 32 | (guint32)span->value;
++		GtkTextTag *tag = g_hash_table_lookup(tags, &look);
++		if (!tag) {
++			GdkRGBA rgba = {((span->value >> 16) & 0xff) / 255.f, ((span->value >> 8) & 0xff) / 255.f, (span->value & 0xff) / 255.f, ((span->value >> 24) & 0xff) / 255.f};
++			switch (span->style) {
++				case ATL_EDIT_FOREGROUND:
++					tag = gtk_text_buffer_create_tag(edit->buffer, NULL, "foreground-rgba", &rgba, NULL);
++					break;
++				case ATL_EDIT_BACKGROUND:
++					tag = gtk_text_buffer_create_tag(edit->buffer, NULL, "background-rgba", &rgba, NULL);
++					break;
++				case ATL_EDIT_WEIGHT:
++					tag = gtk_text_buffer_create_tag(edit->buffer, NULL, "weight", span->value, NULL);
++					break;
++				case ATL_EDIT_ITALIC:
++					tag = gtk_text_buffer_create_tag(edit->buffer, NULL, "style", PANGO_STYLE_ITALIC, NULL);
++					break;
++				case ATL_EDIT_UNDERLINE:
++					tag = gtk_text_buffer_create_tag(edit->buffer, NULL, "underline", PANGO_UNDERLINE_SINGLE, NULL);
++					break;
++				case ATL_EDIT_STRIKETHROUGH:
++					tag = gtk_text_buffer_create_tag(edit->buffer, NULL, "strikethrough", TRUE, NULL);
++					break;
++				case ATL_EDIT_SCALE:
++					tag = gtk_text_buffer_create_tag(edit->buffer, NULL, "scale", span->value / 1000., NULL);
++					break;
++				case ATL_EDIT_MONOSPACE:
++					tag = gtk_text_buffer_create_tag(edit->buffer, NULL, "family", "monospace", NULL);
++					break;
++				default:
++					continue;
++			}
++			g_ptr_array_add(edit->span_tags, g_object_ref(tag));
++			g_hash_table_insert(tags, g_memdup2(&look, sizeof(look)), tag);
++		}
++		GtkTextIter from, to;
++		gtk_text_buffer_get_iter_at_offset(edit->buffer, &from, start);
++		gtk_text_buffer_get_iter_at_offset(edit->buffer, &to, end);
++		gtk_text_buffer_apply_tag(edit->buffer, tag, &from, &to);
++
++		/* the same for measuring, where the look changes the size */
++		PangoAttribute *attribute = NULL;
++		if (span->style == ATL_EDIT_WEIGHT)
++			attribute = pango_attr_weight_new(span->value);
++		else if (span->style == ATL_EDIT_ITALIC)
++			attribute = pango_attr_style_new(PANGO_STYLE_ITALIC);
++		else if (span->style == ATL_EDIT_SCALE)
++			attribute = pango_attr_scale_new(span->value / 1000.);
++		else if (span->style == ATL_EDIT_MONOSPACE)
++			attribute = pango_attr_family_new("monospace");
++		if (attribute) {
++			last = g_utf8_offset_to_pointer(last, start - last_offset);
++			last_offset = start;
++			attribute->start_index = last - text;
++			attribute->end_index = g_utf8_offset_to_pointer(last, end - start) - text;
++			pango_attr_list_insert(edit->span_attributes, attribute);
++		}
++	}
++	g_hash_table_destroy(tags);
++	g_free(text);
++	content_changed(edit);
++}
++
++/* ---- one line or several ---- */
++
++static void remove_children(AtlEdit *edit)
++{
++	g_clear_handle_id(&edit->scroll_policy_idle, g_source_remove);
++	if (edit->text) {
++		g_signal_handlers_disconnect_by_data(edit->text, edit);
++		g_clear_pointer(&edit->text, gtk_widget_unparent);
++	}
++	if (edit->view) {
++		g_signal_handlers_disconnect_by_data(edit->view, edit);
++		g_signal_handlers_disconnect_by_data(edit->buffer, edit);
++		g_signal_handlers_disconnect_by_data(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(edit->scroller)), edit);
++		g_clear_pointer(&edit->hint_label, gtk_widget_unparent);
++		g_clear_pointer(&edit->scroller, gtk_widget_unparent);
++		edit->view = NULL;
++		edit->buffer = NULL;
++		edit->composing = FALSE;
++		g_ptr_array_set_size(edit->span_tags, 0);
++		g_clear_pointer(&edit->span_attributes, pango_attr_list_unref);
++	}
++}
++
++static void make_text(AtlEdit *edit)
++{
++	edit->text = gtk_text_new();
++	/* GTK selects the whole text when the keyboard focuses a GtkText; AOSP's Editor keeps the selection (only
++	 * setSelectAllOnFocus() selects all, ArrowKeyMovementMethod.onTakeFocus() leaves it for Tab and Down) */
++	g_object_set(gtk_widget_get_settings(edit->text), "gtk-entry-select-on-focus", FALSE, NULL);
++	gtk_widget_set_parent(edit->text, GTK_WIDGET(edit));
++}
++
++static void connect_text(AtlEdit *edit)
++{
++	g_signal_connect(edit->text, "changed", G_CALLBACK(on_text_changed), edit);
++	g_signal_connect(edit->text, "notify::cursor-position", G_CALLBACK(on_text_selection), edit);
++	g_signal_connect(edit->text, "notify::selection-bound", G_CALLBACK(on_text_selection), edit);
++	g_signal_connect(edit->text, "activate", G_CALLBACK(on_text_activate), edit);
++	g_signal_connect(edit->text, "insert-text", G_CALLBACK(on_text_insert), edit);
++	g_signal_connect(edit->text, "notify::has-focus", G_CALLBACK(on_has_focus), edit);
++}
++
++static void make_view(AtlEdit *edit)
++{
++	edit->view = g_object_new(atl_text_view_get_type(), "wrap-mode", GTK_WRAP_WORD_CHAR, NULL);
++	edit->buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(edit->view));
++	edit->scroller = gtk_scrolled_window_new();
++	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(edit->scroller), GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
++	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(edit->scroller), edit->view);
++	gtk_widget_set_parent(edit->scroller, GTK_WIDGET(edit));
++	edit->hint_label = gtk_label_new(NULL);
++	gtk_label_set_wrap(GTK_LABEL(edit->hint_label), TRUE);
++	gtk_label_set_wrap_mode(GTK_LABEL(edit->hint_label), PANGO_WRAP_WORD_CHAR);
++	gtk_label_set_yalign(GTK_LABEL(edit->hint_label), 0);
++	gtk_widget_set_can_target(edit->hint_label, FALSE);
++	gtk_widget_set_child_visible(edit->hint_label, FALSE);
++	gtk_widget_set_parent(edit->hint_label, GTK_WIDGET(edit));
++}
++
++static void connect_view(AtlEdit *edit)
++{
++	g_signal_connect(edit->buffer, "changed", G_CALLBACK(on_buffer_changed), edit);
++	g_signal_connect(edit->buffer, "mark-set", G_CALLBACK(on_buffer_mark_set), edit);
++	g_signal_connect(edit->buffer, "notify::cursor-position", G_CALLBACK(on_buffer_cursor), edit);
++	g_signal_connect(edit->buffer, "insert-text", G_CALLBACK(on_buffer_insert), edit);
++	g_signal_connect(edit->view, "preedit-changed", G_CALLBACK(on_preedit_changed), edit);
++	g_signal_connect(edit->view, "notify::has-focus", G_CALLBACK(on_has_focus), edit);
++	g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(edit->scroller)), "changed", G_CALLBACK(on_scroll_range), edit);
++	GtkEventController *key = gtk_event_controller_key_new();
++	gtk_event_controller_set_propagation_phase(key, GTK_PHASE_CAPTURE);
++	g_signal_connect(key, "key-pressed", G_CALLBACK(on_view_key), edit);
++	gtk_widget_add_controller(edit->view, key);
++}
++
++void atl_edit_set_multiline(AtlEdit *edit, gboolean multiline)
++{
++	if (multiline == (edit->view != NULL))
++		return;
++	char *text = atl_edit_get_text(edit);
++	int start, end;
++	atl_edit_get_selection(edit, &start, &end);
++	gboolean focused = gtk_widget_has_focus(atl_edit_inner(GTK_WIDGET(edit)));
++	gboolean filtered = edit->filtered;
++	edit->filtered = FALSE; // the text has been through the filters
++	remove_children(edit);
++	if (multiline)
++		make_view(edit);
++	else
++		make_text(edit);
++	/* nothing changes for the EditText: the signals are connected afterwards */
++	atl_edit_set_text(edit, text);
++	g_free(text);
++	atl_edit_select(edit, start, end);
++	if (multiline)
++		connect_view(edit);
++	else
++		connect_text(edit);
++	edit->filtered = filtered;
++	atl_edit_set_editable(edit, edit->editable);
++	atl_edit_set_password(edit, edit->password);
++	apply_text_size(edit);
++	apply_alignment(edit);
++	update_hint(edit);
++	content_changed(edit);
++	if (focused)
++		gtk_widget_grab_focus(atl_edit_inner(GTK_WIDGET(edit)));
++}
++
++/* a press beside the lines of a text that its gravity moves down */
++static void on_pressed(GtkGestureClick *gesture, int n_press, double x, double y, AtlEdit *edit)
++{
++	if (edit->view)
++		gtk_widget_grab_focus(edit->view);
++}
++
++GtkWidget *atl_edit_new(const struct atl_edit_callbacks *callbacks)
++{
++	AtlEdit *edit = g_object_new(atl_edit_get_type(), "focusable", TRUE, NULL);
++	edit->callbacks = callbacks;
++	make_text(edit);
++	connect_text(edit);
++	GtkGesture *click = gtk_gesture_click_new();
++	g_signal_connect(click, "pressed", G_CALLBACK(on_pressed), edit);
++	gtk_widget_add_controller(GTK_WIDGET(edit), GTK_EVENT_CONTROLLER(click));
++	return GTK_WIDGET(edit);
++}
++
++static void atl_edit_dispose(GObject *object)
++{
++	remove_children(ATL_EDIT(object));
++	G_OBJECT_CLASS(atl_edit_parent_class)->dispose(object);
++}
++
++static void atl_edit_finalize(GObject *object)
++{
++	AtlEdit *edit = ATL_EDIT(object);
++	g_ptr_array_unref(edit->span_tags);
++	g_free(edit->hint);
++	G_OBJECT_CLASS(atl_edit_parent_class)->finalize(object);
++}
++
++static void atl_edit_class_init(AtlEditClass *class)
++{
++	GObjectClass *object_class = G_OBJECT_CLASS(class);
++	GtkWidgetClass *widget_class = GTK_WIDGET_CLASS(class);
++	object_class->dispose = atl_edit_dispose;
++	object_class->finalize = atl_edit_finalize;
++	widget_class->measure = atl_edit_measure;
++	widget_class->get_request_mode = atl_edit_get_request_mode;
++	widget_class->size_allocate = atl_edit_size_allocate;
++	widget_class->css_changed = atl_edit_css_changed;
++	widget_class->grab_focus = atl_edit_grab_focus;
++	widget_class->focus = atl_edit_focus;
++	gtk_widget_class_set_css_name(widget_class, "atl-edit");
++}
++
++static void atl_edit_init(AtlEdit *edit)
++{
++	edit->span_tags = g_ptr_array_new_with_free_func(g_object_unref);
++	edit->editable = TRUE;
++	edit->min_lines = edit->max_lines = -1;
++	edit->serial = 1;
++}
+diff --git a/src/api-impl-jni/widgets/AtlEdit.h b/src/api-impl-jni/widgets/AtlEdit.h
+new file mode 100644
+index 0000000..09fe53f
+--- /dev/null
++++ b/src/api-impl-jni/widgets/AtlEdit.h
+@@ -0,0 +1,64 @@
++#ifndef ATL_EDIT_H
++#define ATL_EDIT_H
++
++#include <gtk/gtk.h>
++
++/** AtlEdit:
++ * The widget of an EditText. A single line (or a password) is edited in a GtkText, a text of several lines in a
++ * GtkTextView, because a GtkText cannot show a line break. The one in use is made when the EditText says which it
++ * needs; text, selection, size and hint go along when that changes. Offsets are in characters. */
++G_DECLARE_FINAL_TYPE(AtlEdit, atl_edit, ATL, EDIT, GtkWidget)
++
++struct atl_edit_callbacks {
++	void (*changed)(AtlEdit *edit, const char *text);
++	void (*selection_changed)(AtlEdit *edit);
++	/* the text to insert instead of the given one (to be freed), or NULL to insert that */
++	char *(*filter)(AtlEdit *edit, const char *text, int length, int position);
++	void (*enter)(AtlEdit *edit);
++};
++
++GtkWidget *atl_edit_new(const struct atl_edit_callbacks *callbacks);
++
++/* the GtkText or the GtkTextView, which has the keyboard focus and the gestures; any other widget is returned as it is */
++GtkWidget *atl_edit_inner(GtkWidget *widget);
++
++gboolean atl_edit_get_multiline(AtlEdit *edit);
++void atl_edit_set_multiline(AtlEdit *edit, gboolean multiline);
++char *atl_edit_get_text(AtlEdit *edit);
++void atl_edit_set_text(AtlEdit *edit, const char *text);
++void atl_edit_replace_text(AtlEdit *edit, int start, int end, const char *text);
++void atl_edit_get_selection(AtlEdit *edit, int *start, int *end);
++void atl_edit_select(AtlEdit *edit, int start, int end);
++void atl_edit_set_filtered(AtlEdit *edit, gboolean filtered);
++void atl_edit_set_editable(AtlEdit *edit, gboolean editable);
++void atl_edit_set_password(AtlEdit *edit, gboolean password);
++void atl_edit_set_hint(AtlEdit *edit, const char *hint);
++const char *atl_edit_get_hint(AtlEdit *edit);
++void atl_edit_set_hint_color(AtlEdit *edit, guint32 argb);
++void atl_edit_set_text_size(AtlEdit *edit, float size);
++void atl_edit_set_alignment(AtlEdit *edit, float xalign, float yalign);
++float atl_edit_get_yalign(AtlEdit *edit);
++/* the height limits in lines of a text of several lines, -1 for none */
++void atl_edit_set_lines(AtlEdit *edit, int min_lines, int max_lines);
++/* the height the text needs at the given width */
++int atl_edit_get_content_height(AtlEdit *edit, int width);
++/* the cursor's rectangle in the edit's coordinates */
++gboolean atl_edit_get_cursor(AtlEdit *edit, graphene_rect_t *rect);
++
++/* the look of a part of a text of several lines (the character spans); they replace the ones from before */
++enum atl_edit_style {
++	ATL_EDIT_FOREGROUND, /* value: ARGB */
++	ATL_EDIT_BACKGROUND, /* value: ARGB */
++	ATL_EDIT_WEIGHT,     /* value: the weight */
++	ATL_EDIT_ITALIC,
++	ATL_EDIT_UNDERLINE,
++	ATL_EDIT_STRIKETHROUGH,
++	ATL_EDIT_SCALE, /* value: thousandths */
++	ATL_EDIT_MONOSPACE,
++};
++struct atl_edit_span {
++	int style, start, end, value;
++};
++void atl_edit_set_spans(AtlEdit *edit, const struct atl_edit_span *spans, int count);
++
++#endif
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 0ffacf1..8962f05 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -6,6 +6,7 @@
+ 
+ #include "../generated_headers/android_view_View.h"
+ 
++#include "AtlEdit.h"
+ #include "WrapperWidget.h"
+ #include "src/api-impl-jni/views/AndroidLayout.h"
+ 
+@@ -1133,13 +1134,14 @@ static void focus_visible_changed_cb(GtkWindow *window, GParamSpec *pspec, gpoin
+ 
+ static void focus_changed_cb(GtkWidget *widget, GParamSpec *pspec, WrapperWidget *wrapper)
+ {
+-	gboolean focused = gtk_widget_has_focus(GTK_WIDGET(wrapper)) || (wrapper->child && gtk_widget_has_focus(wrapper->child));
++	GtkWidget *child = atl_edit_inner(wrapper->child); // where an EditText has the focus
++	gboolean focused = gtk_widget_has_focus(GTK_WIDGET(wrapper)) || (child && gtk_widget_has_focus(child));
+ 	GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(wrapper));
+ 	/* the GTK focus moves between the wrapper and its child (GTK's popovers and keyboard navigation
+ 	 * pick one, View.requestFocus() may pick the other): GTK takes it from the one before it gives it
+ 	 * to the other, but the view keeps the focus, as on AOSP (Compose drops its focused node on a loss) */
+ 	GtkWidget *root_focus = root ? gtk_root_get_focus(root) : NULL;
+-	if (!focused && root_focus && (root_focus == GTK_WIDGET(wrapper) || root_focus == wrapper->child))
++	if (!focused && root_focus && (root_focus == GTK_WIDGET(wrapper) || root_focus == child))
+ 		return;
+ 	if (focused == wrapper->has_focus)
+ 		return;
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index e58adbb..11b6919 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -3,14 +3,11 @@
+ #include "../defines.h"
+ #include "../util.h"
+ 
++#include "AtlEdit.h"
+ #include "WrapperWidget.h"
+ 
+ #include "../generated_headers/android_widget_EditText.h"
+ 
+-static void changed_cb(GtkEditable *self, gpointer user_data);
+-static void selection_changed_cb(GObject *self, GParamSpec *pspec, gpointer user_data);
+-static void on_activate(GtkText *gtk_text, gpointer user_data);
+-
+ /* A click that gives the text the focus: what is selected then (setSelectAllOnFocus(), or the app itself, as Chromium's
+  * address bar does) stays selected, as AOSP does with Editor.mTouchFocusSelected. GTK puts the cursor where the click
+  * was after it has moved the focus, so the selection is set again after the click. */
+@@ -19,109 +16,160 @@ struct focus_click {
+ 	int start, end;
+ };
+ 
+-static struct focus_click *focus_click_of(gpointer gtk_text)
++static struct focus_click *focus_click_of(gpointer edit)
+ {
+-	return g_object_get_data(G_OBJECT(gtk_text), "atl-focus-click");
++	return g_object_get_data(G_OBJECT(edit), "atl-focus-click");
+ }
+ 
+-static gboolean select_after_click(gpointer gtk_text)
++static gboolean select_after_click(gpointer edit)
+ {
+-	struct focus_click *click = focus_click_of(gtk_text);
+-	if (click->active && click->start != click->end && !gtk_editable_get_selection_bounds(GTK_EDITABLE(gtk_text), NULL, NULL))
+-		gtk_editable_select_region(GTK_EDITABLE(gtk_text), click->start, click->end);
++	struct focus_click *click = focus_click_of(edit);
++	int start, end;
++	atl_edit_get_selection(ATL_EDIT(edit), &start, &end);
++	if (click->active && click->start != click->end && start == end)
++		atl_edit_select(ATL_EDIT(edit), click->start, click->end);
+ 	click->active = FALSE;
+ 	return G_SOURCE_REMOVE;
+ }
+ 
+-static void click_pressed_cb(GtkGestureClick *gesture, int n_press, double x, double y, gpointer gtk_text)
++static void click_pressed_cb(GtkGestureClick *gesture, int n_press, double x, double y, gpointer edit)
+ {
+-	struct focus_click *click = focus_click_of(gtk_text);
+-	click->active = n_press == 1 && !gtk_widget_has_focus(gtk_text);
++	struct focus_click *click = focus_click_of(edit);
++	click->active = n_press == 1 && !gtk_widget_has_focus(atl_edit_inner(edit));
+ 	click->start = click->end = 0;
+ }
+ 
+-static void click_released_cb(GtkGestureClick *gesture, int n_press, double x, double y, gpointer gtk_text)
++static void click_released_cb(GtkGestureClick *gesture, int n_press, double x, double y, gpointer edit)
+ {
+-	if (focus_click_of(gtk_text)->active)
+-		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, select_after_click, g_object_ref(gtk_text), g_object_unref);
++	if (focus_click_of(edit)->active)
++		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, select_after_click, g_object_ref(edit), g_object_unref);
+ }
+ 
+-JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
++/* Like on AOSP, the EditText keeps its TextWatchers and its OnEditorActionListener; the AtlEdit only knows the
++ * EditText, through the weak reference of its WrapperWidget. A global reference from the widget to a listener would
++ * keep the listener's view tree alive for good: the widget is released only when the EditText is finalized, which
++ * that reference prevents. */
++static jobject get_edit_text(JNIEnv *env, AtlEdit *edit)
+ {
+-	GtkWidget *wrapper = g_object_ref_sink(wrapper_widget_new());
+-	GtkWidget *gtk_text = gtk_text_new();
+-	/* GTK selects the whole text when the keyboard focuses a GtkText; AOSP's Editor keeps the selection (only
+-	 * setSelectAllOnFocus() selects all, ArrowKeyMovementMethod.onTakeFocus() leaves it for Tab and Down) */
+-	g_object_set(gtk_widget_get_settings(gtk_text), "gtk-entry-select-on-focus", FALSE, NULL);
+-	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), gtk_text);
+-	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
+-	/* InputTrace: the text the user types, whether or not the app has a TextWatcher */
+-	g_signal_connect(GTK_EDITABLE(gtk_text), "changed", G_CALLBACK(changed_cb), NULL);
+-	/* TextView.onSelectionChanged(): the cursor or the selection moved */
+-	g_signal_connect(gtk_text, "notify::cursor-position", G_CALLBACK(selection_changed_cb), NULL);
+-	g_signal_connect(gtk_text, "notify::selection-bound", G_CALLBACK(selection_changed_cb), NULL);
+-	g_signal_connect(gtk_text, "activate", G_CALLBACK(on_activate), NULL);
+-	g_object_set_data_full(G_OBJECT(gtk_text), "atl-focus-click", g_new0(struct focus_click, 1), g_free);
+-	GtkGesture *click = gtk_gesture_click_new();
+-	gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+-	g_signal_connect(click, "pressed", G_CALLBACK(click_pressed_cb), gtk_text);
+-	g_signal_connect(click, "released", G_CALLBACK(click_released_cb), gtk_text);
+-	gtk_widget_add_controller(gtk_text, GTK_EVENT_CONTROLLER(click));
+-	wrapper_widget_register_invalidation_listener(WRAPPER_WIDGET(wrapper));
+-	return _INTPTR(gtk_text);
++	return (*env)->NewLocalRef(env, WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(edit)))->jobj);
+ }
+ 
+-JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getText(JNIEnv *env, jobject this, jlong widget_ptr)
++static void print_exception(JNIEnv *env)
+ {
+-	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-	const char *text = gtk_entry_buffer_get_text(gtk_text_get_buffer(gtk_text));
+-	return _JSTRING(text);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++	}
+ }
+ 
+-/* Like on AOSP, the EditText keeps its TextWatchers and its OnEditorActionListener; the GtkText only
+- * knows the EditText, through the weak reference of its WrapperWidget. A global reference from the
+- * widget to a listener would keep the listener's view tree alive for good: the widget is released
+- * only when the EditText is finalized, which that reference prevents. */
+-static jobject get_edit_text(JNIEnv *env, GtkWidget *gtk_text)
++/* InputTrace: the text the user types, whether or not the app has a TextWatcher */
++static void on_changed(AtlEdit *edit, const char *text)
+ {
+-	return (*env)->NewLocalRef(env, WRAPPER_WIDGET(gtk_widget_get_parent(gtk_text))->jobj);
++	JNIEnv *env = get_jni_env();
++	jobject this = get_edit_text(env, edit);
++	if (!this)
++		return;
++	jstring text_jstr = _JSTRING(text);
++	J__EditText__sendTextChanged(env, this, text_jstr);
++	print_exception(env);
++	(*env)->DeleteLocalRef(env, text_jstr);
++	(*env)->DeleteLocalRef(env, this);
+ }
+ 
+-static void changed_cb(GtkEditable *self, gpointer user_data)
++/* TextView.onSelectionChanged(): the cursor or the selection moved */
++static void on_selection_changed(AtlEdit *edit)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	jobject this = get_edit_text(env, GTK_WIDGET(self));
++	jobject this = get_edit_text(env, edit);
+ 	if (!this)
+ 		return;
+-	J__EditText__sendTextChanged(env, this, _JSTRING(gtk_editable_get_text(self)));
+-	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
+-		(*env)->ExceptionClear(env);
++	J__EditText__sendSelectionChanged(env, this);
++	print_exception(env);
++	(*env)->DeleteLocalRef(env, this);
++}
++
++/* InputFilters: the EditText filters what is about to be inserted */
++static char *on_filter(AtlEdit *edit, const char *text, int length, int position)
++{
++	JNIEnv *env = get_jni_env();
++	jobject this = get_edit_text(env, edit);
++	if (!this)
++		return NULL;
++	char *result = NULL;
++	char *source = length < 0 ? g_strdup(text) : g_strndup(text, length);
++	jstring source_jstr = _JSTRING(source);
++	g_free(source);
++	jstring filtered = J__EditText__filterInsertion(env, this, source_jstr, position);
++	print_exception(env);
++	if (filtered) {
++		const char *str = (*env)->GetStringUTFChars(env, filtered, NULL);
++		result = g_strdup(str);
++		(*env)->ReleaseStringUTFChars(env, filtered, str);
++		(*env)->DeleteLocalRef(env, filtered);
+ 	}
++	(*env)->DeleteLocalRef(env, source_jstr);
+ 	(*env)->DeleteLocalRef(env, this);
++	return result;
+ }
+ 
+-static void selection_changed_cb(GObject *self, GParamSpec *pspec, gpointer user_data)
++/* GTK's text widgets take Enter (unless the input method took it). On AOSP a hardware Enter goes down and up through
++ * View.dispatchKeyEvent() of the focused EditText: the OnKeyListener, then TextView.onKeyDown() and onKeyUp(), which
++ * run the editor action or type the line break (EditText.sendEnterKey()) */
++static void on_enter(AtlEdit *edit)
+ {
+ 	JNIEnv *env = get_jni_env();
+-	jobject this = get_edit_text(env, GTK_WIDGET(self));
++	jobject this = get_edit_text(env, edit);
+ 	if (!this)
+ 		return;
+-	J__EditText__sendSelectionChanged(env, this);
+-	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
+-		(*env)->ExceptionClear(env);
+-	}
++	GdkDevice *keyboard = gdk_seat_get_keyboard(gdk_display_get_default_seat(gtk_widget_get_display(GTK_WIDGET(edit))));
++	/* the release of Enter still comes to a wrapper's key controller: it has been sent already */
++	atl_enter_was_sent();
++	J__EditText__sendEnterKey(env, this, keyboard ? atl_android_meta_state(gdk_device_get_modifier_state(keyboard)) : 0);
++	print_exception(env);
+ 	(*env)->DeleteLocalRef(env, this);
+ }
+ 
++static const struct atl_edit_callbacks callbacks = {
++	.changed = on_changed,
++	.selection_changed = on_selection_changed,
++	.filter = on_filter,
++	.enter = on_enter,
++};
++
++JNIEXPORT jlong JNICALL Java_android_widget_EditText_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
++{
++	GtkWidget *wrapper = g_object_ref_sink(wrapper_widget_new());
++	GtkWidget *edit = atl_edit_new(&callbacks);
++	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), edit);
++	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
++	g_object_set_data_full(G_OBJECT(edit), "atl-focus-click", g_new0(struct focus_click, 1), g_free);
++	GtkGesture *click = gtk_gesture_click_new();
++	gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
++	g_signal_connect(click, "pressed", G_CALLBACK(click_pressed_cb), edit);
++	g_signal_connect(click, "released", G_CALLBACK(click_released_cb), edit);
++	gtk_widget_add_controller(edit, GTK_EVENT_CONTROLLER(click));
++	wrapper_widget_register_invalidation_listener(WRAPPER_WIDGET(wrapper));
++	return _INTPTR(edit);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setMultiline(JNIEnv *env, jobject this, jlong widget_ptr, jboolean multiline)
++{
++	atl_edit_set_multiline(ATL_EDIT(_PTR(widget_ptr)), multiline);
++}
++
++JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getText(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	char *text = atl_edit_get_text(ATL_EDIT(_PTR(widget_ptr)));
++	jstring text_jstr = _JSTRING(text);
++	g_free(text);
++	return text_jstr;
++}
++
+ /* the selection as {start, end} in characters (not UTF-16 units); both are the cursor if nothing is selected */
+ JNIEXPORT jintArray JNICALL Java_android_widget_EditText_native_1getSelectionBounds(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+-	GtkEditable *editable = GTK_EDITABLE(_PTR(widget_ptr));
+ 	int start, end;
+-	if (!gtk_editable_get_selection_bounds(editable, &start, &end))
+-		start = end = gtk_editable_get_position(editable);
++	atl_edit_get_selection(ATL_EDIT(_PTR(widget_ptr)), &start, &end);
+ 	jint bounds[2] = {start, end};
+ 	jintArray result = (*env)->NewIntArray(env, 2);
+ 	(*env)->SetIntArrayRegion(env, result, 0, 2, bounds);
+@@ -130,155 +178,99 @@ JNIEXPORT jintArray JNICALL Java_android_widget_EditText_native_1getSelectionBou
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setSelectionBounds(JNIEnv *env, jobject this, jlong widget_ptr, jint start, jint end)
+ {
+-	GtkEditable *editable = GTK_EDITABLE(_PTR(widget_ptr));
+-	struct focus_click *click = focus_click_of(editable);
+-	if (click && click->active) {
++	AtlEdit *edit = ATL_EDIT(_PTR(widget_ptr));
++	struct focus_click *click = focus_click_of(edit);
++	if (click->active) {
+ 		click->start = start;
+ 		click->end = end;
+ 	}
+-	if (start == end)
+-		gtk_editable_set_position(editable, start);
+-	else
+-		gtk_editable_select_region(editable, start, end);
+-}
+-
+-JNIEXPORT void JNICALL Java_android_widget_EditText_native_1addTextChangedListener(JNIEnv *env, jobject this, jlong widget_ptr, jobject listener)
+-{
+-	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-	if (!g_signal_handler_find(gtk_text, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, changed_cb, NULL))
+-		g_signal_connect(GTK_EDITABLE(gtk_text), "changed", G_CALLBACK(changed_cb), NULL);
+-}
+-
+-/* InputFilters: the EditText filters what is about to be inserted; if that changes the text, insert
+- * the filtered text instead (the pattern from the GtkEditable documentation) */
+-static void insert_text_cb(GtkEditable *editable, const char *text, int length, int *position, gpointer user_data)
+-{
+-	JNIEnv *env = get_jni_env();
+-	jobject this = get_edit_text(env, GTK_WIDGET(editable));
+-	if (!this)
+-		return;
+-	char *source = length < 0 ? g_strdup(text) : g_strndup(text, length);
+-	jstring source_jstr = _JSTRING(source);
+-	g_free(source);
+-	jstring filtered = J__EditText__filterInsertion(env, this, source_jstr, *position);
+-	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
+-		(*env)->ExceptionClear(env);
+-	}
+-	if (filtered) {
+-		const char *str = (*env)->GetStringUTFChars(env, filtered, NULL);
+-		g_signal_handlers_block_by_func(editable, insert_text_cb, user_data);
+-		gtk_editable_insert_text(editable, str, -1, position);
+-		g_signal_handlers_unblock_by_func(editable, insert_text_cb, user_data);
+-		g_signal_stop_emission_by_name(editable, "insert-text");
+-		(*env)->ReleaseStringUTFChars(env, filtered, str);
+-		(*env)->DeleteLocalRef(env, filtered);
+-	}
+-	(*env)->DeleteLocalRef(env, source_jstr);
+-	(*env)->DeleteLocalRef(env, this);
++	atl_edit_select(edit, start, end);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setFiltered(JNIEnv *env, jobject this, jlong widget_ptr, jboolean filtered)
+ {
+-	GtkEditable *editable = GTK_EDITABLE(_PTR(widget_ptr));
+-	gboolean connected = g_signal_handler_find(editable, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, insert_text_cb, NULL);
+-	if (filtered && !connected)
+-		g_signal_connect(editable, "insert-text", G_CALLBACK(insert_text_cb), NULL);
+-	else if (!filtered && connected)
+-		g_signal_handlers_disconnect_by_func(editable, insert_text_cb, NULL);
++	atl_edit_set_filtered(ATL_EDIT(_PTR(widget_ptr)), filtered);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setEditable(JNIEnv *env, jobject this, jlong widget_ptr, jboolean editable)
+ {
+-	gtk_editable_set_editable(GTK_EDITABLE(_PTR(widget_ptr)), editable);
+-}
+-
+-/* GtkText takes Enter as its activate signal (unless the input method took it). On AOSP a hardware Enter goes down
+- * and up through View.dispatchKeyEvent() of the focused EditText: the OnKeyListener, then TextView.onKeyDown() and
+- * onKeyUp(), which run the editor action (EditText.sendEnterKey()) */
+-static void on_activate(GtkText *gtk_text, gpointer user_data)
+-{
+-	JNIEnv *env = get_jni_env();
+-	jobject this = get_edit_text(env, GTK_WIDGET(gtk_text));
+-	if (!this)
+-		return;
+-	GdkDevice *keyboard = gdk_seat_get_keyboard(gdk_display_get_default_seat(gtk_widget_get_display(GTK_WIDGET(gtk_text))));
+-	/* the release of Enter still comes to a wrapper's key controller: it has been sent already */
+-	atl_enter_was_sent();
+-	J__EditText__sendEnterKey(env, this, keyboard ? atl_android_meta_state(gdk_device_get_modifier_state(keyboard)) : 0);
+-	if ((*env)->ExceptionCheck(env)) {
+-		(*env)->ExceptionDescribe(env);
+-		(*env)->ExceptionClear(env);
+-	}
+-	(*env)->DeleteLocalRef(env, this);
++	atl_edit_set_editable(ATL_EDIT(_PTR(widget_ptr)), editable);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setPassword(JNIEnv *env, jobject this, jlong widget_ptr, jboolean password)
+ {
+-	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-	gtk_text_set_visibility(gtk_text, !password);
+-	gtk_text_set_input_purpose(gtk_text, password ? GTK_INPUT_PURPOSE_PASSWORD : GTK_INPUT_PURPOSE_FREE_FORM);
++	atl_edit_set_password(ATL_EDIT(_PTR(widget_ptr)), password);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setText(JNIEnv *env, jobject this, jlong widget_ptr, jstring text_jstr)
+ {
+-	const char *gtk_text = (*env)->GetStringUTFChars(env, text_jstr, NULL);
+-	jsize length = (*env)->GetStringUTFLength(env, text_jstr);
+-	gtk_entry_buffer_set_text(gtk_text_get_buffer(GTK_TEXT(_PTR(widget_ptr))), gtk_text, length);
+-	(*env)->ReleaseStringUTFChars(env, text_jstr, gtk_text);
++	const char *text = (*env)->GetStringUTFChars(env, text_jstr, NULL);
++	atl_edit_set_text(ATL_EDIT(_PTR(widget_ptr)), text);
++	(*env)->ReleaseStringUTFChars(env, text_jstr, text);
+ }
+ 
+ /* replace the characters [start, end) by text as an edit of the user would, the cursor after it */
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1replaceText(JNIEnv *env, jobject this, jlong widget_ptr, jint start, jint end, jstring text_jstr)
+ {
+-	GtkEditable *editable = GTK_EDITABLE(_PTR(widget_ptr));
+ 	const char *text = (*env)->GetStringUTFChars(env, text_jstr, NULL);
+-	int position = start;
+-	gtk_editable_delete_text(editable, start, end);
+-	gtk_editable_insert_text(editable, text, -1, &position);
+-	gtk_editable_set_position(editable, position);
++	atl_edit_replace_text(ATL_EDIT(_PTR(widget_ptr)), start, end, text);
+ 	(*env)->ReleaseStringUTFChars(env, text_jstr, text);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setHint(JNIEnv *env, jobject this, jlong widget_ptr, jstring text_jstr)
+ {
+ 	const char *text = (*env)->GetStringUTFChars(env, text_jstr, NULL);
+-	gtk_text_set_placeholder_text(GTK_TEXT(_PTR(widget_ptr)), text);
++	atl_edit_set_hint(ATL_EDIT(_PTR(widget_ptr)), text);
+ 	(*env)->ReleaseStringUTFChars(env, text_jstr, text);
+ }
+ 
+ JNIEXPORT jstring JNICALL Java_android_widget_EditText_native_1getHint(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+-	GtkText *gtk_text = GTK_TEXT(_PTR(widget_ptr));
+-	const char *text = gtk_text_get_placeholder_text(gtk_text);
++	const char *text = atl_edit_get_hint(ATL_EDIT(_PTR(widget_ptr)));
+ 	return _JSTRING(text);
+ }
+ 
+-/* like TextView, the size goes into the text's Pango attributes */
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setTextSize(JNIEnv *env, jobject this, jlong widget_ptr, jfloat size)
+ {
+-	GtkText *text = GTK_TEXT(_PTR(widget_ptr));
+-	PangoAttrList *old_attrs = gtk_text_get_attributes(text);
+-	PangoAttrList *attrs = old_attrs ? pango_attr_list_copy(old_attrs) : pango_attr_list_new();
+-
+-	pango_attr_list_change(attrs, pango_attr_size_new_absolute(size * PANGO_SCALE));
+-	gtk_text_set_attributes(text, attrs);
+-	pango_attr_list_unref(attrs);
++	atl_edit_set_text_size(ATL_EDIT(_PTR(widget_ptr)), size);
+ }
+ 
+-/* the placeholder is an internal label of the GtkText, which neither a style provider nor the
+- * attributes of the entry reach, so the hint color and the text's attributes go to the label */
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setHintColor(JNIEnv *env, jobject this, jlong widget_ptr, jint color)
+ {
+-	for (GtkWidget *child = gtk_widget_get_first_child(GTK_WIDGET(_PTR(widget_ptr))); child; child = gtk_widget_get_next_sibling(child)) {
+-		if (!GTK_IS_LABEL(child))
+-			continue;
+-		/* the text's attributes (its size) and the hint color */
+-		PangoAttrList *text_attrs = gtk_text_get_attributes(GTK_TEXT(_PTR(widget_ptr)));
+-		PangoAttrList *attrs = text_attrs ? pango_attr_list_copy(text_attrs) : pango_attr_list_new();
+-		pango_attr_list_change(attrs, pango_attr_foreground_new(((color >> 16) & 0xff) * 257, ((color >> 8) & 0xff) * 257, (color & 0xff) * 257));
+-		pango_attr_list_change(attrs, pango_attr_foreground_alpha_new(MAX(1, ((color >> 24) & 0xff) * 257)));
+-		gtk_label_set_attributes(GTK_LABEL(child), attrs);
+-		pango_attr_list_unref(attrs);
+-	}
++	atl_edit_set_hint_color(ATL_EDIT(_PTR(widget_ptr)), color);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setEditAlignment(JNIEnv *env, jobject this, jlong widget_ptr, jfloat xalign, jfloat yalign)
++{
++	atl_edit_set_alignment(ATL_EDIT(_PTR(widget_ptr)), xalign, yalign);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setLineLimits(JNIEnv *env, jobject this, jlong widget_ptr, jint min_lines, jint max_lines)
++{
++	atl_edit_set_lines(ATL_EDIT(_PTR(widget_ptr)), min_lines, max_lines);
++}
++
++JNIEXPORT jint JNICALL Java_android_widget_EditText_native_1getContentHeight(JNIEnv *env, jobject this, jlong widget_ptr, jint width)
++{
++	return atl_edit_get_content_height(ATL_EDIT(_PTR(widget_ptr)), width);
++}
++
++/* the cursor's {left, top, right, bottom} in the text's area, or null */
++JNIEXPORT jintArray JNICALL Java_android_widget_EditText_native_1getCursor(JNIEnv *env, jobject this, jlong widget_ptr)
++{
++	graphene_rect_t rect;
++	if (!atl_edit_get_cursor(ATL_EDIT(_PTR(widget_ptr)), &rect))
++		return NULL;
++	jint bounds[4] = {rect.origin.x, rect.origin.y, rect.origin.x + rect.size.width, rect.origin.y + rect.size.height};
++	jintArray result = (*env)->NewIntArray(env, 4);
++	(*env)->SetIntArrayRegion(env, result, 0, 4, bounds);
++	return result;
++}
++
++/* the character spans as {style, start, end, value} each (enum atl_edit_style), in characters */
++JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setSpans(JNIEnv *env, jobject this, jlong widget_ptr, jintArray spans_jarr)
++{
++	jint *spans = (*env)->GetIntArrayElements(env, spans_jarr, NULL);
++	atl_edit_set_spans(ATL_EDIT(_PTR(widget_ptr)), (const struct atl_edit_span *)spans, (*env)->GetArrayLength(env, spans_jarr) / 4);
++	(*env)->ReleaseIntArrayElements(env, spans_jarr, spans, JNI_ABORT);
+ }
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 4430702..690c319 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -4,14 +4,15 @@
+ #include "../defines.h"
+ #include "../util.h"
+ 
++#include "AtlEdit.h"
+ #include "WrapperWidget.h"
+ 
+ #include "../generated_headers/android_widget_TextView.h"
+ 
+ static GtkLabel *box_get_label(JNIEnv *env, GtkWidget *box)
+ {
+-	/* an EditText's widget is a GtkText: its last child is GTK's placeholder (the hint), not a label of the text */
+-	if (GTK_IS_TEXT(box))
++	/* an EditText's last child can be the label of its hint, not of the text */
++	if (ATL_IS_EDIT(box))
+ 		return NULL;
+ 	GtkWidget *label = gtk_widget_get_last_child(GTK_WIDGET(box));
+ 	if (label && !GTK_IS_LABEL(label))
+@@ -261,10 +262,12 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLetterSpacing(JNI
+ JNIEXPORT jint JNICALL Java_android_widget_TextView_native_1getBaseline(JNIEnv *env, jobject this, jlong widget_ptr, jint width, jint height)
+ {
+ 	GtkWidget *widget = _PTR(widget_ptr);
+-	if (GTK_IS_TEXT(widget)) { /* an EditText: GtkText centers its line vertically */
++	if (ATL_IS_EDIT(widget)) {
+ 		int natural, baseline;
+-		gtk_widget_measure(widget, GTK_ORIENTATION_VERTICAL, -1, NULL, &natural, NULL, &baseline);
+-		return baseline < 0 ? -1 : baseline + MAX(height - natural, 0) / 2;
++		gboolean multiline = atl_edit_get_multiline(ATL_EDIT(widget));
++		gtk_widget_measure(widget, GTK_ORIENTATION_VERTICAL, multiline && width > 0 ? width : -1, NULL, &natural, NULL, &baseline);
++		/* GtkText centers its line vertically */
++		return baseline < 0 ? -1 : baseline + MAX(height - natural, 0) * (multiline ? atl_edit_get_yalign(ATL_EDIT(widget)) : 0.5f);
+ 	}
+ 	GtkLabel *label = box_get_label(env, widget);
+ 	if (!label)
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 1d08b79..8daa4e5 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -4,17 +4,34 @@ import android.atl.InputTrace;
+ import android.atl.annotation.Export;
+ import android.content.Context;
+ import android.content.res.ColorStateList;
++import android.graphics.Rect;
++import android.graphics.Typeface;
+ import android.graphics.drawable.Drawable;
+ import android.text.Editable;
+ import android.text.InputFilter;
++import android.text.Layout;
+ import android.text.NoCopySpan;
+ import android.text.Selection;
++import android.text.SpanWatcher;
++import android.text.Spannable;
+ import android.text.SpannableStringBuilder;
+ import android.text.Spanned;
+ import android.text.SpannedString;
++import android.text.StaticLayout;
+ import android.text.TextWatcher;
+ import android.text.method.PasswordTransformationMethod;
+ import android.text.method.TransformationMethod;
++import android.text.style.AbsoluteSizeSpan;
++import android.text.style.BackgroundColorSpan;
++import android.text.style.CharacterStyle;
++import android.text.style.ClickableSpan;
++import android.text.style.ForegroundColorSpan;
++import android.text.style.RelativeSizeSpan;
++import android.text.style.StrikethroughSpan;
++import android.text.style.StyleSpan;
++import android.text.style.TextAppearanceSpan;
++import android.text.style.TypefaceSpan;
++import android.text.style.UnderlineSpan;
+ import android.util.AttributeSet;
+ import android.os.SystemClock;
+ import android.view.InputDevice;
+@@ -47,11 +64,202 @@ public class EditText extends TextView {
+ 	@Override
+ 	protected native long native_constructor(Context context, AttributeSet attrs);
+ 	protected native String native_getText(long widget);
+-	protected native void native_addTextChangedListener(long widget, TextWatcher watcher);
+ 	protected native void native_setText(long widget, String text);
+ 	protected native void native_setHint(long widget, CharSequence s);
+ 	protected native CharSequence native_getHint(long widget); // gtk_entry_set_placeholder_text
+ 
++	/* ---- several lines: a GtkText has one line only, a GtkTextView shows the text of an EditText that is not single
++	 * line (AtlEdit has both) ---- */
++
++	private boolean mMultiline; // no initializer, TextView's constructor sets it
++
++	@Override
++	void onSingleLineChanged() {
++		updateMultiline();
++	}
++
++	private void updateMultiline() {
++		boolean multiline = !isSingleLine() && !(getTransformationMethod() instanceof PasswordTransformationMethod);
++		if (mMultiline == multiline)
++			return;
++		mMultiline = multiline;
++		gtk(() -> {
++			native_setMultiline(widget, multiline);
++			nativeSetOnLongClickListener(widget); // the other widget has its own gestures
++		});
++		showSpans();
++		requestLayout();
++	}
++	private native void native_setMultiline(long widget, boolean multiline);
++
++	@Override
++	void applyNativeAlignment(float xalign, float yalign) {
++		gtk(() -> native_setEditAlignment(widget, xalign, yalign));
++	}
++	private native void native_setEditAlignment(long widget, float xalign, float yalign);
++
++	/* the height of the text when it was measured, and whether it decides the height of the view */
++	private int mContentHeight;
++	private boolean mWrapsContent;
++
++	@Override
++	protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++		if (mMultiline) {
++			int minLines = getMinLines(), maxLines = getMaxLines();
++			gtk(() -> native_setLineLimits(widget, minLines, maxLines == Integer.MAX_VALUE ? -1 : maxLines));
++			mWrapsContent |= MeasureSpec.getMode(heightMeasureSpec) != MeasureSpec.EXACTLY;
++		}
++		super.onMeasure(widthMeasureSpec, heightMeasureSpec);
++		if (mMultiline && mWrapsContent && gtkReady())
++			mContentHeight = native_getContentHeight(widget, getMeasuredWidth() - getPaddingLeft() - getPaddingRight());
++	}
++	private native void native_setLineLimits(long widget, int minLines, int maxLines);
++	private native int native_getContentHeight(long widget, int width);
++
++	/* AOSP TextView.checkForRelayout(): the view grows and shrinks with its lines */
++	private void checkContentSize() {
++		if (!mMultiline || isLayoutRequested())
++			return;
++		android.view.ViewGroup.LayoutParams params = getLayoutParams();
++		if (params != null && params.width == android.view.ViewGroup.LayoutParams.WRAP_CONTENT
++		    || mWrapsContent && native_getContentHeight(widget, getWidth() - getPaddingLeft() - getPaddingRight()) != mContentHeight)
++			requestLayout();
++	}
++
++	/* AOSP TextView.bringPointIntoView(): the views around it scroll to the cursor (the GtkTextView scrolls itself) */
++	private Runnable mShowCursor;
++
++	private void showCursor() {
++		if (!mMultiline || !isFocused())
++			return;
++		if (mShowCursor == null) {
++			mShowCursor = () -> {
++				int[] cursor = isFocused() ? native_getCursor(widget) : null;
++				if (cursor != null) {
++					Rect rect = new Rect(cursor[0], cursor[1], cursor[2], cursor[3]);
++					rect.offset(getPaddingLeft(), getPaddingTop());
++					requestRectangleOnScreen(rect, false, RECTANGLE_ON_SCREEN_REQUEST_SOURCE_TEXT_CURSOR);
++				}
++			};
++		}
++		removeCallbacks(mShowCursor);
++		postDelayed(mShowCursor, 30); // after the layout that a new line needs
++	}
++	private native int[] native_getCursor(long widget);
++
++	/* the lines of the text as the app sees them (an editor's line numbers); the GtkTextView breaks them itself */
++	private Layout mLayout;
++	private String mLayoutText;
++
++	@Override
++	public Layout getLayout() {
++		if (!mMultiline)
++			return super.getLayout();
++		int width = Math.max(0, getWidth() - getCompoundPaddingLeft() - getCompoundPaddingRight());
++		Editable text = getText();
++		String string = text.toString();
++		if (mLayout == null || mLayout.getWidth() != width || !string.equals(mLayoutText)) {
++			mLayout = StaticLayout.Builder.obtain(text, 0, text.length(), getPaint(), width).setIncludePad(false).build();
++			mLayoutText = string;
++		}
++		return mLayout;
++	}
++
++	@Override
++	public int getLineCount() {
++		return mMultiline ? getLayout().getLineCount() : super.getLineCount();
++	}
++
++	/* ---- the character spans of the text (syntax colours, bold ...) as the GtkTextView shows them ---- */
++
++	private static final int STYLE_FOREGROUND = 0, STYLE_BACKGROUND = 1, STYLE_WEIGHT = 2, STYLE_ITALIC = 3,
++	                         STYLE_UNDERLINE = 4, STYLE_STRIKETHROUGH = 5, STYLE_SCALE = 6, STYLE_MONOSPACE = 7;
++
++	private Runnable mShowSpans;
++	private boolean mHasSpans;
++
++	/* many spans change at once: they are shown together */
++	private void showSpans() {
++		if (!mMultiline)
++			return;
++		if (mShowSpans == null)
++			mShowSpans = this::setNativeSpans;
++		removeCallbacks(mShowSpans);
++		post(mShowSpans);
++	}
++
++	private void setNativeSpans() {
++		if (!mMultiline || !gtkReady())
++			return;
++		Editable text = getText();
++		CharacterStyle[] spans = text.getSpans(0, text.length(), CharacterStyle.class);
++		if (spans.length == 0 && !mHasSpans)
++			return;
++		mHasSpans = spans.length > 0;
++		/* Android counts UTF-16 units, GTK characters */
++		int[] characters = new int[text.length() + 1];
++		for (int i = 0; i < text.length(); i++)
++			characters[i + 1] = characters[i] + (Character.isLowSurrogate(text.charAt(i)) && i > 0 && Character.isHighSurrogate(text.charAt(i - 1)) ? 0 : 1);
++		SpanList list = new SpanList();
++		for (CharacterStyle span : spans) {
++			int start = characters[text.getSpanStart(span)], end = characters[text.getSpanEnd(span)];
++			if (start >= end)
++				continue;
++			if (span instanceof ForegroundColorSpan) {
++				list.add(STYLE_FOREGROUND, start, end, ((ForegroundColorSpan)span).getForegroundColor());
++			} else if (span instanceof BackgroundColorSpan) {
++				list.add(STYLE_BACKGROUND, start, end, ((BackgroundColorSpan)span).getBackgroundColor());
++			} else if (span instanceof ClickableSpan) {
++				list.add(STYLE_FOREGROUND, start, end, getLinkTextColors().getDefaultColor());
++				list.add(STYLE_UNDERLINE, start, end, 0);
++			} else if (span instanceof StyleSpan) {
++				list.addStyle(start, end, ((StyleSpan)span).getStyle());
++			} else if (span instanceof UnderlineSpan) {
++				list.add(STYLE_UNDERLINE, start, end, 0);
++			} else if (span instanceof StrikethroughSpan) {
++				list.add(STYLE_STRIKETHROUGH, start, end, 0);
++			} else if (span instanceof RelativeSizeSpan) {
++				list.add(STYLE_SCALE, start, end, Math.round(((RelativeSizeSpan)span).getSizeChange() * 1000));
++			} else if (span instanceof AbsoluteSizeSpan && getTextSize() > 0) {
++				AbsoluteSizeSpan size = (AbsoluteSizeSpan)span;
++				float px = size.getDip() ? size.getSize() * getResources().getDisplayMetrics().density : size.getSize();
++				list.add(STYLE_SCALE, start, end, Math.round(px * 1000 / getTextSize()));
++			} else if (span instanceof TextAppearanceSpan) {
++				TextAppearanceSpan appearance = (TextAppearanceSpan)span;
++				if (appearance.getTextColor() != null)
++					list.add(STYLE_FOREGROUND, start, end, appearance.getTextColor().getDefaultColor());
++				if (appearance.getTextSize() > 0 && getTextSize() > 0)
++					list.add(STYLE_SCALE, start, end, Math.round(appearance.getTextSize() * 1000 / getTextSize()));
++				list.addStyle(start, end, appearance.getTextStyle());
++			} else if (span instanceof TypefaceSpan && "monospace".equals(((TypefaceSpan)span).getFamily())) {
++				list.add(STYLE_MONOSPACE, start, end, 0);
++			}
++		}
++		native_setSpans(widget, java.util.Arrays.copyOf(list.values, list.length));
++	}
++	private native void native_setSpans(long widget, int[] spans);
++
++	private static class SpanList {
++		int[] values = new int[64];
++		int length;
++
++		void add(int style, int start, int end, int value) {
++			if (length + 4 > values.length)
++				values = java.util.Arrays.copyOf(values, values.length * 2);
++			values[length++] = style;
++			values[length++] = start;
++			values[length++] = end;
++			values[length++] = value;
++		}
++
++		void addStyle(int start, int end, int typefaceStyle) {
++			if ((typefaceStyle & Typeface.BOLD) != 0)
++				add(STYLE_WEIGHT, start, end, 700);
++			if ((typefaceStyle & Typeface.ITALIC) != 0)
++				add(STYLE_ITALIC, start, end, 0);
++		}
++	}
++
+ 	/* whether the GtkText gets the touches of the current gesture; if a view that lets them through lies over it, it
+ 	 * does not (see Button.onTouchEvent()): then View.onTouchEvent() focuses and clicks */
+ 	private boolean touchOnGtkPath = true;
+@@ -94,7 +302,7 @@ public class EditText extends TextView {
+ 
+ 	/* AOSP TextView.ChangeWatcher: what the app changes in the text it got from getText() is shown. React Native sets
+ 	 * the text of its inputs so */
+-	private class ChangeWatcher implements TextWatcher, NoCopySpan {
++	private class ChangeWatcher implements TextWatcher, SpanWatcher, NoCopySpan {
+ 		private int start, before, count;
+ 
+ 		@Override
+@@ -119,6 +327,22 @@ public class EditText extends TextView {
+ 				setSelection(selectionStart, selectionEnd);
+ 		}
+ 
++		@Override
++		public void onSpanAdded(Spannable text, Object what, int start, int end) {
++			if (text == mEditable && what instanceof CharacterStyle)
++				showSpans();
++		}
++
++		@Override
++		public void onSpanRemoved(Spannable text, Object what, int start, int end) {
++			onSpanAdded(text, what, start, end);
++		}
++
++		@Override
++		public void onSpanChanged(Spannable text, Object what, int ostart, int oend, int nstart, int nend) {
++			onSpanAdded(text, what, nstart, nend);
++		}
++
+ 		private int moved(int offset, int length) {
+ 			if (offset >= start + before)
+ 				offset += count - before;
+@@ -170,6 +394,8 @@ public class EditText extends TextView {
+ 			setNativeText(gtkText);
+ 			programmatic_text = false;
+ 		});
++		if (mEditable.nextSpanTransition(-1, mEditable.length() + 1, CharacterStyle.class) <= mEditable.length() || mHasSpans)
++			showSpans();
+ 	}
+ 
+ 	/* the typed change into the Editable: only the changed part is replaced, so spans elsewhere stay */
+@@ -260,7 +486,6 @@ public class EditText extends TextView {
+ 		if (listeners == null)
+ 			listeners = new ArrayList<TextWatcher>();
+ 		listeners.add(watcher);
+-		gtk(() -> native_addTextChangedListener(widget, watcher));
+ 	}
+ 
+ 	/* the text is being set by the app, not typed (InputTrace) */
+@@ -292,6 +517,10 @@ public class EditText extends TextView {
+ 			mSelectionChangePending = false;
+ 			onSelectionChanged(getSelectionStart(), getSelectionEnd());
+ 		}
++		checkContentSize();
++		showCursor();
++		if (mHasSpans)
++			showSpans();
+ 		/* AOSP Editor.sendOnTextChanged(): a change of the text ends the text action mode */
+ 		if (mParagraphSelection != null)
+ 			mParagraphSelection.onTextChanged();
+@@ -353,8 +582,7 @@ public class EditText extends TextView {
+ 	}
+ 
+ 	/* AOSP TextView.onKeyDown() -> doKeyDown() for Enter: the editor action listener may take it; a single line
+-	 * editor does not take it as text. Otherwise AOSP's key listener types a new line, which the single line of the
+-	 * GtkText cannot show: Enter is taken all the same. */
++	 * editor does not take it as text. Otherwise AOSP's key listener types a new line. */
+ 	@Override
+ 	public boolean onKeyDown(int keyCode, KeyEvent event) {
+ 		if (!isEnter(keyCode) || !isEnabled())
+@@ -370,6 +598,10 @@ public class EditText extends TextView {
+ 				return true;
+ 			}
+ 		}
++		if (mMultiline && !event.isCtrlPressed() && !event.isAltPressed() && !event.isMetaPressed()) {
++			int start = getSelectionStart(), end = getSelectionEnd();
++			replaceText_internal(Math.min(start, end), Math.max(start, end), "\n");
++		}
+ 		return true;
+ 	}
+ 
+@@ -403,6 +635,7 @@ public class EditText extends TextView {
+ 	@Override
+ 	void setTransformationMethodInternal(TransformationMethod method) {
+ 		super.setTransformationMethodInternal(method);
++		updateMultiline();
+ 		gtk(() -> native_setPassword(widget, method instanceof PasswordTransformationMethod));
+ 	}
+ 	private native void native_setPassword(long widget, boolean password);
+@@ -519,6 +752,7 @@ public class EditText extends TextView {
+ 			return;
+ 		}
+ 		onSelectionChanged(getSelectionStart(), getSelectionEnd());
++		showCursor();
+ 		if (mParagraphSelection != null)
+ 			mParagraphSelection.onEditTextSelectionChanged();
+ 	}
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 8844bfd..0a040f4 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -1396,8 +1396,11 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 			yalign = 0.5f;
+ 		else if (vertical == Gravity.BOTTOM)
+ 			yalign = 1.f;
+-		float x = xalign, y = yalign;
+-		gtk(() -> native_setAlignment(x, y));
++		applyNativeAlignment(xalign, yalign);
++	}
++
++	void applyNativeAlignment(float xalign, float yalign) {
++		gtk(() -> native_setAlignment(xalign, yalign));
+ 	}
+ 
+ 	@Override
+@@ -3100,9 +3103,13 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		applySingleLine(singleLine, true, true, true);
+ 	}
+ 
++	/* for EditText, which edits one line and several in different widgets */
++	void onSingleLineChanged() {}
++
+ 	private void applySingleLine(boolean singleLine, boolean applyTransformation,
+ 			boolean changeMaxLines, boolean changeMaxLength) {
+ 		mSingleLine = singleLine;
++		onSingleLineChanged();
+ 
+ 		if (singleLine) {
+ 			setLines(1);
+diff --git a/src/main-executable/css/default-stylesheet.css b/src/main-executable/css/default-stylesheet.css
+index e4e2e4a..1a648a8 100644
+--- a/src/main-executable/css/default-stylesheet.css
++++ b/src/main-executable/css/default-stylesheet.css
+@@ -19,6 +19,19 @@
+ 	background-image: none;
+ }
+ 
++/* EditText: the text of several lines and its hint look as the EditText says, on the app's background */
++atl-edit scrolledwindow,
++atl-edit textview,
++atl-edit textview > text {
++	background: none;
++	border: none;
++	box-shadow: none;
++	outline: none;
++	padding: 0;
++	color: inherit;
++	font-size: inherit;
++}
++
+ /* PopupWindow: the Android content brings its own background padding, and the width
+  * the app sets includes it already */
+ popover#PopupWindow > contents {

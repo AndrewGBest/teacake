@@ -1,0 +1,62 @@
+From 935287099a80b9718b96fb31834e8590600933f0 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 00:52:36 +0000
+Subject: [PATCH] ActivityManager tells the memory of the device: low RAM up to
+ 2 GB, room for image caches otherwise
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/ActivityManager.java | 30 +++++++++++++++----
+ 1 file changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl/android/app/ActivityManager.java b/src/api-impl/android/app/ActivityManager.java
+index 1ed12ad..1484a5e 100644
+--- a/src/api-impl/android/app/ActivityManager.java
++++ b/src/api-impl/android/app/ActivityManager.java
+@@ -210,11 +210,24 @@ public class ActivityManager {
+ 		return ret;
+ 	}
+ 
+-	public boolean isLowRamDevice() { return false; }
++	public boolean isLowRamDevice() {
++		return isLowRamDeviceStatic();
++	}
+ 
+-	/* AOSP ActivityManager.isLowRamDeviceStatic(): ro.config.low_ram, not set on a desktop */
++	/* AOSP ActivityManager.isLowRamDeviceStatic(): ro.config.low_ram, which Google asks of phones with up to 2 GB
++	 * (Android Go); MemTotal is what the kernel left of it. Apps save memory then */
+ 	public static boolean isLowRamDeviceStatic() {
+-		return false;
++		return LowRam.VALUE;
++	}
++
++	private static class LowRam {
++		static final boolean VALUE = lowRam();
++
++		private static boolean lowRam() {
++			MemoryInfo info = new MemoryInfo();
++			new ActivityManager().getMemoryInfo(info);
++			return info.totalMem > 0 && info.totalMem <= 2L << 30;
++		}
+ 	}
+ 	/* AOSP ActivityManager.LOCK_TASK_MODE_* and getLockTaskModeState(): no task is ever locked */
+ 	public static final int LOCK_TASK_MODE_NONE = 0;
+@@ -366,8 +379,15 @@ public class ActivityManager {
+ 		return new ConfigurationInfo();
+ 	}
+ 
+-	public int getMemoryClass() { return 20; }      // suggested heap size in MB
+-	public int getLargeMemoryClass() { return 60; } // value chosen arbitrarily
++	/* AOSP: dalvik.vm.heapgrowthlimit and dalvik.vm.heapsize in MB, here those of main.c's create_vm(). Image loaders
++	 * (Glide, Coil, Picasso) make their cache a part of it: with too little, pictures are decoded again at each scroll */
++	public int getMemoryClass() {
++		return isLowRamDeviceStatic() ? 128 : 256;
++	}
++
++	public int getLargeMemoryClass() {
++		return isLowRamDeviceStatic() ? 256 : 512;
++	}
+ 
+ 	/* AOSP ActivityManagerService.fillInProcMemInfoLocked(): the process's own ids and its importance; ATL
+ 	 * does not track whether the app is visible, it counts as the top app (IMPORTANCE_FOREGROUND, state TOP) */

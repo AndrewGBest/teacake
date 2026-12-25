@@ -1,0 +1,61 @@
+From eb0e017415286f8859bbf804a5fb3aeb0442336f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 00:52:37 +0000
+Subject: [PATCH] libcore: MethodHandles.privateLookupIn()
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../java/java/lang/invoke/MethodHandles.java  |  3 +++
+ .../java/java/lang/invoke/MethodHandles.java  | 24 +++++++++++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/libcore/ojluni/src/lambda/java/java/lang/invoke/MethodHandles.java b/libcore/ojluni/src/lambda/java/java/lang/invoke/MethodHandles.java
+index f27ad988..84130e8a 100644
+--- a/libcore/ojluni/src/lambda/java/java/lang/invoke/MethodHandles.java
++++ b/libcore/ojluni/src/lambda/java/java/lang/invoke/MethodHandles.java
+@@ -37,6 +37,9 @@ public class MethodHandles {
+ 
+     public static Lookup publicLookup() { return null; }
+ 
++    public static Lookup privateLookupIn(Class<?> targetClass, Lookup caller)
++            throws IllegalAccessException { return null; }
++
+     public static <T extends Member> T
+     reflectAs(Class<T> expected, MethodHandle target) { return null; }
+ 
+diff --git a/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java b/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java
+index d30fc011..be301d49 100644
+--- a/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java
++++ b/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java
+@@ -112,6 +112,30 @@ public class MethodHandles {
+         return Lookup.PUBLIC_LOOKUP;
+     }
+ 
++    /**
++     * Returns a {@linkplain Lookup lookup} object on a target class to emulate all supported
++     * bytecode behaviors, including private access. There are no modules here to refuse it.
++     *
++     * @param targetClass the target class
++     * @param caller the caller lookup object
++     * @return a lookup object for the target class, with private access
++     * @throws IllegalArgumentException if {@code targetClass} is a primitive type or array class
++     * @throws IllegalAccessException if {@code caller} has no private access itself
++     */
++    public static Lookup privateLookupIn(Class<?> targetClass, Lookup caller)
++            throws IllegalAccessException {
++        if (targetClass.isPrimitive()) {
++            throw new IllegalArgumentException(targetClass + " is a primitive class");
++        }
++        if (targetClass.isArray()) {
++            throw new IllegalArgumentException(targetClass + " is an array class");
++        }
++        if (!caller.hasPrivateAccess()) {
++            throw new IllegalAccessException("caller does not have PRIVATE lookup mode");
++        }
++        return new Lookup(targetClass, Lookup.ALL_MODES);
++    }
++
+     /**
+      * Performs an unchecked "crack" of a
+      * <a href="MethodHandleInfo.html#directmh">direct method handle</a>.
