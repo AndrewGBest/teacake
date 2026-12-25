@@ -1,0 +1,92 @@
+From 88ce8b40be76e1dd4da23fb3602947209939a0cb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 09:43:58 +0000
+Subject: [PATCH] ws: to this computer from https: pages, the app's own ABI
+ first
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/widgets/android_webkit_WebView.c    | 10 ++++++++++
+ src/api-impl/android/content/pm/ApplicationInfo.java |  4 +++-
+ src/api-impl/android/os/SystemProperties.java        |  4 +++-
+ src/main-executable/main.c                           |  4 +++-
+ 4 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index cd902be..b7762f6 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -1913,6 +1913,10 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 		webkit_web_context_register_uri_scheme(web_context, JAVA_BRIDGE_SCHEME, java_bridge_request_cb, NULL, NULL);
+ 		webkit_security_manager_register_uri_scheme_as_cors_enabled(webkit_web_context_get_security_manager(web_context), JAVA_BRIDGE_SCHEME);
+ 		webkit_security_manager_register_uri_scheme_as_secure(webkit_web_context_get_security_manager(web_context), JAVA_BRIDGE_SCHEME);
++		/* Chromium takes ws: to this computer for secure, WebKit does not, so that a page with an https: URL cannot
++		 * reach the app's own server (Dioxus sends its pages that way). WebKit only knows whole schemes; the script
++		 * below refuses the others as Chromium does. */
++		webkit_security_manager_register_uri_scheme_as_secure(webkit_web_context_get_security_manager(web_context), "ws");
+ 		asset_scheme_registered = TRUE;
+ 	}
+ 	WebKitUserContentManager *content_manager = webkit_web_view_get_user_content_manager(WEBKIT_WEB_VIEW(webview));
+@@ -1948,6 +1952,12 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 	    "add(navigator,'getBattery',function(){return Promise.resolve(target({charging:true,chargingTime:0,"
+ 	    "dischargingTime:Infinity,level:1}));});"
+ 	    "add(window,'webkitAudioContext',window.AudioContext);"
++	    "if(location.protocol==='https:')window.WebSocket=new Proxy(WebSocket,{construct:function(target,args,newTarget){"
++	    "var url;try{url=new URL(args[0],location.href);}catch(e){}"
++	    "if(url&&(url.protocol==='ws:'||url.protocol==='http:')&&!/^(127\\.[0-9.]+|\\[::1\\]|(.+\\.)?localhost)$/.test(url.hostname))"
++	    "throw new DOMException(\"Failed to construct 'WebSocket': An insecure WebSocket connection may not be initiated from "
++	    "a page loaded over HTTPS.\",'SecurityError');"
++	    "return Reflect.construct(target,args,newTarget);}});"
+ 	    "})();",
+ 	    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+ 	webkit_user_content_manager_add_script(content_manager, chromium_script);
+diff --git a/src/api-impl/android/content/pm/ApplicationInfo.java b/src/api-impl/android/content/pm/ApplicationInfo.java
+index 6964efb..ffb28d1 100644
+--- a/src/api-impl/android/content/pm/ApplicationInfo.java
++++ b/src/api-impl/android/content/pm/ApplicationInfo.java
+@@ -714,7 +714,9 @@ public class ApplicationInfo extends PackageItemInfo implements android.os.Parce
+ 	}
+ 
+ 	public ApplicationInfo() {
+-		if (System.getProperty("os.arch").equals("aarch64")) {
++		if (android.os.Build.SUPPORTED_ABIS.length > 0) {
++			primaryCpuAbi = android.os.Build.SUPPORTED_ABIS[0];
++		} else if (System.getProperty("os.arch").equals("aarch64")) {
+ 			primaryCpuAbi = "arm64-v8a";
+ 		} else if (System.getProperty("os.arch").equals("x86_64")) {
+ 			primaryCpuAbi = "x86_64";
+diff --git a/src/api-impl/android/os/SystemProperties.java b/src/api-impl/android/os/SystemProperties.java
+index 31899b9..6e83801 100644
+--- a/src/api-impl/android/os/SystemProperties.java
++++ b/src/api-impl/android/os/SystemProperties.java
+@@ -38,11 +38,13 @@ public class SystemProperties {
+ 			properties.put("ro.product.cpu.abilist64", abi);
+ 		}
+ 		// with a native bridge (ATL passes ro.dalvik.vm.native.bridge and the ABI list it makes possible),
+-		// the list goes on with the ABIs the bridge translates, as on an Android device with a bridge
++		// the list goes on with the ABIs the bridge translates, as on an Android device with a bridge; the ABI of the
++		// app's own native code comes first, as AOSP's NativeBridge.cpp (SetupEnvironment()) sets Build.CPU_ABI
+ 		String nativeBridge = System.getProperty("ro.dalvik.vm.native.bridge");
+ 		String abiList = System.getProperty("ro.product.cpu.abilist");
+ 		if (nativeBridge != null && abiList != null) {
+ 			properties.put("ro.dalvik.vm.native.bridge", nativeBridge);
++			properties.put("ro.product.cpu.abi", abiList.split(",")[0]);
+ 			properties.put("ro.product.cpu.abilist", abiList);
+ 			properties.put("ro.product.cpu.abilist64", abiList);
+ 		}
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index ba437b8..54f4735 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -395,7 +395,9 @@ JNIEnv *create_vm(char *api_impl_jar, char *apk_classpath, char *framework_res_a
+ 	/* the device has the bridge: ro.dalvik.vm.native.bridge and an ABI list with the bridged ABI after the host's */
+ 	if (native_bridge()) {
+ 		options[option_counter++].optionString = g_strdup_printf("-Dro.dalvik.vm.native.bridge=%s", native_bridge());
+-		options[option_counter++].optionString = "-Dro.product.cpu.abilist=" NATIVE_ARCH "," ATL_NATIVE_BRIDGE_ABI;
++		options[option_counter++].optionString = app_abi && !strcmp(app_abi, ATL_NATIVE_BRIDGE_ABI)
++		    ? "-Dro.product.cpu.abilist=" ATL_NATIVE_BRIDGE_ABI "," NATIVE_ARCH /* Qt 5 takes the first one for its own */
++		    : "-Dro.product.cpu.abilist=" NATIVE_ARCH "," ATL_NATIVE_BRIDGE_ABI;
+ 	}
+ 	/* like AndroidRuntime::startVm with ro.dalvik.vm.native.bridge set, ART loads the bridge and leaves its
+ 	 * initialization to us (init_native_bridge()); unlike the zygote, which loads it for every app, only for an

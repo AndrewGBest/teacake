@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 109 of 110 on x86 and 106 of 107 on ARM.
+Working now: 116 of 118 on x86 and 114 of 115 on ARM.
 
 ## Tools
 
@@ -16,7 +16,7 @@ Working now: 109 of 110 on x86 and 106 of 107 on ARM.
 |---|---|---|---|
 | Aegis | 3.4.3 | works | works |
 | Amaze | 3.11.5 | works | works |
-| AndroidMic |  | not tested | not tested |
+| AndroidMic | 2.2.12 | works | works |
 | App Manager | 4.1.1 | works | works |
 | Aurora Store | 4.8.6 | works | works |
 | Backlog Tracker | 1.2.8 | works | works |
@@ -27,11 +27,12 @@ Working now: 109 of 110 on x86 and 106 of 107 on ARM.
 | Etar | 1.0.59 | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
 | Fossify Calendar | 1.12.2 | works | works |
+| Fossify Clock | 1.6.0 | works | works |
 | Fossify Contacts | 1.6.0 | works | works |
 | Fossify Notes | 1.7.0 | works | works |
 | GitNex | 15.1.0 | works | works |
 | Guitar Fretboard Trainer | 1.1 | works | works |
-| GymMane |  | not tested | not tested |
+| GymMane | 2.9.0 | works | works |
 | Home Assistant (with Google services) | 2026.12.3-full | works | works |
 | Huallet | 1.3.8 | works | works |
 | Joplin | 3.7.14 | works | works |
@@ -40,6 +41,7 @@ Working now: 109 of 110 on x86 and 106 of 107 on ARM.
 | LocalSend | 1.19.1 | works | works |
 | LocalSend (in parts, for ARM only) | 1.19.1 | works | not tested |
 | Loop Habits | 2.3.2 | works | works |
+| LukeLauncher | 2.0.4 | works | works |
 | MA Passwords | v2.7.0 | works | works |
 | Markor | 2026.10.0 | works | works |
 | Material Files | 1.7.5 | works | works |
@@ -48,7 +50,7 @@ Working now: 109 of 110 on x86 and 106 of 107 on ARM.
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
-| Phocid |  | not tested | not tested |
+| Phocid | 20261214 | works | works |
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
 | usageDirect Plus | 0.9.3 | works | works |
@@ -95,8 +97,8 @@ Working now: 109 of 110 on x86 and 106 of 107 on ARM.
 | Jellyfin | 2.7.3 | works | works |
 | Karasu | 1.85.0.995 | works | works |
 | LibreTube | 32.1 | works | works |
-| Materialious |  | not tested | not tested |
-| Musicore |  | not tested | not tested |
+| Materialious | 1.19.5 | works | works |
+| Musicore | 1.6.0 | works | works |
 | NewPipe | 0.29.3 | works | works |
 | NFC Radio | 1.4.0-fdroid | works | works |
 | Open Camera | 1.57 | works | works |

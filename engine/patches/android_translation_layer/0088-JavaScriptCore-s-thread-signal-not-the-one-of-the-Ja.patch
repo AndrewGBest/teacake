@@ -1,0 +1,27 @@
+From 64956571124a618fb09e7cc2a00ab549eb6b6372 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 09:50:40 +0000
+Subject: [PATCH] JavaScriptCore's thread signal: not the one of the
+ JavaScriptCore that React Native apps ship
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/main-executable/main.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 54f4735..ef8b196 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -1601,6 +1601,10 @@ int main(int argc, char **argv)
+ 	sigaddset(&runtime_signals, SIGUSR1);
+ 	pthread_sigmask(SIG_BLOCK, &runtime_signals, NULL);
+ 
++	/* React Native apps ship a JavaScriptCore of their own, which stops its threads with SIGUSR1 as WebKitGTK's does: the
++	 * handler that came last got the other one's signals and crashed. WebKitGTK gets one that nothing uses. */
++	setenv("JSC_SIGNAL_FOR_GC", "16", 0); /* SIGSTKFLT */
++
+ 	/* this has to be done in the main executable, so might as well do it here */
+ 	init__r_debug();
+ 

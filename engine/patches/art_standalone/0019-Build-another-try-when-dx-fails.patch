@@ -1,0 +1,39 @@
+From 1f368161a35792d3ffcf75f6a83b387ab56d6113 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 09:50:55 +0000
+Subject: [PATCH] Build: another try when dx fails
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ build/core/definitions.mk | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/build/core/definitions.mk b/build/core/definitions.mk
+index f81e8a40..d9bbf66e 100644
+--- a/build/core/definitions.mk
++++ b/build/core/definitions.mk
+@@ -2159,11 +2159,12 @@ endef
+ #TODO: use a smaller -Xmx value for most libraries;
+ #      only core.jar and framework.jar need a heap this big.
+ # Avoid the memory arguments on Windows, dx fails to load for some reason with them.
++# dx fails about once in many builds with "excess write of 8" and works on the same input the next time.
+ define transform-classes.jar-to-dex
+ @echo "target Dex: $(PRIVATE_MODULE)"
+ @mkdir -p $(dir $@)
+ $(hide) rm -f $(dir $@)classes*.dex
+-$(hide) $(DX) \
++$(hide) for try in 1 2 3; do $(DX) \
+     $(if $(findstring windows,$(HOST_OS)),,-JXms16M -JXmx1024M) \
+     --dex --output=$(dir $@) \
+     --min-sdk-version=27 \
+@@ -2174,7 +2175,8 @@ $(hide) $(DX) \
+ 	    --dump-to=$(@:.dex=.lst) \
+ 	    --dump-width=1000) \
+     $(PRIVATE_DX_FLAGS) \
+-    $<
++    $< && break; \
++    [ $$try -lt 3 ] || exit 1; done
+ endef
+ 
+ # Create a mostly-empty .jar file that we'll add to later.

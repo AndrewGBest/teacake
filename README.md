@@ -72,11 +72,12 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| 90 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 89 pass on x86-64 and 85 of 87 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
+| 118 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 116 pass on x86-64 and 114 of 115 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
 | Apps with code for 64-bit ARM only, on x86-64 | Work through APK Starter's translator, for example the game osu! |
 | A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
-| First open of an app | 1.5 to 30 seconds until the window; games with their own large files take longest |
-| Opening it again | Under a second for the test app |
+| Speed on a machine with 4 processor cores and no graphics card: Fossify Calendar, AntennaPod and Tasks | A new app shows its first picture after 2 to 3 seconds (the published APK Starter 0.9.6: 12 to 15), later starts take 0.8 to 0.9 seconds (1.3 to 1.7). Games with large files of their own take longer |
+| The same with only 1 core: Fossify Calendar and Tasks | 7 to 8 seconds the first time (30 to 36), later 1.3 to 1.5 (2 to 5) |
+| Memory of these apps | 256 to 294 MB (351 to 390) |
 | NVIDIA graphics (an RTX 2080 Ti on Ubuntu 26.04, GNOME and Wayland), with NVIDIA's own driver 595 | A race in SuperTuxKart, osu!, RetroArch, VLC and the browser Cromite work. Teacake fetches the driver's Flatpak part by itself |
 | Webcam and location in APK Starter with Teacake's fixes, on GNOME 50 | The desktop asks for permission the first time. Two QR code scanners and a camera app work with a (simulated) webcam, which is both the back and the front camera; two location apps show the desktop's position |
 | Droidloom on the same NVIDIA computer | A script opened the 81 apps of a list much like the one in APPS.md: 80 show their first screen, each in its own window. The last one, the emulator Dolphin, needs USB support that Droidloom lacks; Teacake opens it in APK Starter instead. A new app opens after 2 to 19 seconds, or 10 seconds for a small one when Android is not running yet |

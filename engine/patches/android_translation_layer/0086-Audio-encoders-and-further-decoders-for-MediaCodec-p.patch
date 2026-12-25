@@ -1,0 +1,996 @@
+From 9b504db0c18f06c31d83b6e671fcf641b9a51304 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 09:39:22 +0000
+Subject: [PATCH] Audio encoders and further decoders for MediaCodec, profiles
+ of encoders, Ogg in MediaMuxer, ExternalStorageStats
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |   1 +
+ .../media/android_media_MediaCodec.c          |   4 +-
+ .../media/android_media_MediaExtractor.c      |   3 +
+ .../media/android_media_MediaMuxer.c          |   7 +-
+ src/api-impl-jni/media/audio_encoder.c        | 257 ++++++++++++++++++
+ .../app/usage/ExternalStorageStats.java       | 144 ++++++++++
+ .../app/usage/StorageStatsManager.java        |  33 +++
+ src/api-impl/android/media/MediaCodec.java    | 126 ++++++++-
+ .../android/media/MediaCodecInfo.java         |  57 +++-
+ .../android/media/MediaCodecList.java         |  62 ++++-
+ src/api-impl/meson.build                      |   1 +
+ 11 files changed, 675 insertions(+), 20 deletions(-)
+ create mode 100644 src/api-impl-jni/media/audio_encoder.c
+ create mode 100644 src/api-impl/android/app/usage/ExternalStorageStats.java
+
+diff --git a/meson.build b/meson.build
+index 345f867..5674296 100644
+--- a/meson.build
++++ b/meson.build
+@@ -406,6 +406,7 @@ shared_library('atl_media', [
+                	'src/api-impl-jni/media/av_input.c',
+                	'src/api-impl-jni/media/sws_cache.c',
+                	'src/api-impl-jni/media/video_encoder.c',
++               	'src/api-impl-jni/media/audio_encoder.c',
+                	'src/api-impl-jni/media/video_rotate.c',
+                ],
+                include_directories: shared_includes_dir,
+diff --git a/src/api-impl-jni/media/android_media_MediaCodec.c b/src/api-impl-jni/media/android_media_MediaCodec.c
+index 52440f9..a8820ad 100644
+--- a/src/api-impl-jni/media/android_media_MediaCodec.c
++++ b/src/api-impl-jni/media/android_media_MediaCodec.c
+@@ -413,11 +413,11 @@ JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1configure_1video(JN
+ 	size_t extradata_size = sps_size + pps_size;
+ 	uint8_t *extradata = av_mallocz(extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+ 	if (csd0) {
+-		memcpy(extradata, get_nio_buffer(env, csd0, &array_ref, &array), extradata_size);
++		memcpy(extradata, get_nio_buffer(env, csd0, &array_ref, &array), sps_size);
+ 		release_nio_buffer(env, array_ref, array);
+ 	}
+ 	if (csd1) {
+-		memcpy(extradata + sps_size, get_nio_buffer(env, csd1, &array_ref, &array), extradata_size);
++		memcpy(extradata + sps_size, get_nio_buffer(env, csd1, &array_ref, &array), pps_size);
+ 		release_nio_buffer(env, array_ref, array);
+ 	}
+ 
+diff --git a/src/api-impl-jni/media/android_media_MediaExtractor.c b/src/api-impl-jni/media/android_media_MediaExtractor.c
+index 57707b8..968060b 100644
+--- a/src/api-impl-jni/media/android_media_MediaExtractor.c
++++ b/src/api-impl-jni/media/android_media_MediaExtractor.c
+@@ -92,6 +92,7 @@ static const char *mime_of(const AVCodecParameters *par)
+ 		case AV_CODEC_ID_PCM_S16LE:
+ 		case AV_CODEC_ID_PCM_U8:
+ 		case AV_CODEC_ID_PCM_F32LE:
++		case AV_CODEC_ID_PCM_S24LE:
+ 		case AV_CODEC_ID_PCM_S32LE: return "audio/raw";
+ 		case AV_CODEC_ID_MOV_TEXT: return "text/3gpp-tt";
+ 		case AV_CODEC_ID_WEBVTT: return "text/vtt";
+@@ -457,6 +458,8 @@ static jobject track_format(JNIEnv *env, struct extractor *ex, struct track *t)
+ 			put_int(env, map, "pcm-encoding", 4); /* ENCODING_PCM_FLOAT */
+ 		else if (par->codec_id == AV_CODEC_ID_PCM_S32LE)
+ 			put_int(env, map, "pcm-encoding", 22); /* ENCODING_PCM_32BIT */
++		else if (par->codec_id == AV_CODEC_ID_PCM_S24LE)
++			put_int(env, map, "pcm-encoding", 21); /* ENCODING_PCM_24BIT_PACKED */
+ 	}
+ 	if (mp4)
+ 		put_int(env, map, "max-input-size", mp4_max_input_size(st, t->mime));
+diff --git a/src/api-impl-jni/media/android_media_MediaMuxer.c b/src/api-impl-jni/media/android_media_MediaMuxer.c
+index 2a3d138..5e474c4 100644
+--- a/src/api-impl-jni/media/android_media_MediaMuxer.c
++++ b/src/api-impl-jni/media/android_media_MediaMuxer.c
+@@ -172,8 +172,11 @@ JNIEXPORT jint JNICALL Java_android_media_MediaMuxer_nativeAddTrack(JNIEnv *env,
+ 			(*env)->DeleteLocalRef(env, csd[i]);
+ 	if (par->codec_id == AV_CODEC_ID_PCM_S16LE)
+ 		par->format = AV_SAMPLE_FMT_S16;
+-	if (mx->started || par->codec_id == AV_CODEC_ID_NONE ||
+-	    avformat_query_codec(mx->oc->oformat, par->codec_id, FF_COMPLIANCE_NORMAL) != 1) {
++	/* Ogg's muxer has no list of its codecs (AVERROR_PATCHWELCOME) */
++	int can = avformat_query_codec(mx->oc->oformat, par->codec_id, FF_COMPLIANCE_NORMAL);
++	if (can == AVERROR_PATCHWELCOME)
++		can = par->codec_id == AV_CODEC_ID_OPUS || par->codec_id == AV_CODEC_ID_VORBIS || par->codec_id == AV_CODEC_ID_FLAC;
++	if (mx->started || par->codec_id == AV_CODEC_ID_NONE || can != 1) {
+ 		avcodec_parameters_free(&par);
+ 		throw(env, "java/lang/IllegalArgumentException", "Failed to add the track to the muxer");
+ 		return -1;
+diff --git a/src/api-impl-jni/media/audio_encoder.c b/src/api-impl-jni/media/audio_encoder.c
+new file mode 100644
+index 0000000..878c27c
+--- /dev/null
++++ b/src/api-impl-jni/media/audio_encoder.c
+@@ -0,0 +1,257 @@
++/* Audio encoders for MediaCodec: FFmpeg's encoders, given PCM of any length (as AOSP's C2SoftAacEnc and the like take
++ * it), which a FIFO cuts into the encoder's frames. */
++#include <glib.h>
++#include <jni.h>
++#include <libavcodec/avcodec.h>
++#include <libavutil/audio_fifo.h>
++#include <libavutil/channel_layout.h>
++#include <libavutil/opt.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "../defines.h"
++#include "../generated_headers/android_media_MediaCodec.h"
++#include "../util.h"
++
++#define PACKETS_WAITING 32 /* then the encoder takes no more input until the app has taken some */
++
++static const struct {
++	const char *name; /* AOSP's (media_codecs.xml) */
++	const char *mime;
++	const char *encoders[2]; /* FFmpeg's */
++} ENCODERS[] = {
++	{"c2.android.aac.encoder", "audio/mp4a-latm", {"aac"}},
++	{"c2.android.opus.encoder", "audio/opus", {"libopus", "opus"}},
++	{"c2.android.flac.encoder", "audio/flac", {"flac"}},
++	{"c2.android.amrnb.encoder", "audio/3gpp", {"libopencore_amrnb"}},
++	{"c2.android.amrwb.encoder", "audio/amr-wb", {"libvo_amrwbenc"}},
++};
++
++struct audio_encoder {
++	AVCodecContext *ctx;
++	AVAudioFifo *fifo;
++	AVFrame *frame;
++	GQueue packets;
++	bool is_float; /* the app's PCM: float, else 16 bit; interleaved */
++	int64_t next_pts; /* of the first sample in the FIFO, in samples */
++	int64_t last_pts_us;
++	bool ended;
++};
++
++static const AVCodec *find(const char *name)
++{
++	for (size_t i = 0; i < G_N_ELEMENTS(ENCODERS); i++) {
++		if (strcmp(ENCODERS[i].name, name))
++			continue;
++		for (size_t j = 0; j < G_N_ELEMENTS(ENCODERS[i].encoders) && ENCODERS[i].encoders[j]; j++) {
++			const AVCodec *codec = avcodec_find_encoder_by_name(ENCODERS[i].encoders[j]);
++			if (codec)
++				return codec;
++		}
++	}
++	return NULL;
++}
++
++/* name and type of each */
++JNIEXPORT jobjectArray JNICALL Java_android_media_MediaCodec_native_1audioEncoders(JNIEnv *env, jclass clazz)
++{
++	const char *list[G_N_ELEMENTS(ENCODERS) * 2];
++	int n = 0;
++	for (size_t i = 0; i < G_N_ELEMENTS(ENCODERS); i++) {
++		if (!find(ENCODERS[i].name))
++			continue;
++		list[n++] = ENCODERS[i].name;
++		list[n++] = ENCODERS[i].mime;
++	}
++	jobjectArray array = (*env)->NewObjectArray(env, n, (*env)->FindClass(env, "java/lang/String"), NULL);
++	for (int i = 0; i < n; i++)
++		(*env)->SetObjectArrayElement(env, array, i, _JSTRING(list[i]));
++	return array;
++}
++
++JNIEXPORT void JNICALL Java_android_media_MediaCodec_native_1audioEncoderFree(JNIEnv *env, jclass clazz, jlong ptr)
++{
++	struct audio_encoder *enc = _PTR(ptr);
++	AVPacket *pkt;
++	while ((pkt = g_queue_pop_head(&enc->packets)))
++		av_packet_free(&pkt);
++	if (enc->fifo)
++		av_audio_fifo_free(enc->fifo);
++	av_frame_free(&enc->frame);
++	avcodec_free_context(&enc->ctx);
++	g_free(enc);
++}
++
++/* 0 when the encoder does not take the rate or the channels */
++JNIEXPORT jlong JNICALL Java_android_media_MediaCodec_native_1audioEncoderOpen(JNIEnv *env, jclass clazz, jstring name_jstr, jint sample_rate, jint channels, jint bit_rate, jboolean is_float)
++{
++	const char *name = (*env)->GetStringUTFChars(env, name_jstr, NULL);
++	const AVCodec *codec = find(name);
++	(*env)->ReleaseStringUTFChars(env, name_jstr, name);
++	if (!codec)
++		return 0;
++	struct audio_encoder *enc = g_new0(struct audio_encoder, 1);
++	g_queue_init(&enc->packets);
++	enc->is_float = is_float;
++	enc->ctx = avcodec_alloc_context3(codec);
++	const enum AVSampleFormat *formats = NULL;
++	int n = 0;
++	enc->ctx->sample_fmt = AV_SAMPLE_FMT_S16;
++	avcodec_get_supported_config(enc->ctx, codec, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, (const void **)&formats, &n);
++	if (formats) {
++		enc->ctx->sample_fmt = formats[0];
++		for (int i = 0; i < n; i++)
++			if (formats[i] == (is_float ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_S16))
++				enc->ctx->sample_fmt = formats[i];
++	}
++	enc->ctx->sample_rate = sample_rate;
++	av_channel_layout_default(&enc->ctx->ch_layout, channels);
++	enc->ctx->bit_rate = bit_rate;
++	enc->ctx->time_base = (AVRational){1, sample_rate};
++	enc->ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
++	enc->ctx->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL; /* FFmpeg's own Opus encoder */
++	enum AVSampleFormat packed = av_get_packed_sample_fmt(enc->ctx->sample_fmt);
++	if ((packed != AV_SAMPLE_FMT_S16 && packed != AV_SAMPLE_FMT_FLT) || avcodec_open2(enc->ctx, codec, NULL) < 0)
++		goto fail;
++	int frame_size = enc->ctx->frame_size ?: 1024;
++	enc->frame = av_frame_alloc();
++	enc->frame->format = enc->ctx->sample_fmt;
++	enc->frame->sample_rate = sample_rate;
++	av_channel_layout_copy(&enc->frame->ch_layout, &enc->ctx->ch_layout);
++	enc->frame->nb_samples = frame_size;
++	enc->fifo = av_audio_fifo_alloc(enc->ctx->sample_fmt, channels, frame_size * 4);
++	if (!enc->fifo || av_frame_get_buffer(enc->frame, 0) < 0)
++		goto fail;
++	return _INTPTR(enc);
++fail:
++	fprintf(stderr, "MediaCodec: %s can't encode %d Hz with %d channels at %d bit/s\n", codec->name, sample_rate, channels, bit_rate);
++	Java_android_media_MediaCodec_native_1audioEncoderFree(env, clazz, _INTPTR(enc));
++	return 0;
++}
++
++/* the codec-specific data: AudioSpecificConfig, OpusHead or FLAC's STREAMINFO */
++JNIEXPORT jbyteArray JNICALL Java_android_media_MediaCodec_native_1audioEncoderExtradata(JNIEnv *env, jclass clazz, jlong ptr)
++{
++	AVCodecContext *ctx = ((struct audio_encoder *)_PTR(ptr))->ctx;
++	if (!ctx->extradata_size)
++		return NULL;
++	jbyteArray array = (*env)->NewByteArray(env, ctx->extradata_size);
++	(*env)->SetByteArrayRegion(env, array, 0, ctx->extradata_size, (jbyte *)ctx->extradata);
++	return array;
++}
++
++static void take_packets(struct audio_encoder *enc)
++{
++	for (;;) {
++		AVPacket *pkt = av_packet_alloc();
++		if (avcodec_receive_packet(enc->ctx, pkt) < 0) {
++			av_packet_free(&pkt);
++			return;
++		}
++		g_queue_push_tail(&enc->packets, pkt);
++	}
++}
++
++/* the FIFO's whole frames into the encoder; at the end also the rest, with silence where the encoder needs it */
++static void encode(struct audio_encoder *enc, bool end)
++{
++	int frame_size = enc->ctx->frame_size ?: 1024;
++	int have;
++	while ((have = av_audio_fifo_size(enc->fifo)) >= frame_size || (end && have > 0)) {
++		int n = MIN(have, frame_size);
++		if (av_frame_make_writable(enc->frame) < 0)
++			return;
++		av_audio_fifo_read(enc->fifo, (void **)enc->frame->data, n);
++		if (n < frame_size && !(enc->ctx->codec->capabilities & (AV_CODEC_CAP_SMALL_LAST_FRAME | AV_CODEC_CAP_VARIABLE_FRAME_SIZE))) {
++			av_samples_set_silence(enc->frame->data, n, frame_size - n, enc->ctx->ch_layout.nb_channels, enc->ctx->sample_fmt);
++			enc->frame->nb_samples = frame_size;
++		} else {
++			enc->frame->nb_samples = n;
++		}
++		enc->frame->pts = enc->next_pts;
++		enc->next_pts += n;
++		if (avcodec_send_frame(enc->ctx, enc->frame) == 0)
++			take_packets(enc);
++		enc->frame->nb_samples = frame_size;
++	}
++	if (end) {
++		avcodec_send_frame(enc->ctx, NULL);
++		take_packets(enc);
++		enc->ended = true;
++	}
++}
++
++/* interleaved PCM; NULL ends the stream */
++JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1audioEncoderSend(JNIEnv *env, jclass clazz, jlong ptr, jobject buffer, jint offset, jint size, jlong pts_us)
++{
++	struct audio_encoder *enc = _PTR(ptr);
++	if (g_queue_get_length(&enc->packets) >= PACKETS_WAITING)
++		return AVERROR(EAGAIN);
++	if (enc->ended)
++		return AVERROR_EOF;
++	if (!buffer) {
++		encode(enc, true);
++		return 0;
++	}
++	int channels = enc->ctx->ch_layout.nb_channels;
++	int n = size / (channels * (enc->is_float ? sizeof(float) : sizeof(int16_t)));
++	if (!n)
++		return 0;
++	const uint8_t *in = (uint8_t *)(*env)->GetDirectBufferAddress(env, buffer) + offset;
++	if (av_audio_fifo_size(enc->fifo) == 0) /* else the samples follow those that wait */
++		enc->next_pts = av_rescale_q(pts_us, AV_TIME_BASE_Q, enc->ctx->time_base);
++	bool planar = av_sample_fmt_is_planar(enc->ctx->sample_fmt);
++	bool to_float = av_get_packed_sample_fmt(enc->ctx->sample_fmt) == AV_SAMPLE_FMT_FLT;
++	uint8_t **data = NULL;
++	if (av_samples_alloc_array_and_samples(&data, NULL, channels, n, enc->ctx->sample_fmt, 0) < 0)
++		return AVERROR(ENOMEM);
++	for (int c = 0; c < channels; c++) {
++		uint8_t *plane = data[planar ? c : 0];
++		int step = planar ? 1 : channels, first = planar ? 0 : c;
++		for (int i = 0; i < n; i++) {
++			int from = i * channels + c, to = first + i * step;
++			if (enc->is_float) {
++				float s;
++				memcpy(&s, in + from * sizeof(s), sizeof(s));
++				if (to_float)
++					((float *)plane)[to] = s;
++				else
++					((int16_t *)plane)[to] = CLAMP(s * 32768.0f, -32768.0f, 32767.0f);
++			} else {
++				int16_t s;
++				memcpy(&s, in + from * sizeof(s), sizeof(s));
++				if (to_float)
++					((float *)plane)[to] = s / 32768.0f;
++				else
++					((int16_t *)plane)[to] = s;
++			}
++		}
++	}
++	av_audio_fifo_write(enc->fifo, (void **)data, n);
++	av_freep(&data[0]);
++	av_freep(&data);
++	encode(enc, false);
++	return 0;
++}
++
++/* like native_encoderReceive() */
++JNIEXPORT jint JNICALL Java_android_media_MediaCodec_native_1audioEncoderReceive(JNIEnv *env, jclass clazz, jlong ptr, jobject buffer, jobject info)
++{
++	struct audio_encoder *enc = _PTR(ptr);
++	AVPacket *pkt = g_queue_pop_head(&enc->packets);
++	int size = 0, flags = 0;
++	if (pkt) {
++		size = MIN(pkt->size, (*env)->GetDirectBufferCapacity(env, buffer));
++		memcpy((*env)->GetDirectBufferAddress(env, buffer), pkt->data, size);
++		/* FFmpeg counts the encoder's delay as negative time, AOSP's encoders start with the time of the first input */
++		enc->last_pts_us = av_rescale_q(pkt->pts + enc->ctx->initial_padding, enc->ctx->time_base, AV_TIME_BASE_Q);
++		flags = 1; /* BUFFER_FLAG_KEY_FRAME */
++		av_packet_free(&pkt);
++	} else if (enc->ended) {
++		flags = 4; /* BUFFER_FLAG_END_OF_STREAM */
++	} else {
++		return AVERROR(EAGAIN);
++	}
++	(*env)->CallVoidMethod(env, info, (*env)->GetMethodID(env, (*env)->GetObjectClass(env, info), "set", "(IIJI)V"), 0, size, (jlong)enc->last_pts_us, flags);
++	return 0;
++}
+diff --git a/src/api-impl/android/app/usage/ExternalStorageStats.java b/src/api-impl/android/app/usage/ExternalStorageStats.java
+new file mode 100644
+index 0000000..c946369
+--- /dev/null
++++ b/src/api-impl/android/app/usage/ExternalStorageStats.java
+@@ -0,0 +1,144 @@
++/*
++ * Copyright (C) 2017 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.app.usage;
++
++import android.os.Parcel;
++import android.os.Parcelable;
++import android.os.UserHandle;
++
++/**
++ * Shared/external storage statistics for a {@link UserHandle} on a single
++ * storage volume.
++ *
++ * @see StorageStatsManager
++ */
++public final class ExternalStorageStats implements Parcelable {
++    /** {@hide} */ public long totalBytes;
++    /** {@hide} */ public long audioBytes;
++    /** {@hide} */ public long videoBytes;
++    /** {@hide} */ public long imageBytes;
++    /** {@hide} */ public long appBytes;
++    /** {@hide} */ public long obbBytes;
++
++    /**
++     * Return the total bytes used by all files in the shared/external storage
++     * hosted on this volume.
++     * <p>
++     * This value only includes data which is isolated for each user on a
++     * multiuser device. Any OBB data shared between users is not accounted in
++     * this value.
++     */
++    public long getTotalBytes() {
++        return totalBytes;
++    }
++
++    /**
++     * Return the total bytes used by all audio files in the shared/external
++     * storage hosted on this volume.
++     * <p>
++     * This value only includes data which is isolated for each user on a
++     * multiuser device. This value does not include any app files which are all
++     * accounted under {@link #getAppBytes()}.
++     */
++    public long getAudioBytes() {
++        return audioBytes;
++    }
++
++    /**
++     * Return the total bytes used by all video files in the shared/external
++     * storage hosted on this volume.
++     * <p>
++     * This value only includes data which is isolated for each user on a
++     * multiuser device. This value does not include any app files which are all
++     * accounted under {@link #getAppBytes()}.
++     */
++    public long getVideoBytes() {
++        return videoBytes;
++    }
++
++    /**
++     * Return the total bytes used by all image files in the shared/external
++     * storage hosted on this volume.
++     * <p>
++     * This value only includes data which is isolated for each user on a
++     * multiuser device. This value does not include any app files which are all
++     * accounted under {@link #getAppBytes()}.
++     */
++    public long getImageBytes() {
++        return imageBytes;
++    }
++
++    /**
++     * Return the total bytes used by app files in the shared/external storage
++     * hosted on this volume.
++     * <p>
++     * This data is already accounted against individual apps as returned
++     * through {@link StorageStats}.
++     * <p>
++     * This value only includes data which is isolated for each user on a
++     * multiuser device.
++     */
++    public long getAppBytes() {
++        return appBytes;
++    }
++
++    /** {@hide} */
++    public long getObbBytes() {
++        return obbBytes;
++    }
++
++    /** {@hide} */
++    public ExternalStorageStats() {
++    }
++
++    /** {@hide} */
++    public ExternalStorageStats(Parcel in) {
++        this.totalBytes = in.readLong();
++        this.audioBytes = in.readLong();
++        this.videoBytes = in.readLong();
++        this.imageBytes = in.readLong();
++        this.appBytes = in.readLong();
++        this.obbBytes = in.readLong();
++    }
++
++    @Override
++    public int describeContents() {
++        return 0;
++    }
++
++    @Override
++    public void writeToParcel(Parcel dest, int flags) {
++        dest.writeLong(totalBytes);
++        dest.writeLong(audioBytes);
++        dest.writeLong(videoBytes);
++        dest.writeLong(imageBytes);
++        dest.writeLong(appBytes);
++        dest.writeLong(obbBytes);
++    }
++
++    public static final Creator<ExternalStorageStats> CREATOR = new Creator<ExternalStorageStats>() {
++        @Override
++        public ExternalStorageStats createFromParcel(Parcel in) {
++            return new ExternalStorageStats(in);
++        }
++
++        @Override
++        public ExternalStorageStats[] newArray(int size) {
++            return new ExternalStorageStats[size];
++        }
++    };
++}
+diff --git a/src/api-impl/android/app/usage/StorageStatsManager.java b/src/api-impl/android/app/usage/StorageStatsManager.java
+index 872661d..711853a 100644
+--- a/src/api-impl/android/app/usage/StorageStatsManager.java
++++ b/src/api-impl/android/app/usage/StorageStatsManager.java
+@@ -63,6 +63,39 @@ public class StorageStatsManager {
+ 		return queryStatsForUid(storageUuid, android.os.Process.myUid());
+ 	}
+ 
++	/* AOSP queryExternalStatsForUser(): the user's shared files by kind, here those the app may read */
++	public ExternalStorageStats queryExternalStatsForUser(UUID storageUuid, UserHandle user) throws IOException {
++		ExternalStorageStats stats = new ExternalStorageStats();
++		addExternal(stats, android.os.Environment.getExternalStorageDirectory(), 0);
++		return stats;
++	}
++
++	private static void addExternal(ExternalStorageStats stats, File directory, int depth) {
++		File[] children = directory.listFiles();
++		if (children == null || depth > 32)
++			return;
++		for (File child : children) {
++			/* the user's folders are links in the app's directory; below them links are not followed */
++			if (depth > 0 && Files.isSymbolicLink(child.toPath()))
++				continue;
++			if (child.isDirectory()) {
++				addExternal(stats, child, depth + 1);
++				continue;
++			}
++			long size = child.length();
++			String type = java.net.URLConnection.guessContentTypeFromName(child.getName());
++			stats.totalBytes += size;
++			if (type == null)
++				continue;
++			if (type.startsWith("audio/"))
++				stats.audioBytes += size;
++			else if (type.startsWith("video/"))
++				stats.videoBytes += size;
++			else if (type.startsWith("image/"))
++				stats.imageBytes += size;
++		}
++	}
++
+ 	private static long sizeOf(String path) {
+ 		return path != null ? sizeOf(new File(path)) : 0;
+ 	}
+diff --git a/src/api-impl/android/media/MediaCodec.java b/src/api-impl/android/media/MediaCodec.java
+index defc866..e27fda7 100644
+--- a/src/api-impl/android/media/MediaCodec.java
++++ b/src/api-impl/android/media/MediaCodec.java
+@@ -70,6 +70,7 @@ public class MediaCodec {
+ 	private static final long ENCODER = -1;
+ 	private final boolean encoder;
+ 	private long native_encoder;
++	private long native_audioEncoder; // of audio_encoder.c, instead of native_encoder
+ 	private MediaFormat outputFormat;
+ 	private int encoderColorFormat, encoderStride, encoderSliceHeight;
+ 	private byte[] codecConfig; // the codec-specific data, given out as first output buffer (BUFFER_FLAG_CODEC_CONFIG)
+@@ -121,7 +122,10 @@ public class MediaCodec {
+ 		mHasSurface = surface != null;
+ 		String mime = info.getSupportedTypes()[0];
+ 		if (encoder) {
+-			configureEncoder(format, mime);
++			if (mime.startsWith("audio/"))
++				configureAudioEncoder(format, mime);
++			else
++				configureEncoder(format, mime);
+ 			return;
+ 		}
+ 
+@@ -168,7 +172,16 @@ public class MediaCodec {
+ 		}
+ 
+ 		if (mime.startsWith("audio/")) {
+-			native_configure_audio(native_codec, format.getByteBuffer("csd-0"), format.getInteger("sample-rate"), format.getInteger("channel-count"));
++			outputFormat = null;
++			int pcm = number(format, MediaFormat.KEY_PCM_ENCODING, 2);
++			if (mime.equals(MediaFormat.MIMETYPE_AUDIO_RAW) && pcm != 2) {
++				/* AudioFormat.ENCODING_PCM_8BIT, _FLOAT, _24BIT_PACKED, _32BIT; the output is PCM16 as of the other decoders */
++				native_release(native_codec);
++				native_codec = native_constructor(pcm == 3 ? "pcm_u8" : pcm == 4 ? "pcm_f32le" : pcm == 21 ? "pcm_s24le" : "pcm_s32le", false);
++				outputFormat = new MediaFormat(format);
++				outputFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, 2);
++			}
++			native_configure_audio(native_codec, mime.equals(MediaFormat.MIMETYPE_AUDIO_VORBIS) ? vorbisHeaders(format) : format.getByteBuffer("csd-0"), format.getInteger("sample-rate"), format.getInteger("channel-count"));
+ 		} else if (mime.startsWith("video/")) {
+ 			/* the output format (here the configured one) names the color format, which Gecko requires; frames
+ 			 * go to the Surface: COLOR_FormatSurface */
+@@ -191,6 +204,84 @@ public class MediaCodec {
+ 		return n != null ? n.intValue() : defaultValue;
+ 	}
+ 
++	/* csd-0 (the identification header) and csd-1 (the setup header) as FFmpeg takes them: with Xiph lacing, and a
++	 * comment header without comments between them */
++	private static ByteBuffer vorbisHeaders(MediaFormat format) {
++		ByteBuffer csd0 = format.getByteBuffer("csd-0"), csd1 = format.getByteBuffer("csd-1");
++		if (csd0 == null || csd1 == null || csd0.remaining() >= 255)
++			return csd0;
++		byte[] comment = {3, 'v', 'o', 'r', 'b', 'i', 's', 0, 0, 0, 0, 0, 0, 0, 0, 1};
++		ByteBuffer headers = ByteBuffer.allocateDirect(3 + csd0.remaining() + comment.length + csd1.remaining());
++		headers.put((byte)2).put((byte)csd0.remaining()).put((byte)comment.length).put(csd0.duplicate()).put(comment).put(csd1.duplicate()).flip();
++		return headers;
++	}
++
++	/* AOSP CCodec::configure() of an audio encoder: rate, channels, bit rate and the input's PCM encoding; the output
++	 * format has the codec-specific data, which also comes as the first output buffer */
++	private void configureAudioEncoder(MediaFormat format, String mime) {
++		int rate = number(format, MediaFormat.KEY_SAMPLE_RATE, 0), channels = number(format, MediaFormat.KEY_CHANNEL_COUNT, 0);
++		if (rate <= 0 || channels <= 0)
++			throw new IllegalArgumentException("encoder needs " + MediaFormat.KEY_SAMPLE_RATE + " and " + MediaFormat.KEY_CHANNEL_COUNT);
++		int bitRate = number(format, MediaFormat.KEY_BIT_RATE, 0);
++		mediaFormat = format;
++		openAudioEncoder();
++		inputBuffers = new ByteBuffer[4];
++		inputBufferTimestamps = new long[inputBuffers.length];
++		freeInputBuffers = new ArrayDeque<>(inputBuffers.length);
++		queuedInputBuffers = new ArrayDeque<>(inputBuffers.length);
++		for (int i = 0; i < inputBuffers.length; i++) {
++			inputBuffers[i] = ByteBuffer.allocateDirect(Math.max(number(format, MediaFormat.KEY_MAX_INPUT_SIZE, 0), 4096 * channels)).order(ByteOrder.LITTLE_ENDIAN);
++			freeInputBuffers.add(i);
++		}
++		outputBuffers = new ByteBuffer[8];
++		freeOutputBuffers = new ArrayDeque<>(outputBuffers.length);
++		readyOutputBuffers = new ArrayDeque<>(outputBuffers.length);
++		outputInfos = new BufferInfo[outputBuffers.length];
++		for (int i = 0; i < outputBuffers.length; i++) {
++			/* the largest packet is a FLAC frame of 4608 samples that did not get smaller */
++			outputBuffers[i] = ByteBuffer.allocateDirect(4608 * 4 * channels + 1024).order(ByteOrder.LITTLE_ENDIAN);
++			outputInfos[i] = new BufferInfo();
++			freeOutputBuffers.add(i);
++		}
++		outputEos = false;
++		outputFormatSet = false;
++		outputFormat = MediaFormat.createAudioFormat(mime, rate, channels);
++		if (bitRate > 0)
++			outputFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
++		if (mime.equals(MediaFormat.MIMETYPE_AUDIO_AAC))
++			outputFormat.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
++		codecConfig = native_audioEncoderExtradata(native_audioEncoder);
++		if (codecConfig == null)
++			return;
++		if (mime.equals(MediaFormat.MIMETYPE_AUDIO_FLAC) && codecConfig.length == 34) {
++			/* AOSP: the start of a FLAC file, whose only (last) metadata block is STREAMINFO */
++			codecConfig = ByteBuffer.allocate(42).put(new byte[] {'f', 'L', 'a', 'C', (byte)0x80, 0, 0, 34}).put(codecConfig).array();
++		}
++		outputFormat.setByteBuffer("csd-0", ByteBuffer.wrap(codecConfig.clone()));
++		if (mime.equals(MediaFormat.MIMETYPE_AUDIO_OPUS) && codecConfig.length >= 12) {
++			/* AOSP: the codec delay and the seek pre-roll (80 ms) in nanoseconds */
++			long preSkip = (codecConfig[10] & 0xff) | (codecConfig[11] & 0xff) << 8;
++			outputFormat.setByteBuffer("csd-1", nanoseconds(preSkip * 1000000000 / 48000));
++			outputFormat.setByteBuffer("csd-2", nanoseconds(80000000));
++		}
++	}
++
++	private static ByteBuffer nanoseconds(long ns) {
++		ByteBuffer buffer = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder());
++		buffer.putLong(ns).flip();
++		return buffer;
++	}
++
++	private void openAudioEncoder() {
++		if (native_audioEncoder != 0)
++			native_audioEncoderFree(native_audioEncoder);
++		int rate = number(mediaFormat, MediaFormat.KEY_SAMPLE_RATE, 0), channels = number(mediaFormat, MediaFormat.KEY_CHANNEL_COUNT, 0);
++		native_audioEncoder = native_audioEncoderOpen(info.getDecoder(), rate, channels, number(mediaFormat, MediaFormat.KEY_BIT_RATE, 0),
++		                                              number(mediaFormat, MediaFormat.KEY_PCM_ENCODING, 2) == 4 /* AudioFormat.ENCODING_PCM_FLOAT */);
++		if (native_audioEncoder == 0)
++			throw new CodecException(0x80000000, "configure: " + codecName + " can't encode " + rate + " Hz, " + channels + " channels");
++	}
++
+ 	/* AOSP CCodec::configure() of a video encoder: size, frame rate, bit rate (mode), key frame interval and the
+ 	 * input's color format (COLOR_FormatSurface: createInputSurface()/setInputSurface()); the output format has the
+ 	 * codec-specific data (AVC: csd-0 SPS, csd-1 PPS; HEVC: csd-0 VPS+SPS+PPS), which also comes as the first output
+@@ -305,7 +396,8 @@ public class MediaCodec {
+ 				outputInfos[index].set(0, codecConfig.length, 0, BUFFER_FLAG_CODEC_CONFIG);
+ 				codecConfig = null;
+ 				filled = true;
+-			} else if (native_encoderReceive(native_encoder, out, outputInfos[index]) == 0) {
++			} else if ((native_audioEncoder != 0 ? native_audioEncoderReceive(native_audioEncoder, out, outputInfos[index])
++			                                     : native_encoderReceive(native_encoder, out, outputInfos[index])) == 0) {
+ 				out.limit(outputInfos[index].size);
+ 				filled = true;
+ 			}
+@@ -321,7 +413,7 @@ public class MediaCodec {
+ 
+ 	public void start() {
+ 		System.out.println("MediaCodec.start(): codecName=" + codecName);
+-		if (encoder && native_encoder == 0)
++		if (encoder && native_encoder == 0 && native_audioEncoder == 0)
+ 			throw new IllegalStateException("start() before configure()");
+ 		if (!encoder)
+ 			native_start(native_codec);
+@@ -621,7 +713,7 @@ public class MediaCodec {
+ 	}
+ 
+ 	public MediaFormat getOutputFormat() {
+-		return encoder ? outputFormat : mediaFormat;
++		return outputFormat != null ? outputFormat : mediaFormat;
+ 	}
+ 
+ 	/* AOSP MediaCodec.getOutputFormat(int): the format of a dequeued output buffer (IllegalStateException for an
+@@ -640,6 +732,8 @@ public class MediaCodec {
+ 		releaseAllOutput();
+ 		if (!encoder)
+ 			native_flush(native_codec);
++		else if (native_audioEncoder != 0)
++			openAudioEncoder();
+ 		freeInputBuffers.clear();
+ 		for (int i = 0; i < inputBuffers.length; i++)
+ 			freeInputBuffers.add(i);
+@@ -669,7 +763,11 @@ public class MediaCodec {
+ 			int ret;
+ 			if (encoder) {
+ 				ByteBuffer buffer = index == -1 ? null : inputBuffers[index];
+-				ret = native_encoderSendBuffer(native_encoder, buffer, buffer != null ? buffer.position() : 0, buffer != null ? buffer.remaining() : 0,
++				if (native_audioEncoder != 0)
++					ret = native_audioEncoderSend(native_audioEncoder, buffer, buffer != null ? buffer.position() : 0, buffer != null ? buffer.remaining() : 0,
++					                              index == -1 ? 0 : inputBufferTimestamps[index]);
++				else
++					ret = native_encoderSendBuffer(native_encoder, buffer, buffer != null ? buffer.position() : 0, buffer != null ? buffer.remaining() : 0,
+ 				                               encoderColorFormat, encoderStride, encoderSliceHeight, index == -1 ? 0 : inputBufferTimestamps[index]);
+ 			} else if (index == -1) { // end of stream
+ 				ret = native_queueInputBuffer(native_codec, null, 0);
+@@ -710,7 +808,9 @@ public class MediaCodec {
+ 
+ 	public synchronized void queueInputBuffer(int index, int offset, int size, long presentationTimeUs, int flags) {
+ 		notifyAll();
+-		if ((flags & BUFFER_FLAG_END_OF_STREAM) != 0) {
++		boolean end = (flags & BUFFER_FLAG_END_OF_STREAM) != 0;
++		if (end && size == 0) {
++			freeInputBuffers.add(index);
+ 			queuedInputBuffers.add(-1);
+ 			tryProcessInputBuffer();
+ 			return;
+@@ -720,6 +820,8 @@ public class MediaCodec {
+ 		 * the buffer natively, leaving both untouched) */
+ 		inputBuffers[index].limit(offset + size).position(offset);
+ 		queuedInputBuffers.add(index);
++		if (end) // the last data
++			queuedInputBuffers.add(-1);
+ 		tryProcessInputBuffer();
+ 	}
+ 
+@@ -752,6 +854,9 @@ public class MediaCodec {
+ 			if (native_encoder != 0)
+ 				native_encoderFree(native_encoder);
+ 			native_encoder = 0;
++			if (native_audioEncoder != 0)
++				native_audioEncoderFree(native_audioEncoder);
++			native_audioEncoder = 0;
+ 			if (pendingImage != null)
+ 				pendingImage.close();
+ 			pendingImage = null;
+@@ -919,6 +1024,13 @@ public class MediaCodec {
+ 	private static native int native_encoderReceive(long encoder, ByteBuffer buffer, BufferInfo info);
+ 	private static native void native_encoderRequestSyncFrame(long encoder);
+ 	private static native void native_encoderFree(long encoder);
++	/* audio_encoder.c: name and type of each; PCM16 or float in */
++	static native String[] native_audioEncoders();
++	private static native long native_audioEncoderOpen(String name, int sampleRate, int channels, int bitRate, boolean isFloat);
++	private static native byte[] native_audioEncoderExtradata(long encoder);
++	private static native int native_audioEncoderSend(long encoder, ByteBuffer buffer, int offset, int size, long presentationTimeUs);
++	private static native int native_audioEncoderReceive(long encoder, ByteBuffer buffer, BufferInfo info);
++	private static native void native_audioEncoderFree(long encoder);
+ 	static native int[] native_hardwareProfiles();
+ 	private native void native_setOutputSurface(long codec, Surface surface);
+ 	private native void native_configure_audio(long codec, ByteBuffer extradata, int sampleRate, int channelCount);
+diff --git a/src/api-impl/android/media/MediaCodecInfo.java b/src/api-impl/android/media/MediaCodecInfo.java
+index bb10e55..ba5468a 100644
+--- a/src/api-impl/android/media/MediaCodecInfo.java
++++ b/src/api-impl/android/media/MediaCodecInfo.java
+@@ -85,7 +85,9 @@ public class MediaCodecInfo {
+ 		caps.profileLevels = new CodecProfileLevel[profileLevels.length];
+ 		for (int i = 0; i < profileLevels.length; i++)
+ 			caps.profileLevels[i] = new CodecProfileLevel(profileLevels[i].profile, profileLevels[i].level);
+-		caps.videoCaps = new VideoCapabilities(maxWidth, maxHeight);
++		/* AOSP: the capabilities of the other kind are null */
++		caps.videoCaps = type.startsWith("video/") ? new VideoCapabilities(maxWidth, maxHeight) : null;
++		caps.audioCaps = type.startsWith("audio/") ? new AudioCapabilities(type, encoder) : null;
+ 		/* AOSP's video encoders (C2SoftAvcEnc and the vendors'): input from a Surface or a YUV 4:2:0 ByteBuffer,
+ 		 * with variable and constant bit rate */
+ 		if (encoder && type.startsWith("video/")) {
+@@ -93,6 +95,13 @@ public class MediaCodecInfo {
+ 			                               CodecCapabilities.COLOR_FormatYUV420Planar, CodecCapabilities.COLOR_FormatYUV420SemiPlanar};
+ 			caps.encoderCaps = new EncoderCapabilities((1 << EncoderCapabilities.BITRATE_MODE_VBR) | (1 << EncoderCapabilities.BITRATE_MODE_CBR));
+ 		}
++		/* AOSP media_codecs_google_c2_audio.xml */
++		if (encoder && type.equals("audio/mp4a-latm"))
++			caps.encoderCaps = new EncoderCapabilities(1 << EncoderCapabilities.BITRATE_MODE_CBR);
++		else if (encoder && type.equals("audio/flac"))
++			caps.encoderCaps = new EncoderCapabilities(1 << EncoderCapabilities.BITRATE_MODE_CQ);
++		else if (encoder && type.startsWith("audio/"))
++			caps.encoderCaps = new EncoderCapabilities((1 << EncoderCapabilities.BITRATE_MODE_VBR) | (1 << EncoderCapabilities.BITRATE_MODE_CBR));
+ 		return caps;
+ 	}
+ 
+@@ -177,6 +186,7 @@ public class MediaCodecInfo {
+ 
+ 		private String mimeType;
+ 		private VideoCapabilities videoCaps = new VideoCapabilities(VideoCapabilities.MAX_SIZE, VideoCapabilities.MAX_SIZE);
++		private AudioCapabilities audioCaps;
+ 
+ 		public String getMimeType() {
+ 			return mimeType;
+@@ -196,7 +206,7 @@ public class MediaCodecInfo {
+ 		}
+ 
+ 		public AudioCapabilities getAudioCapabilities() {
+-			return new AudioCapabilities();
++			return audioCaps;
+ 		}
+ 
+ 		private EncoderCapabilities encoderCaps;
+@@ -239,6 +249,10 @@ public class MediaCodecInfo {
+ 			if (mimeType.startsWith("video/") && format.containsKey(MediaFormat.KEY_WIDTH) && format.containsKey(MediaFormat.KEY_HEIGHT)
+ 			    && !videoCaps.isSizeSupported(format.getInteger(MediaFormat.KEY_WIDTH), format.getInteger(MediaFormat.KEY_HEIGHT)))
+ 				return false;
++			/* AOSP AudioCapabilities.supportsFormat(): the rate and the channels */
++			if (audioCaps != null && ((format.containsKey(MediaFormat.KEY_SAMPLE_RATE) && !audioCaps.isSampleRateSupported(format.getInteger(MediaFormat.KEY_SAMPLE_RATE)))
++			                          || (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT) && (format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) < 1 || format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) > audioCaps.getMaxInputChannelCount()))))
++				return false;
+ 			for (String feature : DECODER_FEATURES) {
+ 				if (!format.containsKey("feature-" + feature))
+ 					continue;
+@@ -783,18 +797,41 @@ public class MediaCodecInfo {
+ 	}
+ 
+ 	public static class AudioCapabilities {
++		private final int[] rates; // null: any
++		private final int channels;
++
++		/* the rates and channels of AOSP's codecs, which FFmpeg's also have */
++		private AudioCapabilities(String type, boolean encoder) {
++			switch (type) {
++				case "audio/3gpp":
++					rates = new int[] {8000};
++					break;
++				case "audio/amr-wb":
++					rates = new int[] {16000};
++					break;
++				case "audio/opus":
++					rates = new int[] {8000, 12000, 16000, 24000, 48000};
++					break;
++				case "audio/mp4a-latm":
++					rates = encoder ? new int[] {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000} : null;
++					break;
++				default:
++					rates = null;
++			}
++			channels = type.equals("audio/3gpp") || type.equals("audio/amr-wb") ? 1 : !encoder ? 8 : type.equals("audio/mp4a-latm") ? 6 : 2;
++		}
+ 
+-		/* AOSP: null when the rates are given as ranges (mSampleRates == null), as here */
++		/* AOSP: null when the rates are given as a range */
+ 		public int[] getSupportedSampleRates() {
+-			return null;
++			return rates != null ? rates.clone() : null;
+ 		}
+ 
+ 		public boolean isSampleRateSupported(int sampleRate) {
+-			return true;
++			return rates == null || java.util.Arrays.binarySearch(rates, sampleRate) >= 0;
+ 		}
+ 
+ 		public int getMaxInputChannelCount() {
+-			return 2;
++			return channels;
+ 		}
+ 
+ 		/* AOSP: the lowest bound of getInputChannelCountRanges() */
+@@ -814,10 +851,14 @@ public class MediaCodecInfo {
+ 			return new android.util.Range<Integer>(0, Integer.MAX_VALUE);
+ 		}
+ 
+-		/* every rate is accepted (see isSampleRateSupported); the range reaches up to FFmpeg's highest audio rate */
++		/* a range per rate, or one up to FFmpeg's highest audio rate */
+ 		public android.util.Range<Integer>[] getSupportedSampleRateRanges() {
+ 			@SuppressWarnings("unchecked")
+-			android.util.Range<Integer>[] ranges = new android.util.Range[] {new android.util.Range<Integer>(8000, 192000)};
++			android.util.Range<Integer>[] ranges = new android.util.Range[rates != null ? rates.length : 1];
++			for (int i = 0; rates != null && i < rates.length; i++)
++				ranges[i] = new android.util.Range<Integer>(rates[i], rates[i]);
++			if (rates == null)
++				ranges[0] = new android.util.Range<Integer>(8000, 192000);
+ 			return ranges;
+ 		}
+ 	}
+diff --git a/src/api-impl/android/media/MediaCodecList.java b/src/api-impl/android/media/MediaCodecList.java
+index 2ecb643..7c5b5d6 100644
+--- a/src/api-impl/android/media/MediaCodecList.java
++++ b/src/api-impl/android/media/MediaCodecList.java
+@@ -16,6 +16,17 @@ public class MediaCodecList {
+ 		{"vp9", "video/x-vnd.on2.vp9", "vp9"},
+ 		{"hevc", "video/hevc", "hevc"},
+ 		{"av1", "video/av01", "libdav1d"},
++		{"mpeg4", "video/mp4v-es", "mpeg4"},
++		{"h263", "video/3gpp", "h263"},
++		{"flac", "audio/flac", "flac"},
++		{"vorbis", "audio/vorbis", "vorbis"},
++		{"amrnb", "audio/3gpp", "amrnb"},
++		{"amrwb", "audio/amr-wb", "amrwb"},
++		{"pcm_alaw", "audio/g711-alaw", "pcm_alaw"},
++		{"pcm_mulaw", "audio/g711-mlaw", "pcm_mulaw"},
++		{"raw", "audio/raw", "pcm_s16le"},
++		{"ac3", "audio/ac3", "ac3"},
++		{"eac3", "audio/eac3", "eac3"},
+ 	};
+ 
+ 	/* the hardware codecs: FFmpeg's decoders with VA-API, in the order of the types of
+@@ -64,13 +75,56 @@ public class MediaCodecList {
+ 			for (String[] decoder : HARDWARE_CODECS)
+ 				if (hw && decoder[1].equals(encoders[i + 1]))
+ 					name = decoder[0].replace(".decoder", ".encoder");
+-			list.add(new MediaCodecInfo(name, encoders[i + 1], encoders[i], hw, new MediaCodecInfo.CodecProfileLevel[0],
++			list.add(new MediaCodecInfo(name, encoders[i + 1], encoders[i], hw, encoderProfiles(encoders[i + 1]),
+ 			                            MediaCodecInfo.VideoCapabilities.MAX_SIZE, MediaCodecInfo.VideoCapabilities.MAX_SIZE, true));
+ 		}
++		String[] audioEncoders = MediaCodec.native_audioEncoders();
++		for (int i = 0; i + 1 < audioEncoders.length; i += 2)
++			list.add(new MediaCodecInfo(audioEncoders[i], audioEncoders[i + 1], audioEncoders[i], false, encoderProfiles(audioEncoders[i + 1]), 0, 0, true));
+ 		codecs = list.toArray(new MediaCodecInfo[0]);
+ 		return codecs;
+ 	}
+ 
++	/* the profiles of AOSP's software encoders (C2SoftAvcEnc and the like), which FFmpeg's encoders also write; its AAC
++	 * encoder writes AAC-LC only */
++	private static MediaCodecInfo.CodecProfileLevel[] encoderProfiles(String mime) {
++		int[] profiles;
++		int level;
++		switch (mime) {
++			case "audio/mp4a-latm":
++				profiles = new int[] {MediaCodecInfo.CodecProfileLevel.AACObjectLC};
++				level = 0;
++				break;
++			case "video/avc":
++				profiles = new int[] {MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline,
++				                      MediaCodecInfo.CodecProfileLevel.AVCProfileMain};
++				level = MediaCodecInfo.CodecProfileLevel.AVCLevel52;
++				break;
++			case "video/hevc":
++				profiles = new int[] {MediaCodecInfo.CodecProfileLevel.HEVCProfileMain};
++				level = MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51;
++				break;
++			case "video/x-vnd.on2.vp8":
++				profiles = new int[] {MediaCodecInfo.CodecProfileLevel.VP8ProfileMain};
++				level = MediaCodecInfo.CodecProfileLevel.VP8Level_Version0;
++				break;
++			case "video/x-vnd.on2.vp9":
++				profiles = new int[] {MediaCodecInfo.CodecProfileLevel.VP9Profile0};
++				level = MediaCodecInfo.CodecProfileLevel.VP9Level5;
++				break;
++			case "video/av01":
++				profiles = new int[] {MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8};
++				level = MediaCodecInfo.CodecProfileLevel.AV1Level5;
++				break;
++			default:
++				return new MediaCodecInfo.CodecProfileLevel[0];
++		}
++		MediaCodecInfo.CodecProfileLevel[] levels = new MediaCodecInfo.CodecProfileLevel[profiles.length];
++		for (int i = 0; i < profiles.length; i++)
++			levels[i] = new MediaCodecInfo.CodecProfileLevel(profiles[i], level);
++		return levels;
++	}
++
+ 	/* the profiles FFmpeg's software decoders decode (as the types' profiles of AOSP's software codecs, plus the
+ 	 * ones FFmpeg decodes beyond them), at the highest level: FFmpeg sets no limit of its own */
+ 	private static MediaCodecInfo.CodecProfileLevel[] softwareProfileLevels(String mime) {
+@@ -102,6 +156,12 @@ public class MediaCodecList {
+ 				profiles = new int[] {MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10};
+ 				level = MediaCodecInfo.CodecProfileLevel.AV1Level73;
+ 				break;
++			case "audio/mp4a-latm":
++				profiles = new int[] {MediaCodecInfo.CodecProfileLevel.AACObjectLC, MediaCodecInfo.CodecProfileLevel.AACObjectHE,
++				                      MediaCodecInfo.CodecProfileLevel.AACObjectHE_PS, MediaCodecInfo.CodecProfileLevel.AACObjectLD,
++				                      MediaCodecInfo.CodecProfileLevel.AACObjectELD};
++				level = 0;
++				break;
+ 			default:
+ 				return new MediaCodecInfo.CodecProfileLevel[0];
+ 		}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index e52937d..9eae4e2 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -425,6 +425,7 @@ srcs = [
+ 	'android/app/slice/Slice.java',
+ 	'android/app/slice/SliceItem.java',
+ 	'android/app/slice/SliceSpec.java',
++	'android/app/usage/ExternalStorageStats.java',
+ 	'android/app/usage/StorageStats.java',
+ 	'android/app/usage/StorageStatsManager.java',
+ 	'android/app/usage/UsageEvents.java',
