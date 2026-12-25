@@ -1,4 +1,4 @@
-From 124a41cff9c9b8b2acc2c6cd5efa77026b9934f4 Mon Sep 17 00:00:00 2001
+From 4414c0d7b316d67eeccd01f26e7867d65983a948 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 17:27:30 +0000
 Subject: [PATCH] A screen lock for apps that ask for one: a PIN the user

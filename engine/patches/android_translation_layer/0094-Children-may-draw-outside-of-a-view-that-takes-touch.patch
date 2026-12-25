@@ -1,4 +1,4 @@
-From 04d79bb36f66102e727b05b8dcc71ec0af531054 Mon Sep 17 00:00:00 2001
+From 5762a7b2d59555550eee5fa09c5f0a89cf6c74f6 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 12:58:52 +0000
 Subject: [PATCH] Children may draw outside of a view that takes touches; the

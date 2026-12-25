@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 128 of 129 on x86 and 124 of 126 on ARM.
+Working now: 131 of 132 on x86 and 128 of 129 on ARM.
 
 ## Tools
 
@@ -23,6 +23,7 @@ Working now: 128 of 129 on x86 and 124 of 126 on ARM.
 | Backlog Tracker | 1.2.8 | works | works |
 | Breathly | 2.2.0 | works | works |
 | Breezy Weather | 6.2.3_freenet | works | works |
+| CajuScan | 1.0.11 | works | works |
 | Chord Reader 2 | 2.4.2 | works | works |
 | ConnectBot | 1.12.1-oss | works | works |
 | Etar | 1.0.59 | works | works |
@@ -37,7 +38,9 @@ Working now: 128 of 129 on x86 and 124 of 126 on ARM.
 | GymMane | 2.9.0 | works | works |
 | Home Assistant (with Google services) | 2026.12.3-full | works | works |
 | Huallet | 1.3.8 | works | works |
-| IR Blaster Remote | 3.3.2 | works | **fails**: “IR hardware required” did not appear |
+| Identiconizer |  | not tested | not tested |
+| Invoice Ninja |  | not tested | not tested |
+| IR Blaster Remote | 3.3.2 | works | works |
 | Joplin | 3.7.14 | works | works |
 | KDE Connect | 1.37.6 | works | works |
 | KeePassDX | 4.6.2 | works | works |
@@ -47,6 +50,7 @@ Working now: 128 of 129 on x86 and 124 of 126 on ARM.
 | Loop Habits | 2.3.2 | works | works |
 | LukeLauncher | 2.0.4 | works | works |
 | MA Passwords | v2.7.0 | works | works |
+| Mapple |  | not tested | not tested |
 | Markor | 2026.10.0 | works | works |
 | Material Files | 1.7.5 | works | works |
 | Meditate | 26.11.1 | works | works |
@@ -55,6 +59,8 @@ Working now: 128 of 129 on x86 and 124 of 126 on ARM.
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
 | Phocid | 20261214 | works | works |
+| Reverb |  | not tested | not tested |
+| Spartathlon | 0.8.2 | works | works |
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
 | usageDirect Plus | 0.9.3 | works | works |
@@ -166,6 +172,7 @@ Working now: 128 of 129 on x86 and 124 of 126 on ARM.
 | Futoshiki | 1.4 | works | works |
 | GCompris | 26.2 | works | works |
 | Godot Dice Roller | 1.5.3 | works | works |
+| Jigsaw | 1.3.0 | works | works |
 | Lexica | 3.13.1 | works | works |
 | Lichess | 0.32.4 | works | works |
 | Luanti | 5.18.1 | works | works |

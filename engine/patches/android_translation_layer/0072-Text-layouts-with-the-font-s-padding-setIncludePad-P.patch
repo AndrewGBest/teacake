@@ -1,4 +1,4 @@
-From 12a287297b7eb90718051e1b37a80cf7cf726626 Mon Sep 17 00:00:00 2001
+From 56a491ff6a5f988bd4a1f81366125e356aa2828b Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 03:00:24 +0000
 Subject: [PATCH] Text layouts with the font's padding (setIncludePad), Paint's

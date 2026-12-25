@@ -1,4 +1,4 @@
-From bc60bf0c14666cb6b4d11fb436efb4157a0f914e Mon Sep 17 00:00:00 2001
+From 8beb9c25c6d524e651795b4ae67f4e9e68f3d2a5 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 08:22:00 +0000
 Subject: [PATCH] Compose layers with their paint's blend mode and color

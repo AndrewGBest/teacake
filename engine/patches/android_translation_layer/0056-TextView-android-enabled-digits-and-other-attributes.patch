@@ -1,4 +1,4 @@
-From 31beb0de7f2436e01c6f58f34342e665c6b20a7b Mon Sep 17 00:00:00 2001
+From 14636c6775ccdb73aa031bfd8bcea863e05844b2 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:54:06 +0000
 Subject: [PATCH] TextView: android:enabled, digits and other attributes;

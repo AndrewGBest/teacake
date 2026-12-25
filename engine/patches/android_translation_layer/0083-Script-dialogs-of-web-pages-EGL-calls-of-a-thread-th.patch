@@ -1,4 +1,4 @@
-From 2b9fc16394256f479e2efe4230494068f5eae85e Mon Sep 17 00:00:00 2001
+From cac785a0ccf625a7b2215bb5eb6f0082d0233bef Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 08:19:28 +0000
 Subject: [PATCH] Script dialogs of web pages, EGL calls of a thread that does

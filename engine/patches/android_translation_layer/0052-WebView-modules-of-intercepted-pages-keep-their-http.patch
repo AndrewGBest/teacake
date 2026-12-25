@@ -1,4 +1,4 @@
-From 42f1fb41886e9e4c29a5fd1b8bcc8b8d5a613261 Mon Sep 17 00:00:00 2001
+From 611590a6948d6df267b997ea0dfb31021832286b Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:20:29 +0000
 Subject: [PATCH] WebView: modules of intercepted pages keep their https URLs

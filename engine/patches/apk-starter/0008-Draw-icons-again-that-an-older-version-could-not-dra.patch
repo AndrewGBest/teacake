@@ -1,4 +1,4 @@
-From 8c7b7f95fd080ff465c50af9ec10ad231e70325e Mon Sep 17 00:00:00 2001
+From 4d679bc05f920f7d2feab412d831dd0a289f2ac3 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 14:20:03 +0000
 Subject: [PATCH] Draw icons again that an older version could not draw
@@ -10,7 +10,7 @@ Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
  1 file changed, 4 insertions(+), 3 deletions(-)
 
 diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
-index acd193a..8493d89 100644
+index c05075a..e5fe997 100644
 --- a/src/apk_starter/cli.py
 +++ b/src/apk_starter/cli.py
 @@ -188,7 +188,8 @@ def install_app(paths: Paths, info: ApkInfo, parts: tuple[tuple[str, Path], ...]

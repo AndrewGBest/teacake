@@ -1,4 +1,4 @@
-From 48ddc78020c34955f31187b1bb440a98357af3b2 Mon Sep 17 00:00:00 2001
+From 73cc005486ba9796445a9cc147944515d3efc63c Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 14:36:43 +0000
 Subject: [PATCH] Ask before an app deletes or trashes its media, text views

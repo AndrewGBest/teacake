@@ -1,4 +1,4 @@
-From 0616549ecf1fa07eb9368bcb21549449db18584f Mon Sep 17 00:00:00 2001
+From aeb513cb556d810437e92737b4d406c81cd234ed Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 10:38:50 +0000
 Subject: [PATCH] Draw shadows and clips along the path of an outline; let

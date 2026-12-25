@@ -1,4 +1,4 @@
-From 072eb7354bb4b7b9c3888c359e430e3b92b46dd2 Mon Sep 17 00:00:00 2001
+From c29f570cfec624c35c2c97a3440bff7c18b852a3 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:07:37 +0000
 Subject: [PATCH] Tell the engine when the window size is the default one
@@ -10,7 +10,7 @@ Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
  1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
-index 49be1f9..e44ce2f 100644
+index 5355223..dcb0f01 100644
 --- a/src/apk_starter/cli.py
 +++ b/src/apk_starter/cli.py
 @@ -634,7 +634,9 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[

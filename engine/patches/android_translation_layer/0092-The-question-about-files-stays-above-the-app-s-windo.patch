@@ -1,4 +1,4 @@
-From 584ebb0842149911d8e123209caeaacb0523fe07 Mon Sep 17 00:00:00 2001
+From 2ba0e8bd7ec79e7ed4487c3d28453ccb9b4ee101 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 11:38:09 +0000
 Subject: [PATCH] The question about files stays above the app's window on

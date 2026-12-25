@@ -1,4 +1,4 @@
-From db7198c3b844fb31bead283eaf32c7c8770c9084 Mon Sep 17 00:00:00 2001
+From c58f2e0629b178970a7b8260d896a076fe614e74 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 10:38:50 +0000
 Subject: [PATCH] Give the focus back to the page when a dialog closes

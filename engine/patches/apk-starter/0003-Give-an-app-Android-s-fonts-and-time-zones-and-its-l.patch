@@ -1,4 +1,4 @@
-From 16d25c33ae07dd70279020cde03841a6c9227016 Mon Sep 17 00:00:00 2001
+From e266530958c56657c68ffdc9054159eda1868532 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 08:54:03 +0000
 Subject: [PATCH] Give an app Android's fonts and time zones, and its libraries
@@ -15,7 +15,7 @@ Subject: [PATCH] Give an app Android's fonts and time zones, and its libraries
  6 files changed, 87 insertions(+), 11 deletions(-)
 
 diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
-index 0f96177..51b0032 100644
+index e493cea..8a872c4 100644
 --- a/io.github.Jimbambuli.ApkStarter.yml
 +++ b/io.github.Jimbambuli.ApkStarter.yml
 @@ -274,6 +274,9 @@ modules:
@@ -176,7 +176,7 @@ index 6855963..f08a0dc 100644
                      if dest.stat().st_mtime_ns >= apk_mtime:
                          continue
 diff --git a/tests/test_cli.py b/tests/test_cli.py
-index 334d524..095a502 100644
+index d3caa22..3b8a9f1 100644
 --- a/tests/test_cli.py
 +++ b/tests/test_cli.py
 @@ -311,7 +311,7 @@ def test_install_prepares_runtime_app_and_natives_before_the_menu_entry(box, cap

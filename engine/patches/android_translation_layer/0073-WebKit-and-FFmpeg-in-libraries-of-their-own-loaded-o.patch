@@ -1,4 +1,4 @@
-From e4e790fbc12e0d80eca34889aece89495989d17a Mon Sep 17 00:00:00 2001
+From efa89d101983e187e8424a559227aa39291d63b5 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 03:37:01 +0000
 Subject: [PATCH] WebKit and FFmpeg in libraries of their own, loaded on

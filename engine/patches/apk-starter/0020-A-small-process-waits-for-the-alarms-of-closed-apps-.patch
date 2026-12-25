@@ -1,4 +1,4 @@
-From 2639b02ab72b20b4bbf93deb11d8c8e417e673d2 Mon Sep 17 00:00:00 2001
+From ec3cfcae1ba973fc188a0abd73580e4454479ade Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 09:15:39 +0000
 Subject: [PATCH] A small process waits for the alarms of closed apps; a second
@@ -119,7 +119,7 @@ index 0000000..bc0eb63
 +if __name__ == "__main__":
 +    wait(*sys.argv[1:5])
 diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
-index a44d34d..13ca2e5 100644
+index 345ce9d..4cc689c 100644
 --- a/src/apk_starter/cli.py
 +++ b/src/apk_starter/cli.py
 @@ -7,9 +7,11 @@ import json
@@ -145,7 +145,7 @@ index a44d34d..13ca2e5 100644
                       remember_size, remembered_size, sdk_for)
 @@ -28,6 +30,7 @@ from .run import (read_build_info, run_atl)
  
- VERSION = "0.9.6"
+ VERSION = "0.9.7"
  COMPILE_GRACE_S = 20.0      # how long the end of the app waits for the full compile that runs in the background
 +RUNNING_TRIES = 20          # seconds that a second start waits for the first one to show up
  COMPILE_DELAY_S = 10.0      # after a start, so that a slow computer has the first seconds for the app itself

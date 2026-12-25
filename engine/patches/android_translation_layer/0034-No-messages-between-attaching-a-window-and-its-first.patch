@@ -1,4 +1,4 @@
-From 8a55568de0de4d9e19a0c600cdf3405f56fa8903 Mon Sep 17 00:00:00 2001
+From 407b9454e85309f0b6419a72d0c2c91736ec17e8 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 16:10:02 +0000
 Subject: [PATCH] No messages between attaching a window and its first layout,

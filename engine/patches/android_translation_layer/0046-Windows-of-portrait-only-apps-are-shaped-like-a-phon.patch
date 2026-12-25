@@ -1,4 +1,4 @@
-From ec2f04d67fafa1cebc99da6f26e0b58abfcb824e Mon Sep 17 00:00:00 2001
+From 3ac317953c7d331d230aa9ccd368f8f361925dd2 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:07:36 +0000
 Subject: [PATCH] Windows of portrait-only apps are shaped like a phone

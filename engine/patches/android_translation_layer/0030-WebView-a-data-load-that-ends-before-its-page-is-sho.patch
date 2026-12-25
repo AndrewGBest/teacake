@@ -1,4 +1,4 @@
-From 8e87a5ad44643f457bb36d06c45d4d4328cc3b16 Mon Sep 17 00:00:00 2001
+From 82b20237480b4463ffe89b257216545e8d0910c9 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 14:09:38 +0000
 Subject: [PATCH] WebView: a data load that ends before its page is shown left

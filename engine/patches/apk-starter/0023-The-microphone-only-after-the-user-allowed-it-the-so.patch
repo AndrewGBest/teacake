@@ -1,4 +1,4 @@
-From 69b37f5a1b4d0de313f7a6768c2939217a045b1c Mon Sep 17 00:00:00 2001
+From 5011a7b685c8af10645294384f62947a728ea684 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 12:21:52 +0000
 Subject: [PATCH] The microphone only after the user allowed it: the sound
@@ -313,7 +313,7 @@ index 73253c4..bb7e55b 100644
  #, python-brace-format
  msgid "Allow {app} to use your files?"
 diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
-index aaea514..7a8efc9 100644
+index 11d3352..70eaf0a 100644
 --- a/src/apk_starter/cli.py
 +++ b/src/apk_starter/cli.py
 @@ -21,7 +21,7 @@ from .apkinfo import PACKAGE_RE, ApkInfo, read_apk_info, read_icon

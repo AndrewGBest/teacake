@@ -1,4 +1,4 @@
-From bc3ac42561444f0f936b76cee73305668ce1933a Mon Sep 17 00:00:00 2001
+From 3d597dfda1a38aa7b322ee5a6ac5778598e441ff Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:54:06 +0000
 Subject: [PATCH] Os.setenv() reaches the code that the native bridge runs;

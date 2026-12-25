@@ -1,4 +1,4 @@
-From 9b504db0c18f06c31d83b6e671fcf641b9a51304 Mon Sep 17 00:00:00 2001
+From 1daabecfb3f1cc0e206bdd2c580a246c0a324896 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 09:39:22 +0000
 Subject: [PATCH] Audio encoders and further decoders for MediaCodec, profiles

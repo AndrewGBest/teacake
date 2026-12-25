@@ -1,4 +1,4 @@
-From 73b1d1235212662608387ed76a68ee9b2d48ccac Mon Sep 17 00:00:00 2001
+From 7b4c4e381cb9e85927f33e027bacff9a8e8ca8b0 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 11:04:30 +0000
 Subject: [PATCH] WebP decoded in process, image loaders inside the app's area,

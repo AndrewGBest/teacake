@@ -1,4 +1,4 @@
-From 9e47a29e71f320e75ace365854b3556b7c30d329 Mon Sep 17 00:00:00 2001
+From 9a4530ca50285093b5a1dbae1eaadbeab817366d Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:20:30 +0000
 Subject: [PATCH] Broadcasts reach the app's other processes, on the main

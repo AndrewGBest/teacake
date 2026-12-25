@@ -1,4 +1,4 @@
-From 51184dd03e844dfd11f70a947fe7040047ac3bc5 Mon Sep 17 00:00:00 2001
+From f29a8a102d788e5ea25a683432c29f119b30a7f3 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 14:56:53 +0000
 Subject: [PATCH] Add the missing API that 359 F-Droid apps use;

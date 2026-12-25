@@ -820,3 +820,27 @@ name = "CajuScan"
 package = "com.marotoweb.cajuscan_app"
 kind = "tool"
 steps = ["see Registo de despesas", "tap Importar ficheiro", "see Cancel"]
+
+[[app]]
+name = "Reverb"
+package = "app.smallthingz.reverb"
+kind = "tool"
+steps = ["see Reverb needs these", "see Background recording"]
+
+[[app]]
+name = "Invoice Ninja"
+package = "com.invoiceninja.admin"
+kind = "tool"
+steps = ["see Create your account in seconds", "tap Self-Hosted", "see Server URL"]
+
+[[app]]
+name = "Mapple"
+package = "com.pluscubed.am2geo.foss"
+kind = "tool"
+steps = ["see Open settings", "see Test a link"]
+
+[[app]]
+name = "Identiconizer"
+package = "com.germainz.identiconizer"
+kind = "tool"
+steps = ["see Automatic identicons", "tap Size", "see Cancel", "tap Done", "see Contacts list"]

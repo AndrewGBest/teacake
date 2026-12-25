@@ -1,4 +1,4 @@
-From c84ca0a9caaabd9cb74e54327e9f7b02b3f93276 Mon Sep 17 00:00:00 2001
+From cb1ec9cb340c757516fa327319c86b0bc318e591 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 08:35:12 +0000
 Subject: [PATCH] Give activities their meta-data when asked, packages their

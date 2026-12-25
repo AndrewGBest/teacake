@@ -1,4 +1,4 @@
-From 718154f96b00330c8c19ac491bfb4a9f06632e8f Mon Sep 17 00:00:00 2001
+From 646709b369229cccadaad74de8c804575b7c8ad3 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 10:38:50 +0000
 Subject: [PATCH] Offer Android's fonts and fonts.xml, for apps that look for
@@ -12,7 +12,7 @@ Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
  2 files changed, 68 insertions(+), 21 deletions(-)
 
 diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
-index 51b0032..87f7b4b 100644
+index 8a872c4..1ad93f3 100644
 --- a/io.github.Jimbambuli.ApkStarter.yml
 +++ b/io.github.Jimbambuli.ApkStarter.yml
 @@ -277,6 +277,7 @@ modules:

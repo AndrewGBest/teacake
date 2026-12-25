@@ -1,4 +1,4 @@
-From 767afd66aa83f4e099eee145f1243c752bafaac1 Mon Sep 17 00:00:00 2001
+From 3cebeffe97d2c0521c6c48e3fab7dcee88dc8022 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 00:52:36 +0000
 Subject: [PATCH] EditText edits texts of several lines in a GtkTextView, with

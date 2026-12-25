@@ -1,4 +1,4 @@
-From 2fba3dc771137408862676a3f7b47d0bfb40a2da Mon Sep 17 00:00:00 2001
+From 2e5403539be50c0de86f7013d202f6e3c1da5294 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 16:07:27 +0000
 Subject: [PATCH] Remove the compiled code together with the app
@@ -12,7 +12,7 @@ Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
  3 files changed, 29 insertions(+)
 
 diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
-index 8493d89..fb782c4 100644
+index e5fe997..6f81c43 100644
 --- a/src/apk_starter/cli.py
 +++ b/src/apk_starter/cli.py
 @@ -439,8 +439,11 @@ def remove_app(paths: Paths, pkg: str, purge: bool) -> list[str]:

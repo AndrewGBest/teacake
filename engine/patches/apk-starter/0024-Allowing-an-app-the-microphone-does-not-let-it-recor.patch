@@ -1,4 +1,4 @@
-From 5da31180380528864f2e1d9bc72130fbb8d59e33 Mon Sep 17 00:00:00 2001
+From 4554b94348f78f378aaf7542963d8fcf02a7c4f8 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 13:10:01 +0000
 Subject: [PATCH] Allowing an app the microphone does not let it record what

@@ -1,4 +1,4 @@
-From 6ede4306aa003acddfdcbf562e1796e77ee0f0aa Mon Sep 17 00:00:00 2001
+From f4a0f12b7dc44b49e4672077125fd9042d1bdba7 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 20:56:57 +0000
 Subject: [PATCH] Quicker starts: Android's system folders are kept, Python's
@@ -18,7 +18,7 @@ Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
  6 files changed, 113 insertions(+), 31 deletions(-)
 
 diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
-index 5227acc..c1110e7 100644
+index 6146efe..4a98956 100644
 --- a/io.github.Jimbambuli.ApkStarter.yml
 +++ b/io.github.Jimbambuli.ApkStarter.yml
 @@ -63,8 +63,10 @@ build-options:
@@ -165,12 +165,12 @@ index 9b70214..b0034d7 100644
      except (OSError, ValueError, IndexError):
          pass
 diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
-index 27c7088..a44d34d 100644
+index 551254b..345ce9d 100644
 --- a/src/apk_starter/cli.py
 +++ b/src/apk_starter/cli.py
 @@ -28,6 +28,7 @@ from .run import (read_build_info, run_atl)
  
- VERSION = "0.9.6"
+ VERSION = "0.9.7"
  COMPILE_GRACE_S = 20.0      # how long the end of the app waits for the full compile that runs in the background
 +COMPILE_DELAY_S = 10.0      # after a start, so that a slow computer has the first seconds for the app itself
  APP_ID = "io.github.Jimbambuli.ApkStarter"

@@ -1,4 +1,4 @@
-From a4844cb6ac07e24e2897b3e5af9352bab7b94422 Mon Sep 17 00:00:00 2001
+From 2d3fb75e03d9fc20bffebd9e1a5afccd3bbc4fbe Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 11:26:18 +0000
 Subject: [PATCH] The bottom of line -1 is the top of the text, Compose asks

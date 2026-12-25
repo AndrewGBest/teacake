@@ -1,4 +1,4 @@
-From b80d6d0f45b017decc4d1050488e3a9cdc2ad9d7 Mon Sep 17 00:00:00 2001
+From faf71a53142f88372f28796d54c32a76d0ca789e Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 06:14:59 +0000
 Subject: [PATCH] Extract an app's native libraries executable, some are

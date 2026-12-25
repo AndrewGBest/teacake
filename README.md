@@ -72,7 +72,7 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| 129 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 128 pass on x86-64 and 124 of 126 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
+| 132 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 131 pass on x86-64 and 128 of 129 on ARM. [APPS.md](APPS.md) has the list and why the other one fails |
 | Apps with code for 64-bit ARM only, on x86-64 | Work through APK Starter's translator, for example the game osu! |
 | A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
 | Speed on a machine with 4 processor cores and no graphics card: Fossify Calendar, AntennaPod and Tasks | A new app shows its first picture after 2 to 3 seconds (the published APK Starter 0.9.6: 12 to 15), later starts take 0.8 to 0.9 seconds (1.3 to 1.7). Games with large files of their own take longer |
@@ -132,7 +132,9 @@ area of its own that the Linux kernel guards (Landlock and seccomp):
   never change your files there.
 - An app that asks for the calendar or the contacts gets a calendar and a contact
   list of its own, empty at first. It sees neither those of your desktop nor
-  those of other apps, and other apps do not see what it saves there.
+  those of other apps, and other apps do not see what it saves there. When it
+  adds an event or a contact through Android's own form, your desktop's calendar
+  or address book opens with it and asks you whether to take it in.
 - It is offline unless its manifest asks for the internet.
 - It cannot start programs outside of its area. The desktop offers that to
   Flatpak apps; APK Starter keeps it from the Android apps by looking at every

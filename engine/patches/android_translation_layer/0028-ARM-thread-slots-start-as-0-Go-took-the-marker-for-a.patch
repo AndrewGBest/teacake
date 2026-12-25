@@ -1,4 +1,4 @@
-From b24d3a99fbb97fedaf70cb8650c07f1fb595c39c Mon Sep 17 00:00:00 2001
+From 7ef12fd3160718c78a5e7fd86d18c62dbf5540ea Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 13:29:03 +0000
 Subject: [PATCH] ARM: thread slots start as 0, Go took the marker for a

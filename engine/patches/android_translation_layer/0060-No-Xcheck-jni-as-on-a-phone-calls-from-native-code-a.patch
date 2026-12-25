@@ -1,4 +1,4 @@
-From 8e4699fcbf1f7e94dc0e93b0f094f7ddf2e3aefe Mon Sep 17 00:00:00 2001
+From 68c1f0c7979934d2585d85c69faea7f6ccd1457d Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 20:56:58 +0000
 Subject: [PATCH] No -Xcheck:jni: as on a phone, calls from native code are

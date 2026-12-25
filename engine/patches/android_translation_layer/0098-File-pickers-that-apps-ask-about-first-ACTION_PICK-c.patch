@@ -1,4 +1,4 @@
-From d75837c14620b42b158212369cb23b3f31e232a9 Mon Sep 17 00:00:00 2001
+From f995ff6d119ebb67ecff4815c94c07ffee05570d Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 15:43:17 +0000
 Subject: [PATCH] File pickers that apps ask about first, ACTION_PICK, calls

@@ -1,4 +1,4 @@
-From 4d209a0d45d48567986b52aeca73fcc4eaff04c3 Mon Sep 17 00:00:00 2001
+From dc545d8bde12ddbdbbd26f25421888295e38b496 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 18:03:34 +0000
 Subject: [PATCH] Usage events: the app's own activities, and the desktop in

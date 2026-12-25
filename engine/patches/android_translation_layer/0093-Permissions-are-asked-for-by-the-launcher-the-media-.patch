@@ -1,4 +1,4 @@
-From d6b3ab93e6272b86264923fd6005fd2e1763be54 Mon Sep 17 00:00:00 2001
+From 3c7e3fa135bf238cd56b08639ee3ab1a1b1b2be3 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 12:21:53 +0000
 Subject: [PATCH] Permissions are asked for by the launcher, the media scanner

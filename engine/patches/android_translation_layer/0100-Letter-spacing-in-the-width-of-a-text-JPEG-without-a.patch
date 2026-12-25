@@ -1,0 +1,1408 @@
+From 704a40b3c182236629abdf52a8ec5d6008312f6e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 16:09:13 +0000
+Subject: [PATCH] Letter spacing in the width of a text, JPEG without a helper
+ program, more of Android 16's API
+
+Layout.getDesiredWidth() counts the letter spacing at the end, as breaking lines does, so short texts stay on one line.
+JPEG pictures are written by libjpeg-turbo; gdk-pixbuf's writer starts a program, which apps may not here.
+Missing functions of Layout, StaticLayout, DynamicLayout, TextureView, Path, View, ViewParent, ViewGroup, Window, Activity,
+Switch, TextView, IntentFilter, ContentProviderClient and others were added; Intent.replaceExtras(null) empties the extras.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |   2 +-
+ .../generated_headers/android_graphics_Path.h |  16 +++
+ .../graphics/android_graphics_Bitmap.c        |  30 +++--
+ .../graphics/android_graphics_Path.c          |  10 ++
+ ...rdware_camera2_impl_ExternalCameraDevice.c |  22 ++-
+ src/api-impl-jni/text/android_text_Layout.c   |  15 ++-
+ src/api-impl/android/app/Activity.java        |  22 +++
+ .../android/atl/ATLContactsProvider.java      |   7 +-
+ .../android/content/BroadcastReceiver.java    |  17 +++
+ .../content/ContentProviderClient.java        |  28 ++++
+ src/api-impl/android/content/Intent.java      |   2 +-
+ .../android/content/IntentFilter.java         |  24 +++-
+ .../android/content/IntentSender.java         |  20 +++
+ src/api-impl/android/content/SyncResult.java  |  21 +++
+ src/api-impl/android/graphics/Path.java       |  47 +++++++
+ src/api-impl/android/graphics/Typeface.java   |  10 ++
+ .../graphics/drawable/NinePatchDrawable.java  |  14 ++
+ src/api-impl/android/text/DynamicLayout.java  |  43 +++++-
+ src/api-impl/android/text/Layout.java         | 101 ++++++++++++++
+ src/api-impl/android/text/StaticLayout.java   |  36 +++++
+ src/api-impl/android/view/TextureView.java    |  27 ++++
+ src/api-impl/android/view/View.java           | 102 ++++++++++++++
+ src/api-impl/android/view/ViewGroup.java      |  41 ++++++
+ src/api-impl/android/view/ViewParent.java     |  71 ++++++++++
+ src/api-impl/android/view/Window.java         |  54 ++++++++
+ .../android/widget/CheckedTextView.java       |   9 ++
+ .../android/widget/CompoundButton.java        |  13 ++
+ src/api-impl/android/widget/GridView.java     |   8 ++
+ src/api-impl/android/widget/Switch.java       |  61 +++++++++
+ src/api-impl/android/widget/TextView.java     | 127 ++++++++++++++++++
+ 30 files changed, 970 insertions(+), 30 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 189f20b..f9c1f96 100644
+--- a/meson.build
++++ b/meson.build
+@@ -367,7 +367,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                         extra_deps,
+                                                                   	dependency('gtk4', version: '>=4.14'), dependency('gl'), dependency('egl'), dependency('wayland-client'), dependency('jni'),
+                                                                   	dependency('libportal'), dependency('libpipewire-0.3'), dependency('sqlite3'), dependency('libcrypto'), dependency('icu-i18n'), dependency('icu-uc'), dependency('libdrm'), libva_dep,
+-                                                                  	dependency('gudev-1.0'), dependency('libsecret-1'), dependency('fontconfig'), dependency('pangoft2'), dependency('libwebp'),
++                                                                  	dependency('gudev-1.0'), dependency('libsecret-1'), dependency('fontconfig'), dependency('pangoft2'), dependency('libwebp'), dependency('libturbojpeg'),
+                                                                         libart_dep, libc_bio_dep, wayland_protos_dep, upcalls_header
+                                                                   ],
+                                                                   link_with: [ libandroid_so ],
+diff --git a/src/api-impl-jni/generated_headers/android_graphics_Path.h b/src/api-impl-jni/generated_headers/android_graphics_Path.h
+index e8c8bad..585c9a7 100644
+--- a/src/api-impl-jni/generated_headers/android_graphics_Path.h
++++ b/src/api-impl-jni/generated_headers/android_graphics_Path.h
+@@ -111,6 +111,22 @@ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1rel_1line_1to
+ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1rel_1cubic_1to
+   (JNIEnv *, jclass, jlong, jfloat, jfloat, jfloat, jfloat, jfloat, jfloat);
+ 
++/*
++ * Class:     android_graphics_Path
++ * Method:    native_conic_to
++ * Signature: (JFFFFF)V
++ */
++JNIEXPORT void JNICALL Java_android_graphics_Path_native_1conic_1to
++  (JNIEnv *, jclass, jlong, jfloat, jfloat, jfloat, jfloat, jfloat);
++
++/*
++ * Class:     android_graphics_Path
++ * Method:    native_rel_conic_to
++ * Signature: (JFFFFF)V
++ */
++JNIEXPORT void JNICALL Java_android_graphics_Path_native_1rel_1conic_1to
++  (JNIEnv *, jclass, jlong, jfloat, jfloat, jfloat, jfloat, jfloat);
++
+ /*
+  * Class:     android_graphics_Path
+  * Method:    native_rel_quad_to
+diff --git a/src/api-impl-jni/graphics/android_graphics_Bitmap.c b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+index aa7523d..5d4ccb2 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Bitmap.c
++++ b/src/api-impl-jni/graphics/android_graphics_Bitmap.c
+@@ -1,3 +1,4 @@
++#include <turbojpeg.h>
+ #include <cairo.h>
+ #include <gtk/gtk.h>
+ #include <stdio.h>
+@@ -302,22 +303,31 @@ static GBytes *download(GdkTexture *texture, GdkMemoryFormat format, gsize *stri
+ 	return pixels;
+ }
+ 
++/* an RGB picture as a JPEG file, by libjpeg-turbo as on Android. gdk-pixbuf's own writer is glycin, which starts a
++ * program outside of the app's closed area, where it may not */
++GBytes *atl_encode_jpeg(const guchar *rgb, int width, int height, int stride, int quality)
++{
++	tjhandle encoder = tjInitCompress();
++	unsigned char *buffer = NULL;
++	unsigned long size = 0;
++	GBytes *result = NULL;
++	if (encoder && tjCompress2(encoder, rgb, width, stride, height, TJPF_RGB, &buffer, &size, TJSAMP_420, CLAMP(quality, 1, 100), 0) == 0)
++		result = g_bytes_new(buffer, size);
++	else
++		fprintf(stderr, "JPEG encoding failed: %s\n", tjGetErrorStr2(encoder));
++	tjFree(buffer);
++	if (encoder)
++		tjDestroy(encoder);
++	return result;
++}
++
+ static GBytes *encode_jpeg(GdkTexture *texture, int quality)
+ {
+ 	gsize stride;
+ 	/* JPEG has no alpha channel */
+ 	GBytes *pixels = download(texture, GDK_MEMORY_R8G8B8, &stride);
+-	GdkPixbuf *pixbuf = gdk_pixbuf_new_from_bytes(pixels, GDK_COLORSPACE_RGB, FALSE, 8, gdk_texture_get_width(texture), gdk_texture_get_height(texture), stride);
++	GBytes *result = atl_encode_jpeg(g_bytes_get_data(pixels, NULL), gdk_texture_get_width(texture), gdk_texture_get_height(texture), stride, quality);
+ 	g_bytes_unref(pixels);
+-
+-	char quality_str[4];
+-	snprintf(quality_str, sizeof(quality_str), "%d", quality);
+-	gchar *buffer = NULL;
+-	gsize size = 0;
+-	GBytes *result = NULL;
+-	if (gdk_pixbuf_save_to_buffer(pixbuf, &buffer, &size, "jpeg", NULL, "quality", quality_str, NULL))
+-		result = g_bytes_new_take(buffer, size);
+-	g_object_unref(pixbuf);
+ 	return result;
+ }
+ 
+diff --git a/src/api-impl-jni/graphics/android_graphics_Path.c b/src/api-impl-jni/graphics/android_graphics_Path.c
+index 044c682..f2e30c6 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Path.c
++++ b/src/api-impl-jni/graphics/android_graphics_Path.c
+@@ -100,6 +100,16 @@ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1quad_1to(JNIEnv *env,
+ 	gsk_path_builder_quad_to(_PTR(builder_ptr), x1, y1, x2, y2);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_graphics_Path_native_1conic_1to(JNIEnv *env, jclass this, jlong builder_ptr, jfloat x1, jfloat y1, jfloat x2, jfloat y2, jfloat weight)
++{
++	gsk_path_builder_conic_to(_PTR(builder_ptr), x1, y1, x2, y2, weight);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Path_native_1rel_1conic_1to(JNIEnv *env, jclass this, jlong builder_ptr, jfloat x1, jfloat y1, jfloat x2, jfloat y2, jfloat weight)
++{
++	gsk_path_builder_rel_conic_to(_PTR(builder_ptr), x1, y1, x2, y2, weight);
++}
++
+ JNIEXPORT void JNICALL Java_android_graphics_Path_native_1rel_1move_1to(JNIEnv *env, jclass this, jlong builder_ptr, jfloat x, jfloat y)
+ {
+ 	gsk_path_builder_rel_move_to(_PTR(builder_ptr), x, y);
+diff --git a/src/api-impl-jni/hardware/android_hardware_camera2_impl_ExternalCameraDevice.c b/src/api-impl-jni/hardware/android_hardware_camera2_impl_ExternalCameraDevice.c
+index 6b8b770..05eedc8 100644
+--- a/src/api-impl-jni/hardware/android_hardware_camera2_impl_ExternalCameraDevice.c
++++ b/src/api-impl-jni/hardware/android_hardware_camera2_impl_ExternalCameraDevice.c
+@@ -862,7 +862,9 @@ JNIEXPORT jboolean JNICALL Java_android_hardware_camera2_impl_ExternalCameraDevi
+ 	return JNI_TRUE;
+ }
+ 
+-/* during onFrame(): the frame scaled to width x height as a JPEG of that quality (gdk-pixbuf, as Bitmap.compress());
++extern GBytes *atl_encode_jpeg(const guchar *rgb, int width, int height, int stride, int quality); // Bitmap
++
++/* during onFrame(): the frame scaled to width x height as a JPEG of that quality (as Bitmap.compress());
+  * null if it cannot be encoded */
+ JNIEXPORT jbyteArray JNICALL Java_android_hardware_camera2_impl_ExternalCameraDevice_nativeEncodeJpeg(JNIEnv *env, jclass klass, jlong handle, jint w, jint h, jint quality)
+ {
+@@ -874,21 +876,15 @@ JNIEXPORT jbyteArray JNICALL Java_android_hardware_camera2_impl_ExternalCameraDe
+ 	guchar *rgb = g_malloc((size_t)h * stride);
+ 	struct SwsContext *sws = sws_cached(&s->sws_jpeg, frame, w, h, AV_PIX_FMT_RGB24, SWS_BICUBIC);
+ 	sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height, (uint8_t *[1]){rgb}, (int[1]){stride});
+-	GdkPixbuf *pixbuf = gdk_pixbuf_new_from_data(rgb, GDK_COLORSPACE_RGB, FALSE, 8, w, h, stride, NULL, NULL);
+-	gchar *buffer = NULL;
+-	gsize size = 0;
+-	char quality_str[8];
+-	snprintf(quality_str, sizeof(quality_str), "%d", CLAMP(quality, 1, 100));
+-	g_autoptr(GError) error = NULL;
++	GBytes *bytes = atl_encode_jpeg(rgb, w, h, stride, quality);
+ 	jbyteArray jpeg = NULL;
+-	if (gdk_pixbuf_save_to_buffer(pixbuf, &buffer, &size, "jpeg", &error, "quality", quality_str, NULL)) {
++	if (bytes) {
++		gsize size;
++		const jbyte *data = g_bytes_get_data(bytes, &size);
+ 		jpeg = (*env)->NewByteArray(env, size);
+-		(*env)->SetByteArrayRegion(env, jpeg, 0, size, (jbyte *)buffer);
+-	} else {
+-		fprintf(stderr, "camera: JPEG encoding failed: %s\n", error ? error->message : "");
++		(*env)->SetByteArrayRegion(env, jpeg, 0, size, data);
++		g_bytes_unref(bytes);
+ 	}
+-	g_free(buffer);
+-	g_object_unref(pixbuf);
+ 	g_free(rgb);
+ 	return jpeg;
+ }
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 3aff7d5..00cdf0e 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -463,7 +463,20 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1desired_1width(JN
+ 	PangoLayout *pango_layout = _PTR(layout);
+ 	int width;
+ 	pango_layout_get_size(pango_layout, &width, NULL);
+-	return (jfloat)width / PANGO_SCALE;
++	/* Pango leaves the letter spacing at the ends of a line out of its width, but counts it when it breaks lines.
++	 * Without it a text would not fit into its own desired width; AOSP counts it as well */
++	int spacing = 0;
++	PangoAttrList *attrs = pango_layout_get_attributes(pango_layout);
++	if (attrs) {
++		PangoAttrIterator *iter = pango_attr_list_get_iterator(attrs);
++		do {
++			PangoAttribute *attr = pango_attr_iterator_get(iter, PANGO_ATTR_LETTER_SPACING);
++			if (attr)
++				spacing = MAX(spacing, ((PangoAttrInt *)attr)->value);
++		} while (pango_attr_iterator_next(iter));
++		pango_attr_iterator_destroy(iter);
++	}
++	return (jfloat)(width + spacing) / PANGO_SCALE;
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1free(JNIEnv *env, jclass class, jlong layout)
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 6832442..6aa4b1e 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -3709,4 +3709,26 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	public void startActivityFromChild(Activity child, Intent intent, int requestCode, Bundle options) {
+ 		child.startActivityForResult(intent, requestCode, options);
+ 	}
++
++	public android.transition.TransitionManager getContentTransitionManager() {
++		return getWindow().getTransitionManager();
++	}
++
++	public void setContentTransitionManager(android.transition.TransitionManager manager) {
++		getWindow().setTransitionManager(manager);
++	}
++
++	public android.transition.Scene getContentScene() {
++		return getWindow().getContentScene();
++	}
++
++	/* FEATURE_LEFT_ICON and the like: the title bar is the desktop's, with the app's icon */
++	public final void setFeatureDrawable(int featureId, android.graphics.drawable.Drawable drawable) {}
++	public final void setFeatureDrawableResource(int featureId, int resId) {}
++	public final void setFeatureDrawableUri(int featureId, android.net.Uri uri) {}
++	public final void setFeatureDrawableAlpha(int featureId, int alpha) {}
++	public void takeKeyEvents(boolean get) {}
++	public final void dismissKeyboardShortcutsHelper() {}
++
++	protected static final int[] FOCUSED_STATE_SET = {android.R.attr.state_focused};
+ }
+diff --git a/src/api-impl/android/atl/ATLContactsProvider.java b/src/api-impl/android/atl/ATLContactsProvider.java
+index 6066f36..05f2c05 100644
+--- a/src/api-impl/android/atl/ATLContactsProvider.java
++++ b/src/api-impl/android/atl/ATLContactsProvider.java
+@@ -33,7 +33,7 @@ public class ATLContactsProvider extends ATLPersonalProvider {
+ 	private static final int DATA = 30, DATA_ID = 31, PHONES = 32, PHONES_FILTER = 33, EMAILS = 34, EMAILS_LOOKUP = 35, EMAILS_FILTER = 36, POSTALS = 37;
+ 	private static final int CONTACTABLES = 38, CONTACTABLES_FILTER = 39, PHONE_LOOKUP = 40;
+ 	private static final int GROUPS = 50, GROUPS_ID = 51, GROUPS_SUMMARY = 52, AGGREGATION = 53, SETTINGS = 54, SYNCSTATE = 55, SYNCSTATE_ID = 56;
+-	private static final int DIRECTORIES = 60, PROVIDER_STATUS = 61, EMPTY = 62, DELETED_CONTACTS = 63;
++	private static final int DIRECTORIES = 60, PROVIDER_STATUS = 61, EMPTY = 62, DELETED_CONTACTS = 63, PHOTO_DIMENSIONS = 64;
+ 
+ 	private static final UriMatcher MATCHER = new UriMatcher(UriMatcher.NO_MATCH);
+ 	static {
+@@ -53,7 +53,7 @@ public class ATLContactsProvider extends ATLPersonalProvider {
+ 			{"data/postals", POSTALS}, {"data/postals/#", DATA_ID}, {"data/contactables", CONTACTABLES}, {"data/contactables/filter/*", CONTACTABLES_FILTER},
+ 			{"data/callables", PHONES}, {"data/callables/filter/*", PHONES_FILTER}, {"phone_lookup/*", PHONE_LOOKUP},
+ 			{"groups", GROUPS}, {"groups/#", GROUPS_ID}, {"groups_summary", GROUPS_SUMMARY}, {"aggregation_exceptions", AGGREGATION}, {"settings", SETTINGS},
+-			{"syncstate", SYNCSTATE}, {"syncstate/#", SYNCSTATE_ID}, {"directories", DIRECTORIES}, {"directories/#", DIRECTORIES}, {"provider_status", PROVIDER_STATUS},
++			{"syncstate", SYNCSTATE}, {"syncstate/#", SYNCSTATE_ID}, {"directories", DIRECTORIES}, {"directories/#", DIRECTORIES}, {"provider_status", PROVIDER_STATUS}, {"photo_dimensions", PHOTO_DIMENSIONS},
+ 			{"deleted_contacts", DELETED_CONTACTS}, {"profile", EMPTY}, {"profile/*", EMPTY}, {"profile/*/*", EMPTY}, {"profile/*/*/*", EMPTY},
+ 			{"status_updates", EMPTY}, {"stream_items", EMPTY}, {"stream_items/*", EMPTY},
+ 			/* the same with the contacts of a work profile, which there is none of */
+@@ -330,6 +330,9 @@ public class ATLContactsProvider extends ATLPersonalProvider {
+ 			case PROVIDER_STATUS:
+ 				view = "(SELECT 0 AS status, 0 AS database_creation_timestamp)";
+ 				break;
++			case PHOTO_DIMENSIONS: // the sizes of AOSP's PhotoProcessor
++				view = "(SELECT 720 AS display_max_dim, 96 AS thumbnail_max_dim)";
++				break;
+ 			case EMPTY:
+ 				view = path.contains("raw_contacts") ? "view_raw_contacts" : path.contains("data") ? "view_data" : "view_contacts";
+ 				if (projection == null || !(path.get(0).equals("profile") || path.get(0).equals("contacts")))
+diff --git a/src/api-impl/android/content/BroadcastReceiver.java b/src/api-impl/android/content/BroadcastReceiver.java
+index ebefa7c..3ef6993 100644
+--- a/src/api-impl/android/content/BroadcastReceiver.java
++++ b/src/api-impl/android/content/BroadcastReceiver.java
+@@ -151,4 +151,21 @@ public abstract class BroadcastReceiver {
+ 	public PendingResult goAsync() {
+ 		return new PendingResult();
+ 	}
++
++	/* AOSP: the binder of a service that is already bound; none is known here */
++	public android.os.IBinder peekService(Context context, Intent service) {
++		return null;
++	}
++
++	public final void setOrderedHint(boolean isOrdered) {}
++
++	private boolean mDebugUnregister;
++
++	public final void setDebugUnregister(boolean debug) {
++		mDebugUnregister = debug;
++	}
++
++	public final boolean getDebugUnregister() {
++		return mDebugUnregister;
++	}
+ }
+diff --git a/src/api-impl/android/content/ContentProviderClient.java b/src/api-impl/android/content/ContentProviderClient.java
+index 8c3f15c..4430a8e 100644
+--- a/src/api-impl/android/content/ContentProviderClient.java
++++ b/src/api-impl/android/content/ContentProviderClient.java
+@@ -133,4 +133,32 @@ public class ContentProviderClient implements AutoCloseable {
+ 	public void close() {
+ 		release();
+ 	}
++
++	public String[] getStreamTypes(Uri url, String mimeTypeFilter) throws RemoteException {
++		return getLocalContentProvider().getStreamTypes(url, mimeTypeFilter);
++	}
++
++	public final AssetFileDescriptor openTypedAssetFileDescriptor(Uri uri, String mimeType, Bundle opts) throws RemoteException, FileNotFoundException {
++		return getLocalContentProvider().openTypedAssetFile(uri, mimeType, opts);
++	}
++
++	public final AssetFileDescriptor openTypedAssetFileDescriptor(Uri uri, String mimeType, Bundle opts, CancellationSignal signal) throws RemoteException, FileNotFoundException {
++		return getLocalContentProvider().openTypedAssetFile(uri, mimeType, opts, signal);
++	}
++
++	public final AssetFileDescriptor openTypedAssetFile(Uri uri, String mimeTypeFilter, Bundle opts, CancellationSignal signal) throws RemoteException, FileNotFoundException {
++		return getLocalContentProvider().openTypedAssetFile(uri, mimeTypeFilter, opts, signal);
++	}
++
++	public final Uri canonicalize(Uri url) throws RemoteException {
++		return getLocalContentProvider().canonicalize(url);
++	}
++
++	public final Uri uncanonicalize(Uri url) throws RemoteException {
++		return getLocalContentProvider().uncanonicalize(url);
++	}
++
++	public boolean refresh(Uri url, Bundle extras, CancellationSignal cancellationSignal) throws RemoteException {
++		return getLocalContentProvider().refresh(url, extras, cancellationSignal);
++	}
+ }
+diff --git a/src/api-impl/android/content/Intent.java b/src/api-impl/android/content/Intent.java
+index 7223228..a052bd4 100644
+--- a/src/api-impl/android/content/Intent.java
++++ b/src/api-impl/android/content/Intent.java
+@@ -1267,7 +1267,7 @@ public class Intent implements Parcelable {
+ 	}
+ 
+ 	public Intent replaceExtras(Bundle extras) {
+-		this.extras = extras;
++		this.extras = extras != null ? new Bundle(extras) : new Bundle();
+ 		return this;
+ 	}
+ 
+diff --git a/src/api-impl/android/content/IntentFilter.java b/src/api-impl/android/content/IntentFilter.java
+index 6f1148b..4122237 100644
+--- a/src/api-impl/android/content/IntentFilter.java
++++ b/src/api-impl/android/content/IntentFilter.java
+@@ -374,8 +374,30 @@ public class IntentFilter implements android.os.Parcelable {
+ 		return autoVerify;
+ 	}
+ 
++	/* kept for the app; the links that the desktop hands over are never told apart by them */
++	private final java.util.ArrayList<PatternMatcher> schemeSpecificParts = new java.util.ArrayList<>();
++
+ 	public final void addDataSchemeSpecificPart(String ssp, int type) {
+-		/* FIXME */
++		schemeSpecificParts.add(new PatternMatcher(ssp, type));
++	}
++
++	public final int countDataSchemeSpecificParts() {
++		return schemeSpecificParts.size();
++	}
++
++	public final PatternMatcher getDataSchemeSpecificPart(int index) {
++		return schemeSpecificParts.get(index);
++	}
++
++	public final boolean hasDataSchemeSpecificPart(String data) {
++		for (PatternMatcher part : schemeSpecificParts)
++			if (part.match(data))
++				return true;
++		return false;
++	}
++
++	public final Iterator<PatternMatcher> schemeSpecificPartsIterator() {
++		return schemeSpecificParts.iterator();
+ 	}
+ 
+ 	public boolean hasDataScheme(String dataScheme) {
+diff --git a/src/api-impl/android/content/IntentSender.java b/src/api-impl/android/content/IntentSender.java
+index 57797ad..89b4046 100644
+--- a/src/api-impl/android/content/IntentSender.java
++++ b/src/api-impl/android/content/IntentSender.java
+@@ -87,4 +87,24 @@ public class IntentSender implements Parcelable {
+ 			return new IntentSender[size];
+ 		}
+ 	};
++
++	public String getTargetPackage() {
++		return getCreatorPackage();
++	}
++
++	public int getCreatorUid() {
++		return mPendingIntent.getCreatorUid();
++	}
++
++	public android.os.UserHandle getCreatorUserHandle() {
++		return android.os.Process.myUserHandle();
++	}
++
++	public static void writeIntentSenderOrNullToParcel(IntentSender sender, Parcel out) {
++		out.writeParcelable(sender, 0);
++	}
++
++	public static IntentSender readIntentSenderOrNullFromParcel(Parcel in) {
++		return in.readParcelable(IntentSender.class.getClassLoader());
++	}
+ }
+diff --git a/src/api-impl/android/content/SyncResult.java b/src/api-impl/android/content/SyncResult.java
+index 0b11f70..a1670da 100644
+--- a/src/api-impl/android/content/SyncResult.java
++++ b/src/api-impl/android/content/SyncResult.java
+@@ -73,4 +73,25 @@ public final class SyncResult implements android.os.Parcelable {
+ 			return new SyncResult[size];
+ 		}
+ 	};
++
++	public static final SyncResult ALREADY_IN_PROGRESS = new SyncResult();
++
++	public boolean madeSomeProgress() {
++		return (stats.numDeletes > 0 && !tooManyDeletions) || stats.numInserts > 0 || stats.numUpdates > 0;
++	}
++
++	public void clear() {
++		tooManyDeletions = false;
++		tooManyRetries = false;
++		databaseError = false;
++		fullSyncRequested = false;
++		partialSyncUnavailable = false;
++		moreRecordsToGet = false;
++		delayUntil = 0;
++		stats.clear();
++	}
++
++	public String toDebugString() {
++		return toString();
++	}
+ }
+diff --git a/src/api-impl/android/graphics/Path.java b/src/api-impl/android/graphics/Path.java
+index bd7eb2c..9e5a366 100644
+--- a/src/api-impl/android/graphics/Path.java
++++ b/src/api-impl/android/graphics/Path.java
+@@ -122,6 +122,53 @@ public class Path {
+ 		native_quad_to(getBuilder(), x1, y1, x2, y2);
+ 	}
+ 
++	/* API 34: a rational curve */
++	public void conicTo(float x1, float y1, float x2, float y2, float weight) {
++		native_conic_to(getBuilder(), x1, y1, x2, y2, weight);
++	}
++
++	public void rConicTo(float dx1, float dy1, float dx2, float dy2, float weight) {
++		native_rel_conic_to(getBuilder(), dx1, dy1, dx2, dy2, weight);
++	}
++
++	private static native void native_conic_to(long builder, float x1, float y1, float x2, float y2, float weight);
++	private static native void native_rel_conic_to(long builder, float x1, float y1, float x2, float y2, float weight);
++
++	/* API 34: paths of the same kinds of parts can be mixed */
++	public boolean isInterpolatable(Path other) {
++		PathIterator a = getPathIterator(), b = other.getPathIterator();
++		while (a.hasNext() && b.hasNext()) {
++			PathIterator.Segment s = a.next(), o = b.next();
++			if (s.getVerb() != o.getVerb() || (s.getVerb() == PathIterator.VERB_CONIC && s.getConicWeight() != o.getConicWeight()))
++				return false;
++		}
++		return a.hasNext() == b.hasNext();
++	}
++
++	public boolean interpolate(Path other, float t, Path result) {
++		if (!isInterpolatable(other))
++			return false;
++		Path mixed = new Path();
++		PathIterator a = getPathIterator(), b = other.getPathIterator();
++		while (a.hasNext()) {
++			PathIterator.Segment s = a.next();
++			float[] p = s.getPoints().clone(), q = b.next().getPoints();
++			for (int i = 0; i < p.length; i++)
++				p[i] = p[i] * (1 - t) + q[i] * t;
++			switch (s.getVerb()) {
++				case PathIterator.VERB_MOVE: mixed.moveTo(p[0], p[1]); break;
++				case PathIterator.VERB_LINE: mixed.lineTo(p[2], p[3]); break;
++				case PathIterator.VERB_QUAD: mixed.quadTo(p[2], p[3], p[4], p[5]); break;
++				case PathIterator.VERB_CONIC: mixed.conicTo(p[2], p[3], p[4], p[5], s.getConicWeight()); break;
++				case PathIterator.VERB_CUBIC: mixed.cubicTo(p[2], p[3], p[4], p[5], p[6], p[7]); break;
++				case PathIterator.VERB_CLOSE: mixed.close(); break;
++			}
++		}
++		mixed.fillType = fillType;
++		result.set(mixed);
++		return true;
++	}
++
+ 	public void rMoveTo(float x, float y) {
+ 		native_rel_move_to(getBuilder(), x, y);
+ 	}
+diff --git a/src/api-impl/android/graphics/Typeface.java b/src/api-impl/android/graphics/Typeface.java
+index 6b05000..ee0449b 100644
+--- a/src/api-impl/android/graphics/Typeface.java
++++ b/src/api-impl/android/graphics/Typeface.java
+@@ -553,6 +553,16 @@ public class Typeface {
+ 		 * @param weight a weight value, from 1 to 1000
+ 		 * @throws IllegalArgumentException if the weight is outside of [1, 1000]
+ 		 */
++		/* the family for characters that the font lacks; Pango finds one itself */
++		public Builder setFallback(String familyName) {
++			return this;
++		}
++
++		/* only the first font of a collection is loaded */
++		public Builder setTtcIndex(int ttcIndex) {
++			return this;
++		}
++
+ 		public Builder setWeight(int weight) {
+ 			if (weight < 1 || weight > 1000)
+ 				throw new IllegalArgumentException("weight value must be [1, 1000]");
+diff --git a/src/api-impl/android/graphics/drawable/NinePatchDrawable.java b/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
+index 7beeada..b984b10 100644
+--- a/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
++++ b/src/api-impl/android/graphics/drawable/NinePatchDrawable.java
+@@ -222,4 +222,18 @@ public class NinePatchDrawable extends Drawable {
+ 	public int getIntrinsicHeight() {
+ 		return paintable != 0 ? nativeGetHeight(paintable) : -1;
+ 	}
++
++	private android.graphics.Paint mPaint;
++
++	/* AOSP draws with it; here only the tint and the color filter of the drawable count */
++	public android.graphics.Paint getPaint() {
++		if (mPaint == null)
++			mPaint = new android.graphics.Paint();
++		return mPaint;
++	}
++
++	/* deprecated in AOSP: the density of the screen is used from the start */
++	public void setTargetDensity(android.graphics.Canvas canvas) {}
++	public void setTargetDensity(android.util.DisplayMetrics metrics) {}
++	public void setTargetDensity(int density) {}
+ }
+diff --git a/src/api-impl/android/text/DynamicLayout.java b/src/api-impl/android/text/DynamicLayout.java
+index 172aa3b..61ad362 100644
+--- a/src/api-impl/android/text/DynamicLayout.java
++++ b/src/api-impl/android/text/DynamicLayout.java
+@@ -192,10 +192,51 @@ public class DynamicLayout extends Layout {
+ 			return this;
+ 		}
+ 
++		private android.graphics.text.LineBreakConfig mLineBreakConfig;
++		private android.graphics.Paint.FontMetrics mMinimumFontMetrics;
++		private boolean mShift, mBounds;
++
++		public Builder setLineBreakConfig(android.graphics.text.LineBreakConfig config) {
++			mLineBreakConfig = config;
++			return this;
++		}
++
++		public Builder setMinimumFontMetrics(android.graphics.Paint.FontMetrics minimum) {
++			mMinimumFontMetrics = minimum;
++			return this;
++		}
++
++		public Builder setShiftDrawingOffsetForStartOverhang(boolean shift) {
++			mShift = shift;
++			return this;
++		}
++
++		public Builder setUseBoundsForWidth(boolean useBoundsForWidth) {
++			mBounds = useBoundsForWidth;
++			return this;
++		}
++
++		/* Pango's lines always have room for the fallback fonts */
++		public Builder setUseLineSpacingFromFallbacks(boolean useLineSpacingFromFallbacks) {
++			return this;
++		}
++
+ 		public DynamicLayout build() {
+-			return new DynamicLayout(mBase, mDisplay, mPaint, mWidth, mAlignment, mTextDir, mSpacingMult,
++			DynamicLayout layout = new DynamicLayout(mBase, mDisplay, mPaint, mWidth, mAlignment, mTextDir, mSpacingMult,
+ 			                         mSpacingAdd, mIncludePad, mBreakStrategy, mHyphenationFrequency,
+ 			                         mJustificationMode, Integer.MAX_VALUE, mEllipsize, mEllipsizedWidth);
++			layout.mShiftDrawingOffset = mShift;
++			layout.mUseBoundsForWidth = mBounds;
++			layout.mMinimumFontMetrics = mMinimumFontMetrics;
++			layout.mBreakStrategy = mBreakStrategy;
++			layout.mHyphenationFrequency = Math.max(mHyphenationFrequency, 0);
++			layout.mJustificationMode = mJustificationMode;
++			layout.mEllipsize = mEllipsize;
++			if (mTextDir != null)
++				layout.mTextDir = mTextDir;
++			if (mLineBreakConfig != null)
++				layout.mLineBreakConfig = mLineBreakConfig;
++			return layout;
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 6bbb043..5dd98ea 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -1518,4 +1518,105 @@ public class Layout {
+ 	public boolean isFallbackLineSpacingEnabled() {
+ 		return false;
+ 	}
++
++	/* API 35 and 36: what the builder was given. Pango applies neither the shift nor the smallest line metrics */
++	boolean mShiftDrawingOffset;
++	Paint.FontMetrics mMinimumFontMetrics;
++	android.graphics.text.LineBreakConfig mLineBreakConfig = android.graphics.text.LineBreakConfig.NONE;
++	int mBreakStrategy;
++	int mHyphenationFrequency;
++	int mJustificationMode;
++	TextUtils.TruncateAt mEllipsize;
++	int[] mLeftIndents;
++	int[] mRightIndents;
++	TextDirectionHeuristic mTextDir = TextDirectionHeuristics.FIRSTSTRONG_LTR;
++
++	public boolean getShiftDrawingOffsetForStartOverhang() {
++		return mShiftDrawingOffset;
++	}
++
++	public Paint.FontMetrics getMinimumFontMetrics() {
++		return mMinimumFontMetrics;
++	}
++
++	public android.graphics.text.LineBreakConfig getLineBreakConfig() {
++		return mLineBreakConfig;
++	}
++
++	public final int getBreakStrategy() {
++		return mBreakStrategy;
++	}
++
++	public final int getHyphenationFrequency() {
++		return mHyphenationFrequency;
++	}
++
++	public final int getJustificationMode() {
++		return mJustificationMode;
++	}
++
++	public final TextUtils.TruncateAt getEllipsize() {
++		return mEllipsize;
++	}
++
++	public final int[] getLeftIndents() {
++		return mLeftIndents;
++	}
++
++	public final int[] getRightIndents() {
++		return mRightIndents;
++	}
++
++	public final TextDirectionHeuristic getTextDirectionHeuristic() {
++		return mTextDir;
++	}
++
++	public final int getMaxLines() {
++		return maxLines;
++	}
++
++	public final float getLineSpacingAmount() {
++		return spacing_add;
++	}
++
++	public final float getLineSpacingMultiplier() {
++		return spacing_mult;
++	}
++
++	public final boolean isFontPaddingIncluded() {
++		return includePad;
++	}
++
++	/* AOSP: the box of what is drawn; here of the lines by the advances of their characters */
++	public android.graphics.RectF computeDrawingBoundingBox() {
++		android.graphics.RectF box = new android.graphics.RectF();
++		for (int i = 0; i < getLineCount(); i++)
++			box.union(getLineLeft(i), getLineTop(i), getLineRight(i), getLineBottom(i));
++		return box;
++	}
++
++	/* both parts of draw() without a highlight; the backgrounds belong to Pango's text here */
++	public void drawText(Canvas canvas) {
++		draw(canvas);
++	}
++
++	public void drawBackground(Canvas canvas) {}
++
++	/* AOSP: left, top, right and bottom of each character */
++	public void fillCharacterBounds(int start, int end, float[] bounds, int boundsStart) {
++		if (start < 0 || end < start || end > getText().length())
++			throw new IndexOutOfBoundsException(start + ".." + end);
++		if (bounds == null || bounds.length - boundsStart < (end - start) * 4)
++			throw new IndexOutOfBoundsException("bounds does not have enough space for the requested range");
++		android.graphics.RectF r = new android.graphics.RectF();
++		for (int i = start; i < end; i++, boundsStart += 4) {
++			int line = getLineForOffset(i);
++			float from = getPrimaryHorizontal(i);
++			float to = i + 1 < getLineEnd(line) ? getPrimaryHorizontal(i + 1) : getParagraphDirection(line) == DIR_RIGHT_TO_LEFT ? getLineLeft(line) : getLineRight(line);
++			bounds[boundsStart] = Math.min(from, to);
++			bounds[boundsStart + 1] = getLineTop(line);
++			bounds[boundsStart + 2] = Math.max(from, to);
++			bounds[boundsStart + 3] = getLineBottom(line);
++		}
++	}
+ }
+diff --git a/src/api-impl/android/text/StaticLayout.java b/src/api-impl/android/text/StaticLayout.java
+index c078e29..1347066 100644
+--- a/src/api-impl/android/text/StaticLayout.java
++++ b/src/api-impl/android/text/StaticLayout.java
+@@ -63,6 +63,7 @@ public class StaticLayout extends Layout {
+ 		}
+ 
+ 		public Builder setAlignment(Alignment align) {
++			alignment = align;
+ 			layout.setAlignment(align);
+ 			return this;
+ 		}
+@@ -114,6 +115,7 @@ public class StaticLayout extends Layout {
+ 		/* only the left indents: Pango indents the first line or all others (hanging) */
+ 		public Builder setIndents(int[] indents, int[] widths) {
+ 			leftIndents = indents;
++			rightIndents = widths;
+ 			return this;
+ 		}
+ 
+@@ -151,6 +153,28 @@ public class StaticLayout extends Layout {
+ 		}
+ 		private android.graphics.text.LineBreakConfig lineBreakConfig;
+ 
++		private boolean shiftDrawingOffset;
++		private android.graphics.Paint.FontMetrics minimumFontMetrics;
++		private Alignment alignment;
++		private int[] rightIndents;
++
++		public Builder setShiftDrawingOffsetForStartOverhang(boolean shift) {
++			shiftDrawingOffset = shift;
++			return this;
++		}
++
++		public Builder setMinimumFontMetrics(android.graphics.Paint.FontMetrics minimum) {
++			minimumFontMetrics = minimum;
++			return this;
++		}
++
++		public Builder setText(CharSequence source) {
++			layout = new StaticLayout(source, 0, source.length(), layout.getPaint(), layout.getWidth(), null, null, 1.0f, 0, false, null, 0, 0);
++			if (alignment != null)
++				setAlignment(alignment);
++			return this;
++		}
++
+ 		/* the layout exists since obtain(); apply what the setters collected, in the order AOSP's
+ 		 * StaticLayout lays out: spacing, justification and indents first, the line limit last */
+ 		public StaticLayout build() {
+@@ -165,6 +189,18 @@ public class StaticLayout extends Layout {
+ 			layout.setMaxLines(maxLines, ellipsize);
+ 			layout.setIncludePad(includePad);
+ 			layout.mUseBoundsForWidth = useBoundsForWidth;
++			layout.mShiftDrawingOffset = shiftDrawingOffset;
++			layout.mMinimumFontMetrics = minimumFontMetrics;
++			layout.mBreakStrategy = breakStrategy;
++			layout.mHyphenationFrequency = Math.max(hyphenationFrequency, 0);
++			layout.mJustificationMode = justificationMode;
++			layout.mEllipsize = ellipsize;
++			layout.mLeftIndents = leftIndents;
++			layout.mRightIndents = rightIndents;
++			if (textDir != null)
++				layout.mTextDir = textDir;
++			if (lineBreakConfig != null)
++				layout.mLineBreakConfig = lineBreakConfig;
+ 			layout.mFallbackLineSpacing = useLineSpacingFromFallbacks;
+ 			layout.mEllipsizedWidth = ellipsize != null ? ellipsizedWidth : layout.getWidth();
+ 			return layout;
+diff --git a/src/api-impl/android/view/TextureView.java b/src/api-impl/android/view/TextureView.java
+index bca57a8..b554aa3 100644
+--- a/src/api-impl/android/view/TextureView.java
++++ b/src/api-impl/android/view/TextureView.java
+@@ -206,4 +206,31 @@ public class TextureView extends View {
+ 		}
+ 		return transform;
+ 	}
++
++	/* AOSP TextureView.lockCanvas(): draws into the next frame of the SurfaceTexture */
++	private Surface mCanvasSurface;
++	private SurfaceTexture mCanvasTexture;
++	private Canvas mLockedCanvas;
++
++	public Canvas lockCanvas() {
++		return lockCanvas(null);
++	}
++
++	public Canvas lockCanvas(android.graphics.Rect dirty) {
++		SurfaceTexture texture = mSurface;
++		if (texture == null || texture.isReleased() || mLockedCanvas != null)
++			return null;
++		if (mCanvasTexture != texture) {
++			mCanvasTexture = texture;
++			mCanvasSurface = new Surface(texture);
++		}
++		return mLockedCanvas = mCanvasSurface.lockCanvas(dirty);
++	}
++
++	public void unlockCanvasAndPost(Canvas canvas) {
++		if (canvas == null || canvas != mLockedCanvas)
++			return;
++		mLockedCanvas = null;
++		mCanvasSurface.unlockCanvasAndPost(canvas);
++	}
+ }
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 4b8c3f8..9d1ecb0 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -5020,6 +5020,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		if (mDefaultFocusHighlight != null) {
+ 			mDefaultFocusHighlight.setHotspot(x, y);
+ 		}
++		dispatchDrawableHotspotChanged(x, y);
+ 		if (mForegroundInfo != null && mForegroundInfo.mDrawable != null) {
+ 			mForegroundInfo.mDrawable.setHotspot(x, y);
+ 		}
+@@ -8637,4 +8638,105 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	public void setSupplementalDescription(CharSequence supplementalDescription) {
+ 		mSupplementalDescription = supplementalDescription;
+ 	}
++
++	public android.graphics.BlendMode getBackgroundTintBlendMode() {
++		return mBackgroundTintMode != null ? android.graphics.BlendMode.fromValue(mBackgroundTintMode.nativeInt) : null;
++	}
++
++	public void setBackgroundTintBlendMode(android.graphics.BlendMode mode) {
++		setBackgroundTintMode(mode != null ? android.graphics.BlendMode.blendModeToPorterDuffMode(mode) : null);
++	}
++
++	/* AOSP: the position of a press for the children, see ViewGroup */
++	public void dispatchDrawableHotspotChanged(float x, float y) {}
++
++	/* AOSP: false drops a touch while another window covers this one; the desktop does not tell of that */
++	public boolean onFilterTouchEventForSecurity(MotionEvent event) {
++		return true;
++	}
++
++	protected void dispatchDisplayHint(int hint) {
++		onDisplayHint(hint);
++	}
++
++	protected void onDisplayHint(int hint) {}
++
++	protected boolean isPaddingOffsetRequired() {
++		return false;
++	}
++
++	protected int getLeftPaddingOffset() {
++		return 0;
++	}
++
++	protected int getRightPaddingOffset() {
++		return 0;
++	}
++
++	protected int getTopPaddingOffset() {
++		return 0;
++	}
++
++	protected int getBottomPaddingOffset() {
++		return 0;
++	}
++
++	protected int getHorizontalScrollbarHeight() {
++		return 0;
++	}
++
++	protected final void onDrawScrollBars(Canvas canvas) {}
++
++	private int mDrawingCacheBackgroundColor;
++
++	public void setDrawingCacheBackgroundColor(int color) {
++		mDrawingCacheBackgroundColor = color;
++	}
++
++	public int getDrawingCacheBackgroundColor() {
++		return mDrawingCacheBackgroundColor;
++	}
++
++	private boolean mPreferKeepClear, mIsCredential;
++
++	public final void setPreferKeepClear(boolean preferKeepClear) {
++		mPreferKeepClear = preferKeepClear;
++	}
++
++	public final boolean isPreferKeepClear() {
++		return mPreferKeepClear;
++	}
++
++	public void setIsCredential(boolean isCredential) {
++		mIsCredential = isCredential;
++	}
++
++	public boolean isCredential() {
++		return mIsCredential;
++	}
++
++	/* the paragraph direction is found when the text is laid out */
++	public boolean canResolveTextDirection() {
++		return true;
++	}
++
++	public boolean isTextDirectionResolved() {
++		return true;
++	}
++
++	public boolean isVisibleToUserForAutofill(int virtualId) {
++		return isShown();
++	}
++
++	public int getSourceLayoutResId() {
++		return 0;
++	}
++
++	public int[] getAttributeResolutionStack(int attribute) {
++		return new int[0];
++	}
++
++	public int getExplicitStyle() {
++		return 0;
++	}
+ }
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 64502d1..6f8e504 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -2776,4 +2776,45 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			}
+ 		}, total);
+ 	}
++
++	@Override
++	public void dispatchDrawableHotspotChanged(float x, float y) {
++		for (int i = 0; i < getChildCount(); i++) {
++			View child = getChildAt(i);
++			/* AOSP: children that take clicks themselves have their own */
++			boolean clickable = child.isClickable() || child.isLongClickable();
++			boolean duplicates = child.isDuplicateParentStateEnabled();
++			if (clickable && !duplicates)
++				continue;
++			child.drawableHotspotChanged(x - child.getLeft(), y - child.getTop());
++		}
++	}
++
++	@Override
++	protected void dispatchDisplayHint(int hint) {
++		super.dispatchDisplayHint(hint);
++		for (int i = 0; i < getChildCount(); i++)
++			getChildAt(i).dispatchDisplayHint(hint);
++	}
++
++	protected boolean canAnimate() {
++		return getLayoutAnimation() != null;
++	}
++
++	public void clearDisappearingChildren() {}
++
++	private boolean mDrawWithCache;
++
++	protected boolean isChildrenDrawnWithCacheEnabled() {
++		return mDrawWithCache;
++	}
++
++	protected void setChildrenDrawnWithCacheEnabled(boolean enabled) {
++		mDrawWithCache = enabled;
++	}
++
++	protected void detachViewsFromParent(int start, int count) {
++		for (int i = start + count - 1; i >= start; i--)
++			detachViewFromParent(i);
++	}
+ }
+diff --git a/src/api-impl/android/view/ViewParent.java b/src/api-impl/android/view/ViewParent.java
+index 94efa11..0e26722 100644
+--- a/src/api-impl/android/view/ViewParent.java
++++ b/src/api-impl/android/view/ViewParent.java
+@@ -61,4 +61,75 @@ public interface ViewParent {
+ 	}
+ 
+ 	public ActionMode startActionModeForChild(View originalView, ActionMode.Callback callback, int type);
++
++	/* the rest of AOSP's interface, answered by View and ViewGroup; the defaults are for the parents of apps' own */
++	default void requestTransparentRegion(View child) {}
++
++	default void invalidateChild(View child, android.graphics.Rect r) {
++		onDescendantInvalidated(child, child);
++	}
++
++	default ViewParent invalidateChildInParent(int[] location, android.graphics.Rect r) {
++		return null;
++	}
++
++	default void recomputeViewAttributes(View child) {}
++
++	default void focusableViewAvailable(View v) {}
++
++	default void childDrawableStateChanged(View child) {}
++
++	default void requestFitSystemWindows() {}
++
++	default ViewParent getParentForAccessibility() {
++		return getParent();
++	}
++
++	default View keyboardNavigationClusterSearch(View currentCluster, int direction) {
++		return null;
++	}
++
++	default boolean canResolveLayoutDirection() {
++		return true;
++	}
++
++	default boolean isLayoutDirectionResolved() {
++		return true;
++	}
++
++	default int getLayoutDirection() {
++		return View.LAYOUT_DIRECTION_LTR;
++	}
++
++	default boolean canResolveTextDirection() {
++		return true;
++	}
++
++	default boolean isTextDirectionResolved() {
++		return true;
++	}
++
++	default int getTextDirection() {
++		return View.TEXT_DIRECTION_FIRST_STRONG;
++	}
++
++	default boolean canResolveTextAlignment() {
++		return true;
++	}
++
++	default boolean isTextAlignmentResolved() {
++		return true;
++	}
++
++	default int getTextAlignment() {
++		return View.TEXT_ALIGNMENT_GRAVITY;
++	}
++
++	default boolean onNestedPrePerformAccessibilityAction(View target, int action, android.os.Bundle arguments) {
++		return false;
++	}
++
++	default android.window.OnBackInvokedDispatcher findOnBackInvokedDispatcherForChild(View child, View requester) {
++		return null;
++	}
+ }
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 62cb772..a1516be 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -2515,4 +2515,58 @@ public class Window {
+ 	}
+ 
+ 	public final void setRestrictedCaptionAreaListener(OnRestrictedCaptionAreaChangedListener listener) {}
++
++	private java.util.List<android.graphics.Rect> mGestureExclusion = java.util.Collections.emptyList();
++
++	public void setSystemGestureExclusionRects(java.util.List<android.graphics.Rect> rects) {
++		mGestureExclusion = new java.util.ArrayList<>(rects);
++	}
++
++	public java.util.List<android.graphics.Rect> getSystemGestureExclusionRects() {
++		return mGestureExclusion;
++	}
++
++	private android.transition.TransitionManager mTransitionManager;
++
++	public android.transition.TransitionManager getTransitionManager() {
++		return mTransitionManager;
++	}
++
++	public void setTransitionManager(android.transition.TransitionManager manager) {
++		mTransitionManager = manager;
++	}
++
++	public android.transition.Scene getContentScene() {
++		return null;
++	}
++
++	public LayoutInflater getLayoutInflater() {
++		return LayoutInflater.from(getContext());
++	}
++
++	/* the title bar and the panels are the desktop's */
++	public void setTitleColor(int color) {}
++	public void setChildDrawable(int featureId, android.graphics.drawable.Drawable drawable) {}
++	public void setChildInt(int featureId, int value) {}
++	public void setResizingCaptionDrawable(android.graphics.drawable.Drawable drawable) {}
++	public void registerScrollCaptureCallback(ScrollCaptureCallback callback) {}
++	public void unregisterScrollCaptureCallback(ScrollCaptureCallback callback) {}
++	protected void setDefaultWindowFormat(int format) {}
++	public void onConfigurationChanged(android.content.res.Configuration newConfig) {}
++
++	public boolean isShortcutKey(int keyCode, KeyEvent event) {
++		return false;
++	}
++
++	protected final int getForcedWindowFlags() {
++		return 0;
++	}
++
++	public boolean getSharedElementsUseOverlay() {
++		return true;
++	}
++
++	public void setClipToOutline(boolean clipToOutline) {
++		getDecorView().setClipToOutline(clipToOutline);
++	}
+ }
+diff --git a/src/api-impl/android/widget/CheckedTextView.java b/src/api-impl/android/widget/CheckedTextView.java
+index 8562f38..3bb42b0 100644
+--- a/src/api-impl/android/widget/CheckedTextView.java
++++ b/src/api-impl/android/widget/CheckedTextView.java
+@@ -150,4 +150,13 @@ public class CheckedTextView extends TextView implements Checkable {
+ 		if (mCheckMarkDrawable != null && mCheckMarkDrawable.isStateful())
+ 			mCheckMarkDrawable.setState(getDrawableState());
+ 	}
++
++	public android.graphics.BlendMode getCheckMarkTintBlendMode() {
++		android.graphics.PorterDuff.Mode mode = getCheckMarkTintMode();
++		return mode != null ? android.graphics.BlendMode.fromValue(mode.nativeInt) : null;
++	}
++
++	public void setCheckMarkTintBlendMode(android.graphics.BlendMode mode) {
++		setCheckMarkTintMode(mode != null ? android.graphics.BlendMode.blendModeToPorterDuffMode(mode) : null);
++	}
+ }
+diff --git a/src/api-impl/android/widget/CompoundButton.java b/src/api-impl/android/widget/CompoundButton.java
+index 381ced5..a21af51 100644
+--- a/src/api-impl/android/widget/CompoundButton.java
++++ b/src/api-impl/android/widget/CompoundButton.java
+@@ -336,4 +336,17 @@ public abstract class CompoundButton extends Button implements Checkable {
+ 		setChecked(ss.checked);
+ 		requestLayout();
+ 	}
++
++	public android.graphics.BlendMode getButtonTintBlendMode() {
++		android.graphics.PorterDuff.Mode mode = getButtonTintMode();
++		return mode != null ? android.graphics.BlendMode.fromValue(mode.nativeInt) : null;
++	}
++
++	public void setButtonTintBlendMode(android.graphics.BlendMode mode) {
++		setButtonTintMode(mode != null ? android.graphics.BlendMode.blendModeToPorterDuffMode(mode) : null);
++	}
++
++	public void setButtonIcon(android.graphics.drawable.Icon icon) {
++		setButtonDrawable(icon != null ? icon.loadDrawable(getContext()) : null);
++	}
+ }
+diff --git a/src/api-impl/android/widget/GridView.java b/src/api-impl/android/widget/GridView.java
+index cd0738a..f0b210d 100644
+--- a/src/api-impl/android/widget/GridView.java
++++ b/src/api-impl/android/widget/GridView.java
+@@ -1882,4 +1882,12 @@ public class GridView extends AbsListView {
+ 		final int rowCount = (mItemCount + numColumns - 1) / numColumns;
+ 		return Math.max(rowCount * 100, 0);
+ 	}
++
++	public int getRequestedHorizontalSpacing() {
++		return mRequestedHorizontalSpacing;
++	}
++
++	public int getGravity() {
++		return mGravity;
++	}
+ }
+diff --git a/src/api-impl/android/widget/Switch.java b/src/api-impl/android/widget/Switch.java
+index 2a5c115..aa2b491 100644
+--- a/src/api-impl/android/widget/Switch.java
++++ b/src/api-impl/android/widget/Switch.java
+@@ -389,4 +389,65 @@ public class Switch extends CompoundButton {
+ 	public void setTrackResource(int resId) {
+ 		setTrackDrawable(getContext().getDrawable(resId));
+ 	}
++
++	private android.graphics.PorterDuff.Mode mThumbTintMode;
++
++	public void setThumbTintMode(android.graphics.PorterDuff.Mode mode) {
++		mThumbTintMode = mode;
++		if (mThumbDrawable != null && mode != null) {
++			mThumbDrawable = mThumbDrawable.mutate();
++			mThumbDrawable.setTintMode(mode);
++			invalidate();
++		}
++	}
++
++	public android.graphics.PorterDuff.Mode getThumbTintMode() {
++		return mThumbTintMode;
++	}
++
++	public void setThumbIcon(android.graphics.drawable.Icon icon) {
++		setThumbDrawable(icon != null ? icon.loadDrawable(getContext()) : null);
++	}
++
++	public android.graphics.BlendMode getThumbTintBlendMode() {
++		android.graphics.PorterDuff.Mode mode = getThumbTintMode();
++		return mode != null ? android.graphics.BlendMode.fromValue(mode.nativeInt) : null;
++	}
++
++	public void setThumbTintBlendMode(android.graphics.BlendMode mode) {
++		setThumbTintMode(mode != null ? android.graphics.BlendMode.blendModeToPorterDuffMode(mode) : null);
++	}
++
++	private android.graphics.PorterDuff.Mode mTrackTintMode;
++
++	public void setTrackTintMode(android.graphics.PorterDuff.Mode mode) {
++		mTrackTintMode = mode;
++		if (mTrackDrawable != null && mode != null) {
++			mTrackDrawable = mTrackDrawable.mutate();
++			mTrackDrawable.setTintMode(mode);
++			invalidate();
++		}
++	}
++
++	public android.graphics.PorterDuff.Mode getTrackTintMode() {
++		return mTrackTintMode;
++	}
++
++	public void setTrackIcon(android.graphics.drawable.Icon icon) {
++		setTrackDrawable(icon != null ? icon.loadDrawable(getContext()) : null);
++	}
++
++	public android.graphics.BlendMode getTrackTintBlendMode() {
++		android.graphics.PorterDuff.Mode mode = getTrackTintMode();
++		return mode != null ? android.graphics.BlendMode.fromValue(mode.nativeInt) : null;
++	}
++
++	public void setTrackTintBlendMode(android.graphics.BlendMode mode) {
++		setTrackTintMode(mode != null ? android.graphics.BlendMode.blendModeToPorterDuffMode(mode) : null);
++	}
++
++	/* of the on and off texts, which are not drawn */
++	public void setSwitchTypeface(android.graphics.Typeface tf, int style) {}
++
++	public void setSwitchTypeface(android.graphics.Typeface tf) {}
+ }
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 26aaa54..433b707 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -4211,4 +4211,131 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		android.view.inputmethod.InputMethodManager imm = getContext().getSystemService(android.view.inputmethod.InputMethodManager.class);
+ 		return imm != null && imm.isActive(this);
+ 	}
++
++	/* kept for the app: Pango breaks lines by its own rules, and results of a search are not marked */
++	private int mLineBreakStyle = 0;
++
++	public void setLineBreakStyle(int value) {
++		mLineBreakStyle = value;
++	}
++
++	public int getLineBreakStyle() {
++		return mLineBreakStyle;
++	}
++
++	private int mLineBreakWordStyle = 0;
++
++	public void setLineBreakWordStyle(int value) {
++		mLineBreakWordStyle = value;
++	}
++
++	public int getLineBreakWordStyle() {
++		return mLineBreakWordStyle;
++	}
++
++	private int mSearchResultHighlightColor = 0;
++
++	public void setSearchResultHighlightColor(int value) {
++		mSearchResultHighlightColor = value;
++	}
++
++	public int getSearchResultHighlightColor() {
++		return mSearchResultHighlightColor;
++	}
++
++	private int mFocusedSearchResultHighlightColor = 0;
++
++	public void setFocusedSearchResultHighlightColor(int value) {
++		mFocusedSearchResultHighlightColor = value;
++	}
++
++	public int getFocusedSearchResultHighlightColor() {
++		return mFocusedSearchResultHighlightColor;
++	}
++
++	private int mFocusedSearchResultIndex = -1;
++
++	public void setFocusedSearchResultIndex(int value) {
++		mFocusedSearchResultIndex = value;
++	}
++
++	public int getFocusedSearchResultIndex() {
++		return mFocusedSearchResultIndex;
++	}
++
++	private android.text.Highlights mHighlights = null;
++
++	public void setHighlights(android.text.Highlights value) {
++		mHighlights = value;
++	}
++
++	public android.text.Highlights getHighlights() {
++		return mHighlights;
++	}
++
++	private Paint.FontMetrics mMinimumFontMetrics = null;
++
++	public void setMinimumFontMetrics(Paint.FontMetrics value) {
++		mMinimumFontMetrics = value;
++	}
++
++	public Paint.FontMetrics getMinimumFontMetrics() {
++		return mMinimumFontMetrics;
++	}
++
++	private boolean mShiftDrawingOffsetForStartOverhang = false;
++
++	public void setShiftDrawingOffsetForStartOverhang(boolean value) {
++		mShiftDrawingOffsetForStartOverhang = value;
++	}
++
++	public boolean getShiftDrawingOffsetForStartOverhang() {
++		return mShiftDrawingOffsetForStartOverhang;
++	}
++
++	private int[] mSearchResults;
++
++	public void setSearchResultHighlights(int... ranges) {
++		mSearchResults = ranges;
++	}
++
++	public int[] getSearchResultHighlights() {
++		return mSearchResults;
++	}
++
++	public void onBeginBatchEdit() {}
++	public void onEndBatchEdit() {}
++	public void onCommitCompletion(android.view.inputmethod.CompletionInfo text) {}
++	public void onCommitCorrection(android.view.inputmethod.CorrectionInfo info) {}
++
++	public boolean didTouchFocusSelect() {
++		return false;
++	}
++
++	public boolean moveCursorToVisibleOffset() {
++		return false;
++	}
++
++	public int getFirstBaselineToTopHeight() {
++		android.graphics.Paint.FontMetricsInt fm = getPaint().getFontMetricsInt();
++		return getPaddingTop() - (getIncludeFontPadding() ? fm.top : fm.ascent);
++	}
++
++	public int getLastBaselineToBottomHeight() {
++		android.graphics.Paint.FontMetricsInt fm = getPaint().getFontMetricsInt();
++		return getPaddingBottom() + (getIncludeFontPadding() ? fm.bottom : fm.descent);
++	}
++
++	public boolean isElegantTextHeight() {
++		return getPaint().isElegantTextHeight();
++	}
++
++	public boolean isFallbackLineSpacing() {
++		return mFallbackLineSpacing;
++	}
++
++	public void setExtractedText(android.view.inputmethod.ExtractedText text) {
++		if (text.text != null)
++			setText(text.text);
++	}
+ }

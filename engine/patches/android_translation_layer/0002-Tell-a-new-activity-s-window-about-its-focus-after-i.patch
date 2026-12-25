@@ -1,4 +1,4 @@
-From 339c09297c2b09583c0eaacc5ee47044d056fc21 Mon Sep 17 00:00:00 2001
+From 451ca71b6f02ce098f46fbf8aa1e2e8fb4732a8f Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 05:55:44 +0000
 Subject: [PATCH] Tell a new activity's window about its focus after its first

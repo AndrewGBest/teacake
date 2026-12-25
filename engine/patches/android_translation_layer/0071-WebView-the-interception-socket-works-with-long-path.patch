@@ -1,4 +1,4 @@
-From 38157453d39cabf8af8b01f07a67053ed0962936 Mon Sep 17 00:00:00 2001
+From 7d697e390bf72ff0aafdaad26c68be68b75e517f Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 02:56:04 +0000
 Subject: [PATCH] WebView: the interception socket works with long paths;

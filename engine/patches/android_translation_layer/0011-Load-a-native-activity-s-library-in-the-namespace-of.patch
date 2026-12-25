@@ -1,4 +1,4 @@
-From c3d34271f7312e728af17182b8d2a250ca2e1cf1 Mon Sep 17 00:00:00 2001
+From 5585337b33b5092a7fcc3a81322dd397d5eba4a9 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 08:35:12 +0000
 Subject: [PATCH] Load a native activity's library in the namespace of the

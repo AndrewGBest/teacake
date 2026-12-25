@@ -1,4 +1,4 @@
-From 905bb2654b2ba4732cfba389cc42ecf4bb995b47 Mon Sep 17 00:00:00 2001
+From 2481284c75d9909c9e00867b630e8e61fd82cd25 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 05:19:53 +0000
 Subject: [PATCH] Draw children in z order when their elevation changes,

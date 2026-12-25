@@ -1,4 +1,4 @@
-From ec0b1d0c9895db014b3d4cb81493c75bb351622d Mon Sep 17 00:00:00 2001
+From 24a5f4ba88054a32611df61a9a9faebb57f58f10 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 10:49:10 +0000
 Subject: [PATCH] Tell a native container about its new size, React Native's

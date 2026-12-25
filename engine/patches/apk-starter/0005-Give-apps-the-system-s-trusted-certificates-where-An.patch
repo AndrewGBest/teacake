@@ -1,4 +1,4 @@
-From fc3c47a56a2ba9eb4e3d5e72c4e92fcbe5045e03 Mon Sep 17 00:00:00 2001
+From bb538ecd4b4f45516a2dc57aa9d0f951e5873968 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 10:59:30 +0000
 Subject: [PATCH] Give apps the system's trusted certificates where Android
@@ -12,7 +12,7 @@ Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
  2 files changed, 42 insertions(+), 1 deletion(-)
 
 diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
-index 87f7b4b..f6c6267 100644
+index 1ad93f3..35c7deb 100644
 --- a/io.github.Jimbambuli.ApkStarter.yml
 +++ b/io.github.Jimbambuli.ApkStarter.yml
 @@ -278,6 +278,7 @@ modules:

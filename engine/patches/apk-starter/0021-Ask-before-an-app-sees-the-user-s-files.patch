@@ -1,4 +1,4 @@
-From 0762e4db11f13845f9460c0091f0575086c55844 Mon Sep 17 00:00:00 2001
+From f9e60aae7fabbf3532ead602e74a262edc167a13 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 10:40:18 +0000
 Subject: [PATCH] Ask before an app sees the user's files
@@ -395,7 +395,7 @@ index 7524f3c..73253c4 100644
  #, python-brace-format
  msgid "invalid --size, expected WxH: {value}"
 diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
-index 13ca2e5..aaea514 100644
+index 4cc689c..11d3352 100644
 --- a/src/apk_starter/cli.py
 +++ b/src/apk_starter/cli.py
 @@ -21,11 +21,11 @@ from .apkinfo import PACKAGE_RE, ApkInfo, read_apk_info, read_icon
@@ -411,7 +411,7 @@ index 13ca2e5..aaea514 100644
 +from .settings import load_settings, save_settings
  from .run import (read_build_info, run_atl)
  
- VERSION = "0.9.6"
+ VERSION = "0.9.7"
 @@ -46,7 +46,8 @@ RUN_REF = f"{APP_ID}//{_PROFILE}" if PROFILE_RE.fullmatch(_PROFILE) else APP_ID
  # its own window.
  # Another launcher that makes the entries itself says so with APK_STARTER_MENU_ENTRIES=0.

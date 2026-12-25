@@ -1,4 +1,4 @@
-From c1d5574a094b00b087c5bb324f7911913383ae0e Mon Sep 17 00:00:00 2001
+From b59e131227e04371d626fbfdacd847945ed93286 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 10:40:18 +0000
 Subject: [PATCH] Files permission: the launcher asks, then the app starts

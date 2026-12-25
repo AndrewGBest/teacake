@@ -1,4 +1,4 @@
-From d451ced3d4610727451786260cd3492e91a4b015 Mon Sep 17 00:00:00 2001
+From 0de57ee7a9675506954efb78539015436cd462c7 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 12:04:11 +0000
 Subject: [PATCH] Pointer capture: games turn the view with the mouse

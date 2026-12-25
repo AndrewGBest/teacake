@@ -1,4 +1,4 @@
-From cca04763535d61c3b18280277c4600576b76b681 Mon Sep 17 00:00:00 2001
+From 18c832c0f919a367c0953dbd155d522f97a1a9d7 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 00:22:06 +0000
 Subject: [PATCH] Tell ATL the app's folder in Downloads

@@ -1,4 +1,4 @@
-From c02c02385a05f9a9784953466359ada191f82e69 Mon Sep 17 00:00:00 2001
+From eb46c327835b153a1795a546211440b67aca8352 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:07:36 +0000
 Subject: [PATCH] WebView: the web APIs Chromium has, and uncaught errors on

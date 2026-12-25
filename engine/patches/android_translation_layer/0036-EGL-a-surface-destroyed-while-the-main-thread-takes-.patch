@@ -1,4 +1,4 @@
-From 0076a381dfa5e2ed74837fb3a721daa76525adeb Mon Sep 17 00:00:00 2001
+From 45f093a5fa86a55b73b96ac69a1bd94e577d985b Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 17:27:30 +0000
 Subject: [PATCH] EGL: a surface destroyed while the main thread takes its

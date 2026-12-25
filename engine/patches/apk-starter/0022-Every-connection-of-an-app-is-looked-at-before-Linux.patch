@@ -1,4 +1,4 @@
-From 28ba7977d134f4a3d679c78e0ffcc6f198771d79 Mon Sep 17 00:00:00 2001
+From fb137121768303c6a4e31ae04d8bf247d9e788e4 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 11:04:30 +0000
 Subject: [PATCH] Every connection of an app is looked at before Linux 7.1, a
@@ -246,11 +246,11 @@ index 0000000..75e23b3
 +               buffer = message_to_buffer (rewritten);
 + 
 diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
-index 9e789a5..3b8a709 100644
+index d0a8828..ae6100e 100644
 --- a/io.github.Jimbambuli.ApkStarter.yml
 +++ b/io.github.Jimbambuli.ApkStarter.yml
 @@ -347,9 +347,8 @@ modules:
-         commit: 28d3e5486465e018d6e6e8ac7e5d5755753dd71b
+         commit: 2427ad4a3c83c96afd5a6ce98540f947cee5093d
          dest: atl-src
  
 -  # The filter of an app's session bus (confine.py). It gives its own messages the last 65536 serial numbers, and closes

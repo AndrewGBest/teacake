@@ -1,4 +1,4 @@
-From 9c16e3e28dc977f4aa6f46843b6ab938668ba592 Mon Sep 17 00:00:00 2001
+From 1c61a3ad52fb2f49cd488f83d2afacc2fe37b34f Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:54:06 +0000
 Subject: [PATCH] WebView: the page's security policy no longer blocks the Java

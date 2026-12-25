@@ -1,4 +1,4 @@
-From 539c5a32a5f3c2397687295c687e7483f414f208 Mon Sep 17 00:00:00 2001
+From 8e383fc0c22d23481c28df2728feeb73a4fc811e Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 06:40:55 +0000
 Subject: [PATCH] Keep the framebuffer of an app's surface behind the name 0

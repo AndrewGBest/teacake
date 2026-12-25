@@ -1,4 +1,4 @@
-From ad73786caac864106a255e96b70279526a8a9b65 Mon Sep 17 00:00:00 2001
+From 588af795fd29a3a1fc498fd398fc407c2ad7932c Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 02:19:49 +0000
 Subject: [PATCH] CompoundButton draws its button drawable like AOSP, with the

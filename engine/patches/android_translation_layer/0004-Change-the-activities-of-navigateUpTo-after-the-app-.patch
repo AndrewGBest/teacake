@@ -1,4 +1,4 @@
-From 92f1896d49fc44cc469039892924df035f9bee6f Mon Sep 17 00:00:00 2001
+From 6688ac5d6211d196ec3a8e1cf58128c62eccbf28 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 06:40:55 +0000
 Subject: [PATCH] Change the activities of navigateUpTo() after the app's call

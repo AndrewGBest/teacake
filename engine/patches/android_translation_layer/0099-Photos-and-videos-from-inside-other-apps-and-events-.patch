@@ -1,0 +1,637 @@
+From 11fb31541c7623cfe09362f65052b04ea6cf4125 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 15:50:24 +0000
+Subject: [PATCH] Photos and videos from inside other apps, and events and
+ contacts for the desktop
+
+ACTION_IMAGE_CAPTURE and ACTION_VIDEO_CAPTURE open a camera dialog of the engine, as Android's camera app
+does. ACTION_INSERT of an event or a contact opens the desktop's calendar or address book with a file of it.
+A file handed to the desktop is not closed twice any more.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../content/android_content_Context.c         |   2 +-
+ src/api-impl/android/app/Activity.java        |  11 +
+ src/api-impl/android/app/CameraCapture.java   | 309 ++++++++++++++++++
+ src/api-impl/android/app/ContextImpl.java     |  11 +
+ src/api-impl/android/app/DesktopImport.java   | 169 ++++++++++
+ src/api-impl/android/app/PhotoPicker.java     |  11 +-
+ src/api-impl/meson.build                      |   2 +
+ 7 files changed, 512 insertions(+), 3 deletions(-)
+ create mode 100644 src/api-impl/android/app/CameraCapture.java
+ create mode 100644 src/api-impl/android/app/DesktopImport.java
+
+diff --git a/src/api-impl-jni/content/android_content_Context.c b/src/api-impl-jni/content/android_content_Context.c
+index 389ea25..a54828b 100644
+--- a/src/api-impl-jni/content/android_content_Context.c
++++ b/src/api-impl-jni/content/android_content_Context.c
+@@ -283,7 +283,7 @@ JNIEXPORT void JNICALL Java_android_content_Context_nativeOpenFile(JNIEnv *env,
+ 	OpenURI *openuri = open_uri_proxy_new_sync(connection, 0, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", NULL, NULL);
+ 	GVariantBuilder opt_builder;
+ 	g_variant_builder_init(&opt_builder, G_VARIANT_TYPE_VARDICT);
+-	GUnixFDList *fd_list = g_unix_fd_list_new_from_array(&fd, 1);
++	GUnixFDList *fd_list = g_unix_fd_list_new_from_array((int[]){dup(fd)}, 1); // it closes its own
+ 	open_uri_call_open_file_sync(openuri, "", g_variant_new("h", 0), g_variant_builder_end(&opt_builder), fd_list, NULL, NULL, NULL, NULL);
+ 	g_object_unref(fd_list);
+ 	g_object_unref(openuri);
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index f3ffdfd..6832442 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -801,6 +801,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 					deliverActivityResult(requestCode, resultCode, data);
+ 				}
+ 			}).show();
++		} else if (CameraCapture.handles(intent) && android.hardware.Camera.getNumberOfCameras() > 0) {
++			new CameraCapture(this, intent, new CameraCapture.Listener() {
++				@Override
++				public void onCaptured(int resultCode, Intent data) {
++					deliverActivityResult(requestCode, resultCode, data);
++				}
++			}).show();
+ 		} else if (DocumentsPicker.ownFolder(intent) != null) {
+ 			Intent data = DocumentsPicker.ownFolder(intent);
+ 			new android.os.Handler().post(() -> dispatchActivityResult(null, requestCode, RESULT_OK, data, "fileChooserResult"));
+@@ -837,6 +844,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 				e.printStackTrace();
+ 				deliverActivityResult(requestCode, 0 /*RESULT_CANCELED*/, new Intent());
+ 			}
++		} else if (DesktopImport.isEvent(intent) || DesktopImport.isContact(intent)) {
++			/* like Android's calendar, which gives no result */
++			getApplicationContext().startActivity(intent);
++			deliverActivityResult(requestCode, 0 /*RESULT_CANCELED*/, new Intent());
+ 		} else {
+ 			Slog.i(TAG, "startActivityForResult: intent was not handled. Calling onActivityResult(RESULT_CANCELED).");
+ 			deliverActivityResult(requestCode, 0 /*RESULT_CANCELED*/, new Intent());
+diff --git a/src/api-impl/android/app/CameraCapture.java b/src/api-impl/android/app/CameraCapture.java
+new file mode 100644
+index 0000000..96b3a3f
+--- /dev/null
++++ b/src/api-impl/android/app/CameraCapture.java
+@@ -0,0 +1,309 @@
++package android.app;
++
++import android.Manifest;
++import android.content.Intent;
++import android.content.pm.PackageManager;
++import android.graphics.Bitmap;
++import android.graphics.BitmapFactory;
++import android.graphics.Color;
++import android.graphics.SurfaceTexture;
++import android.graphics.drawable.GradientDrawable;
++import android.hardware.Camera;
++import android.media.CamcorderProfile;
++import android.media.MediaRecorder;
++import android.net.Uri;
++import android.os.Environment;
++import android.provider.MediaStore;
++import android.util.Slog;
++import android.view.Gravity;
++import android.view.TextureView;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.FrameLayout;
++import android.widget.ImageView;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++import java.io.File;
++import java.io.IOException;
++import java.io.OutputStream;
++import java.util.List;
++
++/* MediaStore.ACTION_IMAGE_CAPTURE and ACTION_VIDEO_CAPTURE, which the camera app answers on Android: a dialog with the
++ * camera's picture and a button, then the picture or video to keep or to take again. The desktop asks the user
++ * before the camera is used. */
++class CameraCapture implements TextureView.SurfaceTextureListener {
++	private static final String TAG = "CameraCapture";
++	/* Camera2's CaptureModule.onCaptureDone(): the small picture for an app that names no file */
++	private static final int THUMBNAIL_PIXELS = 50 * 1024;
++
++	interface Listener {
++		void onCaptured(int resultCode, Intent data);
++	}
++
++	private final Activity activity;
++	private final Listener listener;
++	private final boolean video;
++	private final Uri output;
++	private final int durationLimit;
++	private final Dialog dialog;
++	private final FrameLayout frame;
++	private final TextureView preview;
++	private final ImageView taken;
++	private final TextView shutter, again, keep;
++	private Camera camera;
++	private MediaRecorder recorder;
++	private boolean recording;
++	private byte[] jpeg;
++	private File videoFile;
++	private Intent result;
++
++	static boolean handles(Intent intent) {
++		return MediaStore.ACTION_IMAGE_CAPTURE.equals(intent.getAction()) || MediaStore.ACTION_IMAGE_CAPTURE_SECURE.equals(intent.getAction())
++		    || MediaStore.ACTION_VIDEO_CAPTURE.equals(intent.getAction());
++	}
++
++	CameraCapture(Activity activity, Intent intent, Listener listener) {
++		this.activity = activity;
++		this.listener = listener;
++		video = MediaStore.ACTION_VIDEO_CAPTURE.equals(intent.getAction());
++		output = (Uri)intent.getParcelableExtra(MediaStore.EXTRA_OUTPUT);
++		durationLimit = intent.getIntExtra(MediaStore.EXTRA_DURATION_LIMIT, 0);
++
++		frame = new FrameLayout(activity);
++		frame.setBackgroundColor(Color.BLACK);
++		preview = new TextureView(activity);
++		preview.setSurfaceTextureListener(this);
++		frame.addView(preview, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
++		taken = new ImageView(activity);
++		taken.setScaleType(ImageView.ScaleType.FIT_CENTER);
++		taken.setBackgroundColor(Color.BLACK);
++		taken.setVisibility(View.GONE);
++		frame.addView(taken, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++
++		LinearLayout buttons = new LinearLayout(activity);
++		buttons.setGravity(Gravity.CENTER);
++		button(buttons, "\u2715", activity.getString(android.R.string.cancel), 48, 0x66000000, v -> cancel());
++		again = button(buttons, "\u21ba", "Again", 48, 0x66000000, v -> again());
++		shutter = button(buttons, "", video ? "Record" : "Take picture", 72, video ? 0xffd32f2f : Color.WHITE, v -> shoot());
++		keep = button(buttons, "\u2713", activity.getString(android.R.string.ok), 72, 0xff2e7d32, v -> keep());
++		frame.addView(buttons, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
++		showTaken(false);
++
++		dialog = new Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
++		dialog.setContentView(frame);
++		dialog.setOnDismissListener(d -> {
++			release();
++			if (result != null)
++				listener.onCaptured(Activity.RESULT_OK, result);
++			else
++				listener.onCaptured(Activity.RESULT_CANCELED, new Intent());
++		});
++	}
++
++	private TextView button(LinearLayout buttons, String sign, String description, int size, int color, View.OnClickListener click) {
++		float density = activity.getResources().getDisplayMetrics().density;
++		GradientDrawable circle = new GradientDrawable();
++		circle.setShape(GradientDrawable.OVAL);
++		circle.setColor(color);
++		circle.setStroke(Math.round(2 * density), Color.WHITE);
++		TextView button = new TextView(activity);
++		button.setText(sign);
++		button.setTextColor(Color.WHITE);
++		button.setTextSize(22);
++		button.setGravity(Gravity.CENTER);
++		button.setBackground(circle);
++		button.setContentDescription(description);
++		button.setOnClickListener(click);
++		LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(Math.round(size * density), Math.round(size * density));
++		int margin = Math.round(16 * density);
++		params.setMargins(margin, margin, margin, margin);
++		buttons.addView(button, params);
++		return button;
++	}
++
++	void show() {
++		dialog.show();
++	}
++
++	private void showTaken(boolean show) {
++		shutter.setVisibility(show ? View.GONE : View.VISIBLE);
++		again.setVisibility(show ? View.VISIBLE : View.GONE);
++		keep.setVisibility(show ? View.VISIBLE : View.GONE);
++		if (!show)
++			taken.setVisibility(View.GONE);
++	}
++
++	@Override
++	public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
++		try {
++			camera = Camera.open();
++			if (camera == null)
++				camera = Camera.open(0);
++			Camera.Parameters parameters = camera.getParameters();
++			Camera.Size size = largest(parameters.getSupportedPreviewSizes(), 1280);
++			parameters.setPreviewSize(size.width, size.height);
++			Camera.Size picture = largest(parameters.getSupportedPictureSizes(), Integer.MAX_VALUE);
++			parameters.setPictureSize(picture.width, picture.height);
++			camera.setParameters(parameters);
++			camera.setPreviewTexture(surface);
++			camera.startPreview();
++			fit(size.width, size.height);
++		} catch (IOException | RuntimeException e) {
++			/* no camera, or the user said no */
++			Slog.w(TAG, "no camera: " + e);
++			cancel();
++		}
++	}
++
++	private static Camera.Size largest(List<Camera.Size> sizes, int maxWidth) {
++		Camera.Size best = null;
++		for (Camera.Size size : sizes)
++			if (best == null || (size.width <= maxWidth && (best.width > maxWidth || size.width * size.height > best.width * best.height)))
++				best = size;
++		return best;
++	}
++
++	/* the whole picture in the middle of the window */
++	private void fit(int width, int height) {
++		float scale = Math.min(frame.getWidth() / (float)width, frame.getHeight() / (float)height);
++		ViewGroup.LayoutParams params = preview.getLayoutParams();
++		params.width = Math.round(width * scale);
++		params.height = Math.round(height * scale);
++		preview.setLayoutParams(params);
++	}
++
++	@Override
++	public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {}
++
++	@Override
++	public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
++		release();
++		return true;
++	}
++
++	@Override
++	public void onSurfaceTextureUpdated(SurfaceTexture surface) {}
++
++	private void shoot() {
++		if (camera == null)
++			return;
++		if (!video) {
++			camera.takePicture(null, null, (data, c) -> {
++				jpeg = data;
++				taken.setImageBitmap(BitmapFactory.decodeByteArray(data, 0, data.length));
++				taken.setVisibility(View.VISIBLE);
++				showTaken(true);
++			});
++		} else if (recording) {
++			stopRecording();
++			showTaken(true);
++		} else {
++			record();
++		}
++	}
++
++	private void record() {
++		File dir = activity.getExternalFilesDir(Environment.DIRECTORY_MOVIES);
++		videoFile = new File(dir, "VID_" + System.currentTimeMillis() + ".mp4");
++		recorder = new MediaRecorder();
++		try {
++			boolean sound = activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
++			CamcorderProfile profile = CamcorderProfile.get(0, CamcorderProfile.QUALITY_HIGH);
++			camera.unlock();
++			recorder.setCamera(camera);
++			if (sound)
++				recorder.setAudioSource(MediaRecorder.AudioSource.CAMCORDER);
++			recorder.setVideoSource(MediaRecorder.VideoSource.CAMERA);
++			recorder.setOutputFormat(profile.fileFormat);
++			recorder.setVideoFrameRate(profile.videoFrameRate);
++			recorder.setVideoSize(profile.videoFrameWidth, profile.videoFrameHeight);
++			recorder.setVideoEncodingBitRate(profile.videoBitRate);
++			recorder.setVideoEncoder(profile.videoCodec);
++			if (sound)
++				recorder.setAudioEncoder(profile.audioCodec);
++			recorder.setOutputFile(videoFile);
++			if (durationLimit > 0)
++				recorder.setMaxDuration(durationLimit * 1000);
++			recorder.setOnInfoListener((r, what, extra) -> {
++				if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED && recording) {
++					stopRecording();
++					showTaken(true);
++				}
++			});
++			recorder.prepare();
++			recorder.start();
++			recording = true;
++			shutter.setText("\u25a0");
++		} catch (IOException | RuntimeException e) {
++			Slog.w(TAG, "cannot record: " + e);
++			cancel();
++		}
++	}
++
++	private void stopRecording() {
++		recording = false;
++		shutter.setText("");
++		try {
++			recorder.stop();
++		} catch (RuntimeException e) {
++			Slog.w(TAG, "nothing recorded: " + e);
++		}
++		recorder.release();
++		recorder = null;
++		if (camera != null)
++			camera.lock();
++	}
++
++	private void again() {
++		jpeg = null;
++		if (videoFile != null)
++			videoFile.delete();
++		showTaken(false);
++		if (camera != null)
++			camera.startPreview();
++	}
++
++	private void keep() {
++		try {
++			if (video) {
++				Uri uri = output;
++				if (uri == null) {
++					uri = android.content.ContentResolver.atlUriForFile(videoFile.getPath());
++				} else {
++					try (OutputStream out = activity.getContentResolver().openOutputStream(uri)) {
++						java.nio.file.Files.copy(videoFile.toPath(), out);
++					}
++					videoFile.delete();
++				}
++				result = new Intent().setData(uri);
++			} else if (output != null) {
++				try (OutputStream out = activity.getContentResolver().openOutputStream(output)) {
++					out.write(jpeg);
++				}
++				result = new Intent();
++			} else {
++				Bitmap picture = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
++				double scale = Math.min(1, Math.sqrt(THUMBNAIL_PIXELS / (double)(picture.getWidth() * picture.getHeight())));
++				Bitmap small = Bitmap.createScaledBitmap(picture, Math.max(1, (int)(picture.getWidth() * scale)), Math.max(1, (int)(picture.getHeight() * scale)), true);
++				result = new Intent("inline-data").putExtra("data", small);
++			}
++		} catch (IOException | RuntimeException e) {
++			Slog.w(TAG, "cannot save: " + e);
++		}
++		dialog.dismiss();
++	}
++
++	private void cancel() {
++		if (video && videoFile != null)
++			videoFile.delete();
++		dialog.dismiss();
++	}
++
++	private void release() {
++		if (recording)
++			stopRecording();
++		if (camera != null)
++			camera.release();
++		camera = null;
++	}
++}
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index cf446cc..5dca0c0 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -40,6 +40,7 @@ import android.view.accessibility.AccessibilityManager;
+ import android.view.accessibility.CaptioningManager;
+ import android.view.inputmethod.InputMethodManager;
+ import com.android.internal.policy.PhoneLayoutInflater;
++import java.io.File;
+ import java.io.FileNotFoundException;
+ import java.io.IOException;
+ import java.lang.reflect.InvocationTargetException;
+@@ -518,6 +519,16 @@ public final class ContextImpl extends Context {
+ 			if (Intent.ACTION_SEND.equals(intent.getAction()) || Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+ 				share(intent, chooser_title);
+ 				return;
++			} else if ((DesktopImport.isEvent(intent) || DesktopImport.isContact(intent)) && !getPackageManager().isOwnActivity(intent)) {
++				File file = DesktopImport.file(this, intent);
++				if (file != null) {
++					try (ParcelFileDescriptor fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)) {
++						nativeOpenFile(fd.getFd());
++					} catch (IOException e) {
++						Slog.w(TAG, "startActivity: cannot open " + file + ": " + e);
++					}
++				}
++				return;
+ 			} else if (intent.getData() != null && ("file".equals(intent.getData().getScheme()) || "data".equals(intent.getData().getScheme()))
+ 			           && this.atl_loaded_app.pkg.packageName.equals(intent.getPackage())
+ 			           && Activity.desktopFileIntent(intent.getData()) != null) {
+diff --git a/src/api-impl/android/app/DesktopImport.java b/src/api-impl/android/app/DesktopImport.java
+new file mode 100644
+index 0000000..d1877a5
+--- /dev/null
++++ b/src/api-impl/android/app/DesktopImport.java
+@@ -0,0 +1,169 @@
++package android.app;
++
++import android.content.ContentValues;
++import android.content.Intent;
++import android.net.Uri;
++import android.os.Parcelable;
++import android.provider.CalendarContract;
++import android.provider.ContactsContract;
++import android.util.Slog;
++import java.io.File;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.text.SimpleDateFormat;
++import java.util.ArrayList;
++import java.util.Date;
++import java.util.List;
++import java.util.Locale;
++import java.util.TimeZone;
++import java.util.UUID;
++
++/* ACTION_INSERT of an event or a contact: on Android the calendar and the contacts app show it filled in, for the user to
++ * save. Here it goes to the desktop's calendar or address book as a file of iCalendar (RFC 5545) or vCard (RFC 6350),
++ * which they offer to import. */
++class DesktopImport {
++	private static final String TAG = "DesktopImport";
++
++	static boolean isEvent(Intent intent) {
++		String action = intent.getAction();
++		if (!Intent.ACTION_INSERT.equals(action) && !(Intent.ACTION_EDIT.equals(action) && intent.hasExtra("title")))
++			return false;
++		return names(intent, "vnd.android.cursor.item/event", "vnd.android.cursor.dir/event", CalendarContract.AUTHORITY);
++	}
++
++	static boolean isContact(Intent intent) {
++		String action = intent.getAction();
++		if (!Intent.ACTION_INSERT.equals(action) && !Intent.ACTION_INSERT_OR_EDIT.equals(action))
++			return false;
++		return names(intent, ContactsContract.Contacts.CONTENT_ITEM_TYPE, ContactsContract.Contacts.CONTENT_TYPE, ContactsContract.AUTHORITY)
++		    || names(intent, ContactsContract.RawContacts.CONTENT_ITEM_TYPE, ContactsContract.RawContacts.CONTENT_TYPE, "contacts");
++	}
++
++	private static boolean names(Intent intent, String itemType, String dirType, String authority) {
++		if (intent.getComponent() != null)
++			return false;
++		Uri data = intent.getData();
++		return itemType.equals(intent.getType()) || dirType.equals(intent.getType())
++		    || (data != null && "content".equals(data.getScheme()) && authority.equals(data.getAuthority()));
++	}
++
++	/* the file for the desktop, null when the intent is none of these */
++	static File file(android.content.Context context, Intent intent) {
++		boolean event = isEvent(intent);
++		if (!event && !isContact(intent))
++			return null;
++		File file = new File(context.getCacheDir(), event ? "event.ics" : "contact.vcf");
++		try {
++			Files.write(file.toPath(), (event ? event(intent) : contact(intent)).getBytes(StandardCharsets.UTF_8));
++			return file;
++		} catch (IOException e) {
++			Slog.w(TAG, "cannot write " + file + ": " + e);
++			return null;
++		}
++	}
++
++	private static String event(Intent intent) {
++		StringBuilder s = new StringBuilder("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Teacake//Android apps//EN\r\nBEGIN:VEVENT\r\n");
++		boolean allDay = intent.getBooleanExtra(CalendarContract.EXTRA_EVENT_ALL_DAY, false);
++		long now = System.currentTimeMillis();
++		long begin = intent.getLongExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, now);
++		long end = intent.getLongExtra(CalendarContract.EXTRA_EVENT_END_TIME, begin + (allDay ? 24 : 1) * 3600000L);
++		line(s, "UID", UUID.randomUUID().toString());
++		line(s, "DTSTAMP", time("yyyyMMdd'T'HHmmss'Z'", now, true));
++		if (allDay) {
++			/* the calendar app takes the days of both times, in UTC or as the device's midnight; DTEND is the day after */
++			boolean utc = begin % (24 * 3600000L) == 0;
++			String first = time("yyyyMMdd", begin, utc), last = time("yyyyMMdd", end, utc);
++			line(s, "DTSTART;VALUE=DATE", first);
++			line(s, "DTEND;VALUE=DATE", last.equals(first) ? time("yyyyMMdd", begin + 24 * 3600000L, utc) : last);
++		} else {
++			line(s, "DTSTART", time("yyyyMMdd'T'HHmmss'Z'", begin, true));
++			line(s, "DTEND", time("yyyyMMdd'T'HHmmss'Z'", Math.max(begin, end), true));
++		}
++		text(s, "SUMMARY", extra(intent, CalendarContract.Events.TITLE));
++		text(s, "DESCRIPTION", extra(intent, CalendarContract.Events.DESCRIPTION));
++		text(s, "LOCATION", extra(intent, CalendarContract.Events.EVENT_LOCATION));
++		String rule = extra(intent, CalendarContract.Events.RRULE);
++		if (rule != null && !rule.contains("\n") && !rule.contains("\r"))
++			line(s, "RRULE", rule);
++		return s.append("END:VEVENT\r\nEND:VCALENDAR\r\n").toString();
++	}
++
++	private static String time(String format, long millis, boolean utc) {
++		SimpleDateFormat f = new SimpleDateFormat(format, Locale.ROOT);
++		if (utc)
++			f.setTimeZone(TimeZone.getTimeZone("UTC"));
++		return f.format(new Date(millis));
++	}
++
++	private static String contact(Intent intent) {
++		StringBuilder s = new StringBuilder("BEGIN:VCARD\r\nVERSION:3.0\r\n");
++		String name = extra(intent, ContactsContract.Intents.Insert.NAME);
++		text(s, "FN", name != null ? name : "");
++		int space = name != null ? name.lastIndexOf(' ') : -1;
++		line(s, "N", name == null ? ";;;;" : escape(name.substring(space + 1)) + ";" + escape(space < 0 ? "" : name.substring(0, space)) + ";;;");
++		for (String key : new String[] {ContactsContract.Intents.Insert.PHONE, ContactsContract.Intents.Insert.SECONDARY_PHONE, ContactsContract.Intents.Insert.TERTIARY_PHONE})
++			text(s, "TEL", extra(intent, key));
++		for (String key : new String[] {ContactsContract.Intents.Insert.EMAIL, ContactsContract.Intents.Insert.SECONDARY_EMAIL, ContactsContract.Intents.Insert.TERTIARY_EMAIL})
++			text(s, "EMAIL", extra(intent, key));
++		text(s, "ORG", extra(intent, ContactsContract.Intents.Insert.COMPANY));
++		text(s, "TITLE", extra(intent, ContactsContract.Intents.Insert.JOB_TITLE));
++		text(s, "NOTE", extra(intent, ContactsContract.Intents.Insert.NOTES));
++		String postal = extra(intent, ContactsContract.Intents.Insert.POSTAL);
++		if (postal != null)
++			line(s, "ADR", ";;" + escape(postal) + ";;;;");
++		for (ContentValues row : rows(intent)) {
++			String type = row.getAsString(ContactsContract.Data.MIMETYPE), value = row.getAsString(ContactsContract.Data.DATA1);
++			if (ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE.equals(type))
++				text(s, "TEL", value);
++			else if (ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE.equals(type))
++				text(s, "EMAIL", value);
++			else if (ContactsContract.CommonDataKinds.Website.CONTENT_ITEM_TYPE.equals(type))
++				text(s, "URL", value);
++			else if (ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE.equals(type))
++				text(s, "ORG", value);
++			else if (ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE.equals(type))
++				text(s, "NOTE", value);
++		}
++		return s.append("END:VCARD\r\n").toString();
++	}
++
++	private static List<ContentValues> rows(Intent intent) {
++		List<ContentValues> rows = new ArrayList<>();
++		ArrayList<Parcelable> data = intent.getParcelableArrayListExtra(ContactsContract.Intents.Insert.DATA);
++		if (data != null)
++			for (Parcelable row : data)
++				if (row instanceof ContentValues)
++					rows.add((ContentValues)row);
++		return rows;
++	}
++
++	private static String extra(Intent intent, String key) {
++		CharSequence value = intent.getCharSequenceExtra(key);
++		return value != null && value.length() > 0 ? value.toString() : null;
++	}
++
++	private static String escape(String value) {
++		return value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n");
++	}
++
++	private static void text(StringBuilder s, String name, String value) {
++		if (value != null)
++			line(s, name, escape(value));
++	}
++
++	/* a line is folded after 75 bytes at most; 60 UTF-16 units may be more bytes, which readers accept */
++	private static void line(StringBuilder s, String name, String value) {
++		String line = name + ":" + value;
++		int start = 0;
++		while (line.length() - start > 60) {
++			int end = start + 60;
++			if (Character.isHighSurrogate(line.charAt(end - 1)))
++				end--;
++			s.append(line, start, end).append("\r\n ");
++			start = end;
++		}
++		s.append(line, start, line.length()).append("\r\n");
++	}
++}
+diff --git a/src/api-impl/android/app/PhotoPicker.java b/src/api-impl/android/app/PhotoPicker.java
+index d061641..50a0465 100644
+--- a/src/api-impl/android/app/PhotoPicker.java
++++ b/src/api-impl/android/app/PhotoPicker.java
+@@ -170,12 +170,18 @@ public class PhotoPicker {
+ 		return request;
+ 	}
+ 
+-	/** @hide ATL: the component, if Activity.startActivityForResult() answers the intent with a file dialog; PackageManager then
++	/** @hide ATL: the component, if Activity.startActivityForResult() answers the intent with a dialog; PackageManager then
+ 	 * names the system's own activity for it, since apps ask before they start one (Flutter's file_picker) */
+ 	public static String answeredBy(Intent intent) {
+ 		if (contentRequestForPick(intent) != null || MediaStore.ACTION_PICK_IMAGES.equals(intent.getAction())
+ 		    || (Intent.ACTION_GET_CONTENT.equals(intent.getAction()) && handlesGetContent(intent)))
+ 			return "com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity";
++		if (CameraCapture.handles(intent) && android.hardware.Camera.getNumberOfCameras() > 0)
++			return "com.android.camera2/com.android.camera.CaptureActivity";
++		if (DesktopImport.isEvent(intent))
++			return "com.android.calendar/com.android.calendar.event.EditEventActivity";
++		if (DesktopImport.isContact(intent))
++			return "com.android.contacts/com.android.contacts.activities.ContactEditorActivity";
+ 		if (DocumentsPicker.ACTIONS.contains(intent.getAction()))
+ 			return "com.android.documentsui/com.android.documentsui.picker.PickActivity";
+ 		return null;
+@@ -190,5 +196,6 @@ public class PhotoPicker {
+ 	}
+ 
+ 	private static final java.util.List<String> SYSTEM_PACKAGES = java.util.Arrays.asList(
+-	    "com.android.providers.media.module", "com.android.documentsui", "com.android.settings", "atl");
++	    "com.android.providers.media.module", "com.android.documentsui", "com.android.settings", "com.android.camera2",
++	    "com.android.calendar", "com.android.contacts", "atl");
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index c244ed3..7e494b6 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -360,6 +360,7 @@ srcs = [
+ 	'android/app/ContextImpl.java',
+ 	'android/app/DatePickerDialog.java',
+ 	'android/app/Dialog.java',
++	'android/app/DesktopImport.java',
+ 	'android/app/DocumentsPicker.java',
+ 	'android/app/DownloadManager.java',
+ 	'android/app/DialogFragment.java',
+@@ -392,6 +393,7 @@ srcs = [
+ 	'android/app/PendingIntent.java',
+ 	'android/app/Person.java',
+ 	'android/app/PhotoPicker.java',
++	'android/app/CameraCapture.java',
+ 	'android/app/RingtonePicker.java',
+ 	'android/app/PictureInPictureParams.java',
+ 	'android/app/PictureInPictureUiState.java',

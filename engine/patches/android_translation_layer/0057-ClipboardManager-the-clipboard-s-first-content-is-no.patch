@@ -1,4 +1,4 @@
-From a89109d84f6fa3812da299c63fb3d19dc0c48f8b Mon Sep 17 00:00:00 2001
+From 868f3bb26e0a8467b406ce7ec1c4ec8ebedb69ef Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:54:06 +0000
 Subject: [PATCH] ClipboardManager: the clipboard's first content is no change

@@ -1,4 +1,4 @@
-From 3304883f56ccbb0e0d758c5b86ffc7f199cc5a7d Mon Sep 17 00:00:00 2001
+From 7baa58118260d782fc3d3304767f7bb46747d71c Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 19:07:36 +0000
 Subject: [PATCH] Menu: no hidden setOptionalIconsVisible(), androidx's

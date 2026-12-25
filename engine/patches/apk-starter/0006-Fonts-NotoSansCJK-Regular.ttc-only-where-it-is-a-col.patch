@@ -1,4 +1,4 @@
-From 4e05dafa86962b06ce0447b4763c335d4f7365ba Mon Sep 17 00:00:00 2001
+From 25a5a116667e0dee9270dac2304f96a408a6eb5c Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 12:58:13 +0000
 Subject: [PATCH] Fonts: NotoSansCJK-Regular.ttc only where it is a collection

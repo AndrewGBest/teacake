@@ -1,4 +1,4 @@
-From a067eaf882cd848b583386f3ad1879398903bda9 Mon Sep 17 00:00:00 2001
+From db1912e126c1a012f1b34dafcd3225832a98fa4b Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 04:32:15 +0000
 Subject: [PATCH] Digitalis: a table of symbol versions in the vdso, which
@@ -70,7 +70,7 @@ index 0000000..ad7530b
 +
 +main(sys.argv[1])
 diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
-index 941636b..9e789a5 100644
+index f28e4ed..d0a8828 100644
 --- a/io.github.Jimbambuli.ApkStarter.yml
 +++ b/io.github.Jimbambuli.ApkStarter.yml
 @@ -295,12 +295,15 @@ modules:

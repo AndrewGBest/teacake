@@ -1,4 +1,4 @@
-From 43fbd6c6f6e02f4962b4485c5e9ac146f1d775eb Mon Sep 17 00:00:00 2001
+From 4afd88f40c5b038617760882f370ad57e23bf084 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Fri, 25 Dec 2026 01:13:48 +0000
 Subject: [PATCH] Linux 7.1: an app has no way to the portal that starts
@@ -47,11 +47,11 @@ index 0000000..1aad7c9
 +status = int.from_bytes(answer, "little", signed=True) if len(answer) == 4 else 1
 +sys.exit(status if status >= 0 else 128 - status)
 diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
-index c1110e7..941636b 100644
+index 4a98956..f28e4ed 100644
 --- a/io.github.Jimbambuli.ApkStarter.yml
 +++ b/io.github.Jimbambuli.ApkStarter.yml
 @@ -344,10 +344,31 @@ modules:
-         commit: 28d3e5486465e018d6e6e8ac7e5d5755753dd71b
+         commit: 2427ad4a3c83c96afd5a6ce98540f947cee5093d
          dest: atl-src
  
 +  # The filter of an app's session bus (confine.py). It gives its own messages the last 65536 serial numbers, and closes

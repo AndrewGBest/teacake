@@ -1,4 +1,4 @@
-From c85fcc50a3f83a82aff864c7134ccee9b733f554 Mon Sep 17 00:00:00 2001
+From 3664ccfd1c49f13dbfa50ac1317ca9f8b6792179 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 15:19:04 +0000
 Subject: [PATCH] A sensor on machines without one

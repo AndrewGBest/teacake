@@ -1,4 +1,4 @@
-From a77a7f48f094642770905de6fcbd8b4ba804016c Mon Sep 17 00:00:00 2001
+From 27601e6851fb48fc8f99eb64ceb647a2160a5fce Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 17:27:30 +0000
 Subject: [PATCH] EditText: the release of Enter is not dispatched again to the

@@ -1,4 +1,4 @@
-From 139e169657af7d7369ee5934ec0ec82e5ecb16e2 Mon Sep 17 00:00:00 2001
+From 10b647ad827a7ddc7174cb820272432d3c960e96 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 20:07:11 +0000
 Subject: [PATCH] Add the public constants of Android 16 that were missing; a

@@ -1,4 +1,4 @@
-From 7407d871e4a67c6587cd187b1d68a170629927a7 Mon Sep 17 00:00:00 2001
+From 4336e082af9a1a68786568e49dd3960007667ea2 Mon Sep 17 00:00:00 2001
 From: Teacake <teacake@oncrumpet.com>
 Date: Thu, 24 Dec 2026 05:53:54 +0000
 Subject: [PATCH] Give a SurfaceView's surface the size set with setFixedSize()
