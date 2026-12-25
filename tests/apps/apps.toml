@@ -676,3 +676,33 @@ name = "Etar"
 package = "ws.xsoh.etar"
 kind = "tool"
 steps = ["see Week|Mon", "tap 96 94.4", "tap Event name", "type Tea with Ada", "tap DONE", "gone Description", "tap Tea with Ada", "see Add reminder"]
+
+[[app]]
+name = "GymMane"
+package = "com.gymmane.app"
+kind = "tool"
+steps = ["see Free forever", "tap Next", "gone Free forever"]
+
+[[app]]
+name = "Phocid"
+package = "org.sunsetware.phocid"
+kind = "tool"
+steps = ["see Album artists", "tap Playlists", "tap Folders"]
+
+[[app]]
+name = "Materialious"
+package = "us.materialio.app"
+kind = "media"
+steps = ["see get you set up", "tap Use YouTube directly", "gone Use YouTube directly"]
+
+[[app]]
+name = "Musicore"
+package = "io.github.mlm_games.musicore"
+kind = "media"
+steps = ["see Welcome to Musicore", "see Supports"]
+
+[[app]]
+name = "AndroidMic"
+package = "io.github.teamclouday.AndroidMic"
+kind = "tool"
+steps = ["see AndroidMic", "tap 2.6 9.6", "see Connection mode"]

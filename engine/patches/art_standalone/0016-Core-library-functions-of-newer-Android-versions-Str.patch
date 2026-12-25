@@ -1,0 +1,932 @@
+From aa093398e79a3e092ac6c4af9fc7af4a554f7c07 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 06:30:37 +0000
+Subject: [PATCH] Core library functions of newer Android versions (String,
+ Reference, Atomic*, ServiceLoader, Buffer, ...)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ art/runtime/mirror/reference-inl.h            |  2 +-
+ art/runtime/mirror/string-inl.h               |  4 +-
+ .../src/main/java/java/io/FileReader.java     |  9 +++
+ .../src/main/java/java/io/OutputStream.java   | 29 +++++++
+ .../src/main/java/java/io/PrintWriter.java    |  8 ++
+ .../src/main/java/java/lang/String.java       | 75 +++++++++++++++++++
+ .../src/main/java/java/lang/Thread.java       | 12 +++
+ .../java/java/lang/invoke/MethodHandles.java  | 54 +++++++++++++
+ .../main/java/java/lang/ref/Reference.java    |  5 ++
+ .../ojluni/src/main/java/java/nio/Buffer.java |  3 +
+ .../src/main/java/java/nio/ByteBuffer.java    |  9 +++
+ .../src/main/java/java/nio/CharBuffer.java    | 21 ++++++
+ .../src/main/java/java/nio/DoubleBuffer.java  | 21 ++++++
+ .../src/main/java/java/nio/FloatBuffer.java   | 21 ++++++
+ .../src/main/java/java/nio/IntBuffer.java     | 21 ++++++
+ .../src/main/java/java/nio/LongBuffer.java    | 21 ++++++
+ .../src/main/java/java/nio/ShortBuffer.java   | 21 ++++++
+ .../java/java/text/DecimalFormatSymbols.java  |  5 ++
+ .../src/main/java/java/time/LocalDate.java    |  7 ++
+ .../src/main/java/java/util/Arrays.java       | 49 ++++++++++++
+ .../main/java/java/util/ServiceLoader.java    | 32 ++++++++
+ .../util/concurrent/atomic/AtomicBoolean.java | 25 +++++++
+ .../util/concurrent/atomic/AtomicInteger.java | 25 +++++++
+ .../util/concurrent/atomic/AtomicLong.java    | 25 +++++++
+ .../concurrent/atomic/AtomicReference.java    | 25 +++++++
+ .../main/java/java/util/regex/Matcher.java    | 41 ++++++++++
+ .../src/main/java/java/util/zip/Deflater.java | 21 ++++++
+ .../src/main/java/java/util/zip/Inflater.java | 17 +++++
+ .../main/java/javax/net/ssl/SSLEngine.java    |  9 +++
+ 29 files changed, 614 insertions(+), 3 deletions(-)
+
+diff --git a/art/runtime/mirror/reference-inl.h b/art/runtime/mirror/reference-inl.h
+index f8de6e6d..ed3af017 100644
+--- a/art/runtime/mirror/reference-inl.h
++++ b/art/runtime/mirror/reference-inl.h
+@@ -26,7 +26,7 @@ namespace art {
+ namespace mirror {
+ 
+ inline uint32_t Reference::ClassSize(PointerSize pointer_size) {
+-  uint32_t vtable_entries = Object::kVTableLength + 4;
++  uint32_t vtable_entries = Object::kVTableLength + 5;
+   return Class::ComputeClassSize(false, vtable_entries, 2, 0, 0, 0, 0, pointer_size);
+ }
+ 
+diff --git a/art/runtime/mirror/string-inl.h b/art/runtime/mirror/string-inl.h
+index 11604a19..b5ad5e03 100644
+--- a/art/runtime/mirror/string-inl.h
++++ b/art/runtime/mirror/string-inl.h
+@@ -35,9 +35,9 @@ inline uint32_t String::ClassSize(PointerSize pointer_size) {
+   //   lambda$codePoints$1$CharSequence
+   // which were virtual functions in standalone desugar, becomes
+   // direct functions with D8 desugaring.
+-  uint32_t vtable_entries = Object::kVTableLength + 54;
++  uint32_t vtable_entries = Object::kVTableLength + 62;
+ #else
+-  uint32_t vtable_entries = Object::kVTableLength + 54;
++  uint32_t vtable_entries = Object::kVTableLength + 62;
+ #endif
+   return Class::ComputeClassSize(true, vtable_entries, 0, 0, 0, 1, 2, pointer_size);
+ }
+diff --git a/libcore/ojluni/src/main/java/java/io/FileReader.java b/libcore/ojluni/src/main/java/java/io/FileReader.java
+index acc3a19c..3a8f7d22 100644
+--- a/libcore/ojluni/src/main/java/java/io/FileReader.java
++++ b/libcore/ojluni/src/main/java/java/io/FileReader.java
+@@ -82,4 +82,13 @@ public class FileReader extends InputStreamReader {
+         super(new FileInputStream(fd));
+     }
+ 
++
++    // Android-added: from Android 16.
++    public FileReader(String fileName, java.nio.charset.Charset charset) throws IOException {
++        super(new FileInputStream(fileName), charset);
++    }
++
++    public FileReader(File file, java.nio.charset.Charset charset) throws IOException {
++        super(new FileInputStream(file), charset);
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/io/OutputStream.java b/libcore/ojluni/src/main/java/java/io/OutputStream.java
+index c6dd7de0..4eb7c5b5 100644
+--- a/libcore/ojluni/src/main/java/java/io/OutputStream.java
++++ b/libcore/ojluni/src/main/java/java/io/OutputStream.java
+@@ -151,4 +151,33 @@ public abstract class OutputStream implements Closeable, Flushable {
+     public void close() throws IOException {
+     }
+ 
++
++    // Android-added: from Android 16.
++    public static OutputStream nullOutputStream() {
++        return new OutputStream() {
++            private volatile boolean closed;
++
++            private void ensureOpen() throws IOException {
++                if (closed) {
++                    throw new IOException("Stream closed");
++                }
++            }
++
++            @Override
++            public void write(int b) throws IOException {
++                ensureOpen();
++            }
++
++            @Override
++            public void write(byte[] b, int off, int len) throws IOException {
++                java.util.Objects.checkFromIndexSize(off, len, b.length);
++                ensureOpen();
++            }
++
++            @Override
++            public void close() {
++                closed = true;
++            }
++        };
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/io/PrintWriter.java b/libcore/ojluni/src/main/java/java/io/PrintWriter.java
+index 9287a197..9178b6d8 100644
+--- a/libcore/ojluni/src/main/java/java/io/PrintWriter.java
++++ b/libcore/ojluni/src/main/java/java/io/PrintWriter.java
+@@ -1063,4 +1063,12 @@ public class PrintWriter extends Writer {
+         write(c);
+         return this;
+     }
++
++    // Android-added: from Android 16.
++    public PrintWriter(OutputStream out, boolean autoFlush, Charset charset) {
++        this(new BufferedWriter(new OutputStreamWriter(out, charset)), autoFlush);
++        if (out instanceof java.io.PrintStream) {
++            psOut = (PrintStream) out;
++        }
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/lang/String.java b/libcore/ojluni/src/main/java/java/lang/String.java
+index eb247122..889ff684 100644
+--- a/libcore/ojluni/src/main/java/java/lang/String.java
++++ b/libcore/ojluni/src/main/java/java/lang/String.java
+@@ -2999,4 +2999,79 @@ public final class String
+      */
+     @FastNative
+     public native String intern();
++
++    // Android-added: from Android 16.
++    public boolean isBlank() {
++        return firstNonWhitespace() == length();
++    }
++
++    public String strip() {
++        return stripLeading().stripTrailing();
++    }
++
++    public String stripLeading() {
++        return substring(firstNonWhitespace());
++    }
++
++    public String stripTrailing() {
++        int end = length();
++        while (end > 0) {
++            int c = codePointBefore(end);
++            if (!Character.isWhitespace(c)) {
++                break;
++            }
++            end -= Character.charCount(c);
++        }
++        return substring(0, end);
++    }
++
++    private int firstNonWhitespace() {
++        int start = 0;
++        while (start < length()) {
++            int c = codePointAt(start);
++            if (!Character.isWhitespace(c)) {
++                break;
++            }
++            start += Character.charCount(c);
++        }
++        return start;
++    }
++
++    public java.util.stream.Stream<String> lines() {
++        ArrayList<String> lines = new ArrayList<>();
++        int start = 0;
++        for (int i = 0; i < length(); i++) {
++            char c = charAt(i);
++            if (c == '\n' || c == '\r') {
++                lines.add(substring(start, i));
++                if (c == '\r' && i + 1 < length() && charAt(i + 1) == '\n') {
++                    i++;
++                }
++                start = i + 1;
++            }
++        }
++        if (start < length()) {
++            lines.add(substring(start));
++        }
++        return lines.stream();
++    }
++
++    public String repeat(int count) {
++        if (count < 0) {
++            throw new IllegalArgumentException("count is negative: " + count);
++        }
++        StringBuilder result = new StringBuilder(Math.multiplyExact(length(), count));
++        for (int i = 0; i < count; i++) {
++            result.append(this);
++        }
++        return result.toString();
++    }
++
++    public String formatted(Object... args) {
++        return new Formatter().format(this, args).toString();
++    }
++
++    public <R> R transform(java.util.function.Function<? super String, ? extends R> f) {
++        return f.apply(this);
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/lang/Thread.java b/libcore/ojluni/src/main/java/java/lang/Thread.java
+index 52cc4666..28a843e1 100644
+--- a/libcore/ojluni/src/main/java/java/lang/Thread.java
++++ b/libcore/ojluni/src/main/java/java/lang/Thread.java
+@@ -2225,4 +2225,16 @@ class Thread implements Runnable {
+     @FastNative
+     private native void interrupt0();
+     private native void setNativeName(String name);
++
++    // Android-added: from Android 16.
++    public static void onSpinWait() {
++        yield();
++    }
++
++    public Thread(ThreadGroup group, Runnable target, String name, long stackSize, boolean inheritThreadLocals) {
++        this(group, target, name, stackSize);
++        if (!inheritThreadLocals) {
++            this.inheritableThreadLocals = null;
++        }
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java b/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java
+index be301d49..2927d852 100644
+--- a/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java
++++ b/libcore/ojluni/src/main/java/java/lang/invoke/MethodHandles.java
+@@ -1530,6 +1530,32 @@ return mh1;
+             return createMethodHandleForConstructor(c);
+         }
+ 
++        // Android-added: from Android 16.
++        public VarHandle findVarHandle(Class<?> recv, String name, Class<?> type) throws NoSuchFieldException, IllegalAccessException {
++            return varHandle(recv, name, type, false);
++        }
++
++        public VarHandle findStaticVarHandle(Class<?> decl, String name, Class<?> type) throws NoSuchFieldException, IllegalAccessException {
++            return varHandle(decl, name, type, true);
++        }
++
++        private VarHandle varHandle(Class<?> refc, String name, Class<?> type, boolean isStatic) throws NoSuchFieldException, IllegalAccessException {
++            Field field = refc.getDeclaredField(name);
++            if (field.getType() != type) {
++                throw new NoSuchFieldException("Field has wrong type: " + field.getType() + " != " + type);
++            }
++            if (Modifier.isStatic(field.getModifiers()) != isStatic) {
++                throw new IllegalAccessException("Field " + field + (isStatic ? " is not static" : " is static"));
++            }
++            checkAccess(refc, field.getDeclaringClass(), field.getModifiers(), field.getName());
++            return FieldVarHandle.create(field);
++        }
++
++        public VarHandle unreflectVarHandle(Field f) throws IllegalAccessException {
++            checkAccess(f.getDeclaringClass(), f.getDeclaringClass(), f.getModifiers(), f.getName());
++            return FieldVarHandle.create(f);
++        }
++
+         /**
+          * Produces a method handle giving read access to a reflected field.
+          * The type of the method handle will have a return type of the field's
+@@ -3001,4 +3027,32 @@ assertEquals("boojum", (String) catTrace.invokeExact("boo", "jum"));
+ 
+         return new Transformers.AlwaysThrow(returnType, exType);
+     }
++
++    // Android-added: from Android 16.
++    public static VarHandle arrayElementVarHandle(Class<?> arrayClass) throws IllegalArgumentException {
++        if (!arrayClass.isArray()) {
++            throw new IllegalArgumentException("not an array type: " + arrayClass);
++        }
++        return ArrayElementVarHandle.create(arrayClass);
++    }
++
++    public static VarHandle byteArrayViewVarHandle(Class<?> viewArrayClass, java.nio.ByteOrder byteOrder) throws IllegalArgumentException {
++        checkViewArray(viewArrayClass);
++        return ByteArrayViewVarHandle.create(viewArrayClass, byteOrder);
++    }
++
++    public static VarHandle byteBufferViewVarHandle(Class<?> viewArrayClass, java.nio.ByteOrder byteOrder) throws IllegalArgumentException {
++        checkViewArray(viewArrayClass);
++        return ByteBufferViewVarHandle.create(viewArrayClass, byteOrder);
++    }
++
++    private static void checkViewArray(Class<?> c) {
++        if (!c.isArray()) {
++            throw new IllegalArgumentException("not an array type: " + c);
++        }
++        Class<?> element = c.getComponentType();
++        if (!element.isPrimitive() || element == boolean.class || element == byte.class) {
++            throw new UnsupportedOperationException("Component type not supported: " + element);
++        }
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/lang/ref/Reference.java b/libcore/ojluni/src/main/java/java/lang/ref/Reference.java
+index 9ceaa2e5..09c9374b 100644
+--- a/libcore/ojluni/src/main/java/java/lang/ref/Reference.java
++++ b/libcore/ojluni/src/main/java/java/lang/ref/Reference.java
+@@ -191,4 +191,9 @@ public abstract class Reference<T> {
+             }
+         };
+     }
++
++    // Android-added: from Android 16.
++    public final boolean refersTo(T obj) {
++        return getReferent() == obj;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/nio/Buffer.java b/libcore/ojluni/src/main/java/java/nio/Buffer.java
+index 1cd588a3..95ba09f7 100644
+--- a/libcore/ojluni/src/main/java/java/nio/Buffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/Buffer.java
+@@ -425,6 +425,9 @@ public abstract class Buffer {
+      */
+     public abstract Buffer slice();
+ 
++    // Android-added: from Android 16.
++    public abstract Buffer slice(int index, int length);
++
+     /**
+      * Tells whether or not this buffer is backed by an accessible
+      * array.
+diff --git a/libcore/ojluni/src/main/java/java/nio/ByteBuffer.java b/libcore/ojluni/src/main/java/java/nio/ByteBuffer.java
+index fff09481..289eb846 100644
+--- a/libcore/ojluni/src/main/java/java/nio/ByteBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/ByteBuffer.java
+@@ -1703,4 +1703,13 @@ public abstract class ByteBuffer
+         return this;
+     }}
+     // END Android-added: covariant overloads of *Buffer methods that return this.
++
++    // Android-added: from Android 16.
++    public ByteBuffer slice(int index, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        ByteBuffer copy = duplicate();
++        copy.position(index);
++        copy.limit(index + length);
++        return copy.slice();
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/nio/CharBuffer.java b/libcore/ojluni/src/main/java/java/nio/CharBuffer.java
+index 301f28e3..ed6f2b9d 100644
+--- a/libcore/ojluni/src/main/java/java/nio/CharBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/CharBuffer.java
+@@ -1115,4 +1115,25 @@ public abstract class CharBuffer
+         return this;
+     }}
+     // END Android-added: covariant overloads of *Buffer methods that return this.
++
++    // Android-added: from Android 16.
++    public CharBuffer slice(int index, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        CharBuffer copy = duplicate();
++        copy.position(index);
++        copy.limit(index + length);
++        return copy.slice();
++    }
++
++    public CharBuffer put(int index, CharBuffer src, int offset, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        java.util.Objects.checkFromIndexSize(offset, length, src.limit());
++        if (isReadOnly()) {
++            throw new ReadOnlyBufferException();
++        }
++        CharBuffer target = duplicate();
++        target.position(index);
++        target.put(src.slice(offset, length));
++        return this;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/nio/DoubleBuffer.java b/libcore/ojluni/src/main/java/java/nio/DoubleBuffer.java
+index 1f19ebbc..d5fa262b 100644
+--- a/libcore/ojluni/src/main/java/java/nio/DoubleBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/DoubleBuffer.java
+@@ -773,4 +773,25 @@ public abstract class DoubleBuffer
+         return this;
+     }}
+     // END Android-added: covariant overloads of *Buffer methods that return this.
++
++    // Android-added: from Android 16.
++    public DoubleBuffer slice(int index, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        DoubleBuffer copy = duplicate();
++        copy.position(index);
++        copy.limit(index + length);
++        return copy.slice();
++    }
++
++    public DoubleBuffer put(int index, DoubleBuffer src, int offset, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        java.util.Objects.checkFromIndexSize(offset, length, src.limit());
++        if (isReadOnly()) {
++            throw new ReadOnlyBufferException();
++        }
++        DoubleBuffer target = duplicate();
++        target.position(index);
++        target.put(src.slice(offset, length));
++        return this;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/nio/FloatBuffer.java b/libcore/ojluni/src/main/java/java/nio/FloatBuffer.java
+index 397970a8..a41995cc 100644
+--- a/libcore/ojluni/src/main/java/java/nio/FloatBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/FloatBuffer.java
+@@ -766,4 +766,25 @@ public abstract class FloatBuffer
+         return this;
+     }}
+     // END Android-added: covariant overloads of *Buffer methods that return this.
++
++    // Android-added: from Android 16.
++    public FloatBuffer slice(int index, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        FloatBuffer copy = duplicate();
++        copy.position(index);
++        copy.limit(index + length);
++        return copy.slice();
++    }
++
++    public FloatBuffer put(int index, FloatBuffer src, int offset, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        java.util.Objects.checkFromIndexSize(offset, length, src.limit());
++        if (isReadOnly()) {
++            throw new ReadOnlyBufferException();
++        }
++        FloatBuffer target = duplicate();
++        target.position(index);
++        target.put(src.slice(offset, length));
++        return this;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/nio/IntBuffer.java b/libcore/ojluni/src/main/java/java/nio/IntBuffer.java
+index fe9fc63c..12608263 100644
+--- a/libcore/ojluni/src/main/java/java/nio/IntBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/IntBuffer.java
+@@ -771,4 +771,25 @@ public abstract class IntBuffer
+         return this;
+     }}
+     // END Android-added: covariant overloads of *Buffer methods that return this.
++
++    // Android-added: from Android 16.
++    public IntBuffer slice(int index, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        IntBuffer copy = duplicate();
++        copy.position(index);
++        copy.limit(index + length);
++        return copy.slice();
++    }
++
++    public IntBuffer put(int index, IntBuffer src, int offset, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        java.util.Objects.checkFromIndexSize(offset, length, src.limit());
++        if (isReadOnly()) {
++            throw new ReadOnlyBufferException();
++        }
++        IntBuffer target = duplicate();
++        target.position(index);
++        target.put(src.slice(offset, length));
++        return this;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/nio/LongBuffer.java b/libcore/ojluni/src/main/java/java/nio/LongBuffer.java
+index 994d7dfc..c5643e50 100644
+--- a/libcore/ojluni/src/main/java/java/nio/LongBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/LongBuffer.java
+@@ -769,4 +769,25 @@ public abstract class LongBuffer
+         return this;
+     }}
+     // END Android-added: covariant overloads of *Buffer methods that return this.
++
++    // Android-added: from Android 16.
++    public LongBuffer slice(int index, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        LongBuffer copy = duplicate();
++        copy.position(index);
++        copy.limit(index + length);
++        return copy.slice();
++    }
++
++    public LongBuffer put(int index, LongBuffer src, int offset, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        java.util.Objects.checkFromIndexSize(offset, length, src.limit());
++        if (isReadOnly()) {
++            throw new ReadOnlyBufferException();
++        }
++        LongBuffer target = duplicate();
++        target.position(index);
++        target.put(src.slice(offset, length));
++        return this;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/nio/ShortBuffer.java b/libcore/ojluni/src/main/java/java/nio/ShortBuffer.java
+index 9f8cd673..f6a965b9 100644
+--- a/libcore/ojluni/src/main/java/java/nio/ShortBuffer.java
++++ b/libcore/ojluni/src/main/java/java/nio/ShortBuffer.java
+@@ -770,4 +770,25 @@ public abstract class ShortBuffer
+         return this;
+     }}
+     // END Android-added: covariant overloads of *Buffer methods that return this.
++
++    // Android-added: from Android 16.
++    public ShortBuffer slice(int index, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        ShortBuffer copy = duplicate();
++        copy.position(index);
++        copy.limit(index + length);
++        return copy.slice();
++    }
++
++    public ShortBuffer put(int index, ShortBuffer src, int offset, int length) {
++        java.util.Objects.checkFromIndexSize(index, length, limit());
++        java.util.Objects.checkFromIndexSize(offset, length, src.limit());
++        if (isReadOnly()) {
++            throw new ReadOnlyBufferException();
++        }
++        ShortBuffer target = duplicate();
++        target.position(index);
++        target.put(src.slice(offset, length));
++        return this;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/text/DecimalFormatSymbols.java b/libcore/ojluni/src/main/java/java/text/DecimalFormatSymbols.java
+index 9e827383..9b845790 100644
+--- a/libcore/ojluni/src/main/java/java/text/DecimalFormatSymbols.java
++++ b/libcore/ojluni/src/main/java/java/text/DecimalFormatSymbols.java
+@@ -1112,4 +1112,9 @@ public class DecimalFormatSymbols implements Cloneable, Serializable {
+     private static final ConcurrentHashMap<Locale, Object[]> cachedLocaleData = new ConcurrentHashMap<Locale, Object[]>(3);
+ 
+     private transient android.icu.text.DecimalFormatSymbols cachedIcuDFS = null;
++
++    // Android-added: from Android 16.
++    public char getMonetaryGroupingSeparator() {
++        return groupingSeparator;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/time/LocalDate.java b/libcore/ojluni/src/main/java/java/time/LocalDate.java
+index b0e70070..28996483 100644
+--- a/libcore/ojluni/src/main/java/java/time/LocalDate.java
++++ b/libcore/ojluni/src/main/java/java/time/LocalDate.java
+@@ -2076,4 +2076,11 @@ public final class LocalDate
+         return LocalDate.of(year, month, dayOfMonth);
+     }
+ 
++
++    // Android-added: from Android 16.
++    public static LocalDate ofInstant(Instant instant, ZoneId zone) {
++        Objects.requireNonNull(instant, "instant");
++        Objects.requireNonNull(zone, "zone");
++        return instant.atZone(zone).toLocalDate();
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/Arrays.java b/libcore/ojluni/src/main/java/java/util/Arrays.java
+index 72c5f93b..5fb73af8 100644
+--- a/libcore/ojluni/src/main/java/java/util/Arrays.java
++++ b/libcore/ojluni/src/main/java/java/util/Arrays.java
+@@ -5052,4 +5052,53 @@ public class Arrays {
+     public static DoubleStream stream(double[] array, int startInclusive, int endExclusive) {
+         return StreamSupport.doubleStream(spliterator(array, startInclusive, endExclusive), false);
+     }
++
++    // Android-added: from Android 16.
++    public static boolean equals(byte[] a, int aFromIndex, int aToIndex, byte[] b, int bFromIndex, int bToIndex) {
++        rangeCheck(a.length, aFromIndex, aToIndex);
++        rangeCheck(b.length, bFromIndex, bToIndex);
++        return equals(copyOfRange(a, aFromIndex, aToIndex), copyOfRange(b, bFromIndex, bToIndex));
++    }
++
++    public static boolean equals(short[] a, int aFromIndex, int aToIndex, short[] b, int bFromIndex, int bToIndex) {
++        rangeCheck(a.length, aFromIndex, aToIndex);
++        rangeCheck(b.length, bFromIndex, bToIndex);
++        return equals(copyOfRange(a, aFromIndex, aToIndex), copyOfRange(b, bFromIndex, bToIndex));
++    }
++
++    public static boolean equals(int[] a, int aFromIndex, int aToIndex, int[] b, int bFromIndex, int bToIndex) {
++        rangeCheck(a.length, aFromIndex, aToIndex);
++        rangeCheck(b.length, bFromIndex, bToIndex);
++        return equals(copyOfRange(a, aFromIndex, aToIndex), copyOfRange(b, bFromIndex, bToIndex));
++    }
++
++    public static boolean equals(long[] a, int aFromIndex, int aToIndex, long[] b, int bFromIndex, int bToIndex) {
++        rangeCheck(a.length, aFromIndex, aToIndex);
++        rangeCheck(b.length, bFromIndex, bToIndex);
++        return equals(copyOfRange(a, aFromIndex, aToIndex), copyOfRange(b, bFromIndex, bToIndex));
++    }
++
++    public static boolean equals(char[] a, int aFromIndex, int aToIndex, char[] b, int bFromIndex, int bToIndex) {
++        rangeCheck(a.length, aFromIndex, aToIndex);
++        rangeCheck(b.length, bFromIndex, bToIndex);
++        return equals(copyOfRange(a, aFromIndex, aToIndex), copyOfRange(b, bFromIndex, bToIndex));
++    }
++
++    public static boolean equals(float[] a, int aFromIndex, int aToIndex, float[] b, int bFromIndex, int bToIndex) {
++        rangeCheck(a.length, aFromIndex, aToIndex);
++        rangeCheck(b.length, bFromIndex, bToIndex);
++        return equals(copyOfRange(a, aFromIndex, aToIndex), copyOfRange(b, bFromIndex, bToIndex));
++    }
++
++    public static boolean equals(double[] a, int aFromIndex, int aToIndex, double[] b, int bFromIndex, int bToIndex) {
++        rangeCheck(a.length, aFromIndex, aToIndex);
++        rangeCheck(b.length, bFromIndex, bToIndex);
++        return equals(copyOfRange(a, aFromIndex, aToIndex), copyOfRange(b, bFromIndex, bToIndex));
++    }
++
++    public static boolean equals(boolean[] a, int aFromIndex, int aToIndex, boolean[] b, int bFromIndex, int bToIndex) {
++        rangeCheck(a.length, aFromIndex, aToIndex);
++        rangeCheck(b.length, bFromIndex, bToIndex);
++        return equals(copyOfRange(a, aFromIndex, aToIndex), copyOfRange(b, bFromIndex, bToIndex));
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/ServiceLoader.java b/libcore/ojluni/src/main/java/java/util/ServiceLoader.java
+index 44582e7f..7c45990d 100644
+--- a/libcore/ojluni/src/main/java/java/util/ServiceLoader.java
++++ b/libcore/ojluni/src/main/java/java/util/ServiceLoader.java
+@@ -619,4 +619,36 @@ public final class ServiceLoader<S>
+         return "java.util.ServiceLoader[" + service.getName() + "]";
+     }
+ 
++
++    // Android-added: from Android 16.
++    public interface Provider<S> extends java.util.function.Supplier<S> {
++        Class<? extends S> type();
++
++        @Override
++        S get();
++    }
++
++    public java.util.stream.Stream<Provider<S>> stream() {
++        List<Provider<S>> providers = new ArrayList<>();
++        for (S provider : this) {
++            providers.add(new Provider<S>() {
++                @Override
++                @SuppressWarnings("unchecked")
++                public Class<? extends S> type() {
++                    return (Class<? extends S>) provider.getClass();
++                }
++
++                @Override
++                public S get() {
++                    return provider;
++                }
++            });
++        }
++        return providers.stream();
++    }
++
++    public java.util.Optional<S> findFirst() {
++        Iterator<S> iterator = iterator();
++        return iterator.hasNext() ? java.util.Optional.of(iterator.next()) : java.util.Optional.empty();
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicBoolean.java b/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicBoolean.java
+index b2a23903..3f2351c2 100644
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicBoolean.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicBoolean.java
+@@ -161,4 +161,29 @@ public class AtomicBoolean implements java.io.Serializable {
+         return Boolean.toString(get());
+     }
+ 
++
++    // Android-added: from Android 16.
++    public final boolean getPlain() {
++        return get();
++    }
++
++    public final void setPlain(boolean newValue) {
++        set(newValue);
++    }
++
++    public final boolean getOpaque() {
++        return get();
++    }
++
++    public final void setOpaque(boolean newValue) {
++        set(newValue);
++    }
++
++    public final boolean getAcquire() {
++        return get();
++    }
++
++    public final void setRelease(boolean newValue) {
++        lazySet(newValue);
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicInteger.java b/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicInteger.java
+index 19b34181..b446f22d 100644
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicInteger.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicInteger.java
+@@ -335,4 +335,29 @@ public class AtomicInteger extends Number implements java.io.Serializable {
+         return (double)get();
+     }
+ 
++
++    // Android-added: from Android 16.
++    public final int getPlain() {
++        return get();
++    }
++
++    public final void setPlain(int newValue) {
++        set(newValue);
++    }
++
++    public final int getOpaque() {
++        return get();
++    }
++
++    public final void setOpaque(int newValue) {
++        set(newValue);
++    }
++
++    public final int getAcquire() {
++        return get();
++    }
++
++    public final void setRelease(int newValue) {
++        lazySet(newValue);
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicLong.java b/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicLong.java
+index b919f1e3..b083e5bf 100644
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicLong.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicLong.java
+@@ -351,4 +351,29 @@ public class AtomicLong extends Number implements java.io.Serializable {
+         return (double)get();
+     }
+ 
++
++    // Android-added: from Android 16.
++    public final long getPlain() {
++        return get();
++    }
++
++    public final void setPlain(long newValue) {
++        set(newValue);
++    }
++
++    public final long getOpaque() {
++        return get();
++    }
++
++    public final void setOpaque(long newValue) {
++        set(newValue);
++    }
++
++    public final long getAcquire() {
++        return get();
++    }
++
++    public final void setRelease(long newValue) {
++        lazySet(newValue);
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicReference.java b/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicReference.java
+index dbc66858..03c9f004 100644
+--- a/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicReference.java
++++ b/libcore/ojluni/src/main/java/java/util/concurrent/atomic/AtomicReference.java
+@@ -239,4 +239,29 @@ public class AtomicReference<V> implements java.io.Serializable {
+         return String.valueOf(get());
+     }
+ 
++
++    // Android-added: from Android 16.
++    public final V getPlain() {
++        return get();
++    }
++
++    public final void setPlain(V newValue) {
++        set(newValue);
++    }
++
++    public final V getOpaque() {
++        return get();
++    }
++
++    public final void setOpaque(V newValue) {
++        set(newValue);
++    }
++
++    public final V getAcquire() {
++        return get();
++    }
++
++    public final void setRelease(V newValue) {
++        lazySet(newValue);
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/regex/Matcher.java b/libcore/ojluni/src/main/java/java/util/regex/Matcher.java
+index 382bbfd6..d3828e99 100644
+--- a/libcore/ojluni/src/main/java/java/util/regex/Matcher.java
++++ b/libcore/ojluni/src/main/java/java/util/regex/Matcher.java
+@@ -1259,4 +1259,45 @@ public final class Matcher implements MatchResult {
+             return (offsets.length / 2) - 1;
+         }
+     }
++
++    // Android-added: from Android 16.
++    public Matcher appendReplacement(StringBuilder sb, String replacement) {
++        StringBuffer buffer = new StringBuffer();
++        appendReplacement(buffer, replacement);
++        sb.append(buffer);
++        return this;
++    }
++
++    public StringBuilder appendTail(StringBuilder sb) {
++        return sb.append(appendTail(new StringBuffer()));
++    }
++
++    public String replaceAll(java.util.function.Function<MatchResult, String> replacer) {
++        java.util.Objects.requireNonNull(replacer);
++        reset();
++        StringBuffer buffer = new StringBuffer(input.length());
++        while (find()) {
++            appendReplacement(buffer, replacer.apply(this));
++        }
++        return appendTail(buffer).toString();
++    }
++
++    public String replaceFirst(java.util.function.Function<MatchResult, String> replacer) {
++        java.util.Objects.requireNonNull(replacer);
++        reset();
++        StringBuffer buffer = new StringBuffer(input.length());
++        if (find()) {
++            appendReplacement(buffer, replacer.apply(this));
++        }
++        return appendTail(buffer).toString();
++    }
++
++    public java.util.stream.Stream<MatchResult> results() {
++        reset();
++        java.util.ArrayList<MatchResult> results = new java.util.ArrayList<>();
++        while (find()) {
++            results.add(toMatchResult());
++        }
++        return results.stream();
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/zip/Deflater.java b/libcore/ojluni/src/main/java/java/util/zip/Deflater.java
+index ca9fc146..a57ad284 100644
+--- a/libcore/ojluni/src/main/java/java/util/zip/Deflater.java
++++ b/libcore/ojluni/src/main/java/java/util/zip/Deflater.java
+@@ -576,4 +576,25 @@ class Deflater {
+     private native static int getAdler(long addr);
+     private native static void reset(long addr);
+     private native static void end(long addr);
++
++    // Android-added: from Android 16.
++    public void setInput(java.nio.ByteBuffer input) {
++        byte[] b = new byte[input.remaining()];
++        input.get(b);
++        setInput(b);
++    }
++
++    public int deflate(java.nio.ByteBuffer output) {
++        return deflate(output, NO_FLUSH);
++    }
++
++    public int deflate(java.nio.ByteBuffer output, int flush) {
++        if (output.isReadOnly()) {
++            throw new java.nio.ReadOnlyBufferException();
++        }
++        byte[] b = new byte[output.remaining()];
++        int n = deflate(b, 0, b.length, flush);
++        output.put(b, 0, n);
++        return n;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/java/util/zip/Inflater.java b/libcore/ojluni/src/main/java/java/util/zip/Inflater.java
+index 245d0d96..e2968940 100644
+--- a/libcore/ojluni/src/main/java/java/util/zip/Inflater.java
++++ b/libcore/ojluni/src/main/java/java/util/zip/Inflater.java
+@@ -416,4 +416,21 @@ class Inflater {
+     private native static int getAdler(long addr);
+     private native static void reset(long addr);
+     private native static void end(long addr);
++
++    // Android-added: from Android 16.
++    public void setInput(java.nio.ByteBuffer input) {
++        byte[] b = new byte[input.remaining()];
++        input.get(b);
++        setInput(b);
++    }
++
++    public int inflate(java.nio.ByteBuffer output) throws DataFormatException {
++        if (output.isReadOnly()) {
++            throw new java.nio.ReadOnlyBufferException();
++        }
++        byte[] b = new byte[output.remaining()];
++        int n = inflate(b);
++        output.put(b, 0, n);
++        return n;
++    }
+ }
+diff --git a/libcore/ojluni/src/main/java/javax/net/ssl/SSLEngine.java b/libcore/ojluni/src/main/java/javax/net/ssl/SSLEngine.java
+index b6d1e51f..05fe3a71 100644
+--- a/libcore/ojluni/src/main/java/javax/net/ssl/SSLEngine.java
++++ b/libcore/ojluni/src/main/java/javax/net/ssl/SSLEngine.java
+@@ -1905,4 +1905,13 @@ public abstract class SSLEngine {
+         }
+     }
+ 
++
++    // Android-added: from Android 16.
++    public String getApplicationProtocol() {
++        throw new UnsupportedOperationException();
++    }
++
++    public String getHandshakeApplicationProtocol() {
++        throw new UnsupportedOperationException();
++    }
+ }
