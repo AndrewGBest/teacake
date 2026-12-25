@@ -137,8 +137,11 @@ area of its own that the Linux kernel guards (Landlock and seccomp):
 - It cannot start programs outside of its area. The desktop offers that to
   Flatpak apps; APK Starter keeps it from the Android apps by looking at every
   connection that they make (from Linux 7.1 on, the kernel does that itself).
-- For the webcam and the location the desktop asks you first, for the
-  microphone the app's window does, when the app wants to record.
+- It cannot record sound until you allow it. An app that wants the microphone
+  asks, and APK Starter shows the question, as for your files. Apps reach the
+  desktop's sound server only through APK Starter, which refuses to record
+  without your yes. What other programs play, and their names, stay hidden.
+- For the webcam and the location the desktop asks you first.
 
 What this does not do yet:
 
@@ -146,8 +149,7 @@ What this does not do yet:
   granted when the manifest names them. You can switch them off for each app in
   APK Starter's window.
 - On X11, any program can watch the keyboard. Wayland does not have this fault.
-- The question for the microphone does not stop an app that is made to break
-  out: it can reach the desktop's sound server directly.
+- An app that may use the microphone can also record what other programs play.
 
 Droidloom runs a real Android system with Android's own rules for apps.
 

@@ -12,6 +12,7 @@ Steps:
     tap X Y         clicks at a place, in percent of the window
     hold X Y        presses there for a second
     drag X Y X Y    drags from the first place to the second
+    last TEXT       like tap, where the text is more than once: the last one
     try TEXT        like tap, but goes on when the text does not come
     type TEXT       types with the keyboard
     key KEY         presses a key, by its X name
@@ -185,11 +186,12 @@ def plain(text):
     return re.sub(r"[^\w]", "", text).lower()
 
 
-def find(text, readings):
-    """Where the text is, forgiving small reading mistakes."""
+def find(text, readings, last=False):
+    """Where the text is, the first time or the last, forgiving small reading mistakes."""
     for choice, found in itertools.product(text.split("|"), readings):
         wanted = [plain(word) for word in choice.split() if plain(word)]
-        for i in range(len(found) - len(wanted) + 1):
+        places = range(len(found) - len(wanted) + 1)
+        for i in reversed(places) if last else places:
             part = found[i : i + len(wanted)]
             if all(
                 difflib.SequenceMatcher(None, want, plain(have)).ratio() >= (0.8 if len(want) > 3 else 1)
@@ -220,10 +222,10 @@ class Screen:
     def click(self, x, y):
         run("xdotool", "mousemove", str(x), str(y), "sleep", "0.1", "click", "1")
 
-    def wait_for(self, text, patience, there=True):
+    def wait_for(self, text, patience, there=True, last=False):
         end = time.monotonic() + patience
         while True:
-            place = find(text, words(picture(self.scratch / "screen.png")))
+            place = find(text, words(picture(self.scratch / "screen.png")), last)
             if bool(place) == there:
                 return place
             if time.monotonic() > end:
@@ -251,11 +253,11 @@ class Screen:
         numbers = bool(places) and all(re.fullmatch(r"[\d.]+", place) for place in places)
         if verb == "tap" and numbers:
             self.click(*self.place(*places))
-        elif verb in ("tap", "try"):
-            place = self.wait_for(rest, PATIENCE if verb == "tap" else 6)
+        elif verb in ("tap", "last", "try"):
+            place = self.wait_for(rest, 6 if verb == "try" else PATIENCE, last=verb == "last")
             if place:
                 self.click(*place)
-            elif verb == "tap":
+            elif verb != "try":
                 raise Failed(f"no “{rest}” to tap")
         elif verb == "hold":
             x, y = self.place(*places)

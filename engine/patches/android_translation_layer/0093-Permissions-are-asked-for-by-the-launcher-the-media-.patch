@@ -1,0 +1,857 @@
+From d6b3ab93e6272b86264923fd6005fd2e1763be54 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 12:21:53 +0000
+Subject: [PATCH] Permissions are asked for by the launcher, the media scanner
+ answers, MediaMetadataRetriever reads content URIs, the manifest's theme
+ comes before the app's own
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../graphics/android_graphics_BitmapFactory.c |  16 ++-
+ src/api-impl/android/app/Activity.java        |  16 +--
+ .../android/atl/ATLMediaContentProvider.java  |  36 +++++
+ src/api-impl/android/atl/AskedPermission.java | 123 ++++++++++++++++++
+ src/api-impl/android/atl/FilesPermission.java |  98 --------------
+ .../android/atl/MicrophonePermission.java     | 112 ----------------
+ .../android/content/pm/PackageInstaller.java  |   6 +-
+ .../android/content/pm/PackageManager.java    |   6 +-
+ src/api-impl/android/media/AudioRecord.java   |  11 +-
+ .../android/media/MediaMetadataRetriever.java |  64 ++++++++-
+ .../android/media/MediaScannerConnection.java |  17 ++-
+ src/api-impl/android/os/Environment.java      |   2 +-
+ src/api-impl/android/provider/MediaStore.java |   8 ++
+ .../security/keystore/AndroidKeyStore.java    |   9 +-
+ src/api-impl/android/view/View.java           |   2 +-
+ src/api-impl/android/view/Window.java         |   5 +-
+ src/api-impl/meson.build                      |   3 +-
+ 17 files changed, 278 insertions(+), 256 deletions(-)
+ create mode 100644 src/api-impl/android/atl/AskedPermission.java
+ delete mode 100644 src/api-impl/android/atl/FilesPermission.java
+ delete mode 100644 src/api-impl/android/atl/MicrophonePermission.java
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c b/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
+index 9f461cf..3dc034f 100644
+--- a/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
++++ b/src/api-impl-jni/graphics/android_graphics_BitmapFactory.c
+@@ -183,8 +183,9 @@ static GdkTexture *gray_to_alpha(GdkTexture *gray, int factor)
+ 
+ /* gdk-pixbuf's image loader (glycin) starts a process for each image, in a Flatpak through
+  * org.freedesktop.portal.Flatpak. APK Starter keeps that portal from an app, since it starts processes outside of what the
+- * app may do; there the loaders run with the rights of the app, like Android's decoders. This stands before the
+- * library's function, for all that decodes images here. GlySandboxSelector: 3 is GLY_SANDBOX_SELECTOR_NOT_SANDBOXED. */
++ * app may do; there the loaders run with the rights of the app, like Android's decoders. These two stand before the
++ * library's functions, for all that decodes images here: gdk-pixbuf chooses a sandbox for some images only.
++ * GlySandboxSelector: 3 is GLY_SANDBOX_SELECTOR_NOT_SANDBOXED. */
+ __attribute__((visibility("default"))) void gly_loader_set_sandbox_selector(void *loader, int selector)
+ {
+ 	static void (*original)(void *, int) = NULL;
+@@ -194,6 +195,17 @@ __attribute__((visibility("default"))) void gly_loader_set_sandbox_selector(void
+ 		original(loader, getenv("APK_STARTER_RELAY") ? 3 : selector);
+ }
+ 
++__attribute__((visibility("default"))) void *gly_loader_new(GFile *file)
++{
++	static void *(*original)(GFile *) = NULL;
++	if (!original)
++		original = dlsym(RTLD_NEXT, "gly_loader_new");
++	void *loader = original ? original(file) : NULL;
++	if (loader && getenv("APK_STARTER_RELAY"))
++		gly_loader_set_sandbox_selector(loader, 3);
++	return loader;
++}
++
+ /* Most images in today's apps are WebP. Decoded in process like PNG and JPEG, and to the sampled size at once.
+  * NULL for anything else, also for an animation. */
+ static GdkTexture *decode_webp(GBytes *bytes, int sample)
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index b6e850d..653ae55 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -3050,7 +3050,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		if (requestCode < 0)
+ 			throw new IllegalArgumentException("requestCode should be >= 0");
+ 		// Like AOSP, the answer always arrives later on the main thread, here with the current grant state of each
+-		// permission. ATL asks the user for the microphone, its launcher for the files, the desktop for the camera
++		// permission. ATL's launcher asks the user for the microphone and the files, the desktop for the camera
+ 		final String[] requested = permissions.clone();
+ 		final Runnable answer = new Runnable() {
+ 			public void run() {
+@@ -3060,18 +3060,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 				onRequestPermissionsResult(requestCode, requested, results, deviceId);
+ 			}
+ 		};
+-		if (android.atl.FilesPermission.needsQuestion(java.util.Arrays.asList(requested)))
+-			android.atl.FilesPermission.ask(() -> requestOthers(requested, answer));
+-		else
+-			requestOthers(requested, answer);
+-	}
+-
+-	private void requestOthers(String[] requested, Runnable answer) {
+-		if (java.util.Arrays.asList(requested).contains(android.Manifest.permission.RECORD_AUDIO)
+-		    && android.atl.MicrophonePermission.needsQuestion())
+-			new Handler(Looper.getMainLooper()).post(() -> android.atl.MicrophonePermission.ask(this, () -> answerPermissions(requested, answer)));
+-		else
+-			answerPermissions(requested, answer);
++		java.util.List<String> all = java.util.Arrays.asList(requested);
++		android.atl.AskedPermission.MICROPHONE.ask(all, () -> android.atl.AskedPermission.FILES.ask(all, () -> answerPermissions(requested, answer)));
+ 	}
+ 
+ 	private void answerPermissions(String[] requested, final Runnable answer) {
+diff --git a/src/api-impl/android/atl/ATLMediaContentProvider.java b/src/api-impl/android/atl/ATLMediaContentProvider.java
+index 702b9e1..dfd82cf 100644
+--- a/src/api-impl/android/atl/ATLMediaContentProvider.java
++++ b/src/api-impl/android/atl/ATLMediaContentProvider.java
+@@ -1242,6 +1242,39 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 	private static native void native_update_links();
+ 	private static native String native_system_dir();
+ 
++	/* ModernMediaScanner.scanFile(): the file's item, in the collection of its type; null if it has none, as a hidden one */
++	private Uri scanFile(File file) {
++		SQLiteDatabase db = getDatabase();
++		scan(db);
++		String path = file.getPath();
++		try { // the paths of the index are those that the app sees: /sdcard is a link to them
++			String external = Environment.getExternalStorageDirectory().getPath();
++			String root = new File(external).getCanonicalPath() + "/", real = file.getCanonicalPath();
++			if (real.startsWith(root))
++				path = external + "/" + real.substring(root.length());
++		} catch (IOException e) {
++		}
++		try (Cursor c = db.query("files", new String[] {"_id", "media_type"}, "_data=? OR _data=?", new String[] {file.getPath(), path}, null, null, null)) {
++			if (!c.moveToFirst())
++				return null;
++			Uri collection;
++			switch (c.getInt(1)) {
++				case 1:
++					collection = MediaStore.Images.Media.getContentUri(VOLUME);
++					break;
++				case 2:
++					collection = MediaStore.Audio.Media.getContentUri(VOLUME);
++					break;
++				case 3:
++					collection = MediaStore.Video.Media.getContentUri(VOLUME);
++					break;
++				default:
++					collection = MediaStore.Files.getContentUri(VOLUME);
++			}
++			return android.content.ContentUris.withAppendedId(collection, c.getLong(0));
++		}
++	}
++
+ 	/* AOSP MediaProvider.call(): the user's folders are read anew for every query, so nothing that an app kept from
+ 	 * an earlier one holds for longer than the generation, which is the time */
+ 	@Override
+@@ -1254,6 +1287,9 @@ public class ATLMediaContentProvider extends ContentProvider {
+ 			case android.provider.MediaStore.GET_GENERATION_CALL:
+ 				result.putLong(android.content.Intent.EXTRA_INDEX, System.currentTimeMillis() / 1000);
+ 				return result;
++			case android.provider.MediaStore.SCAN_FILE_CALL:
++				result.putParcelable(android.content.Intent.EXTRA_STREAM, scanFile(new File(arg)));
++				return result;
+ 			default:
+ 				return super.call(method, arg, extras);
+ 		}
+diff --git a/src/api-impl/android/atl/AskedPermission.java b/src/api-impl/android/atl/AskedPermission.java
+new file mode 100644
+index 0000000..9869b62
+--- /dev/null
++++ b/src/api-impl/android/atl/AskedPermission.java
+@@ -0,0 +1,123 @@
++package android.atl;
++
++import java.util.Arrays;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Set;
++
++import android.Manifest;
++import android.os.Handler;
++import android.os.Looper;
++import android.os.SystemClock;
++
++/* What an app gets only after the user allowed it: the microphone and the user's files (storage, media, "all files
++ * access"). The launcher keeps the app away from them until then, names the permissions concerned in
++ * ATL_ASK_PERMISSIONS and has the question itself (ATL_ALLOW_COMMAND), since an app must not be able to answer it. The
++ * launcher also remembers the answer. */
++public final class AskedPermission {
++	private static final long WINDOW_MS = 5000;
++	/** apps ask for one permission after the other; a no counts for all that were asked for at once */
++	private static final long ONE_QUESTION_MS = 1000;
++	private static final int ALLOWED = 0;
++	private static final int REFUSED = 3;
++
++	public static final AskedPermission MICROPHONE = new AskedPermission("--allow-microphone", true);
++	public static final AskedPermission FILES = new AskedPermission("--allow-files", false);
++
++	private final String option;
++	private final Set<String> open = new HashSet<>();
++	private int refused;
++	private long refusedAt = -ONE_QUESTION_MS;
++
++	private AskedPermission(String option, boolean microphone) {
++		this.option = option;
++		if (System.getenv("ATL_ALLOW_COMMAND") == null)
++			return;
++		for (String permission : list("ATL_ASK_PERMISSIONS"))
++			if (Manifest.permission.RECORD_AUDIO.equals(permission) == microphone)
++				open.add(permission);
++		for (String permission : list("ATL_REFUSED_ONCE"))
++			if (open.contains(permission))
++				refused = 1;
++	}
++
++	private static List<String> list(String variable) {
++		String list = System.getenv(variable);
++		return Arrays.asList(list != null && !list.isEmpty() ? list.split(",") : new String[0]);
++	}
++
++	/** whether the app does not have the permission as the user has not allowed it (yet) */
++	public static boolean missing(String permission) {
++		return MICROPHONE.has(permission) || FILES.has(permission);
++	}
++
++	/** as on Android: refused once, and the app may ask again */
++	public static boolean refusedOnce(String permission) {
++		return MICROPHONE.has(permission) && MICROPHONE.refused == 1 || FILES.has(permission) && FILES.refused == 1;
++	}
++
++	private synchronized boolean has(String permission) {
++		return open.contains(permission);
++	}
++
++	private synchronized boolean needsQuestion(List<String> permissions) {
++		if (refused > 1 || SystemClock.uptimeMillis() - refusedAt < ONE_QUESTION_MS)
++			return false;
++		List<String> requested = ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions;
++		for (String permission : permissions)
++			if (open.contains(permission) && requested.contains(permission))
++				return true;
++		return false;
++	}
++
++	/* on Wayland a window has its handle only once it is on the screen, and apps ask while they start */
++	private static String waylandHandle() {
++		Handler main = new Handler(Looper.getMainLooper());
++		for (long end = SystemClock.uptimeMillis() + WINDOW_MS; SystemClock.uptimeMillis() < end; SystemClock.sleep(50)) {
++			main.post(android.app.Activity::nativeExportWindow);
++			String handle = android.app.Activity.nativeWaitWindowHandle(500);
++			if (handle != null)
++				return "wayland:" + handle;
++		}
++		return null;
++	}
++
++	/** asks if one of the permissions needs it; `then` runs on the main thread. After a yes to something that a running
++	 * process cannot get any more (the files; sound devices where there is no sound server) the app starts again */
++	public void ask(List<String> permissions, final Runnable then) {
++		if (!needsQuestion(permissions)) {
++			then.run();
++			return;
++		}
++		final long xid = android.app.Activity.nativeWindowXid(); // the question stays above the app's window
++		new Thread("permission") {
++			@Override
++			public void run() {
++				int status = REFUSED;
++				String handle = xid != 0 ? "x11:" + Long.toHexString(xid) : waylandHandle();
++				String app = ATLLoadedApp.getPrimaryApplication().pkg.packageName;
++				try {
++					status = new ProcessBuilder(System.getenv("ATL_ALLOW_COMMAND"), option, handle != null ? app + "@" + handle : app)
++					             .inheritIO().start().waitFor();
++				} catch (java.io.IOException | InterruptedException e) {
++					e.printStackTrace();
++				}
++				final boolean restart = status == ALLOWED && (AskedPermission.this == FILES || System.getenv("PULSE_SERVER") == null);
++				synchronized (AskedPermission.this) {
++					if (status == ALLOWED) {
++						open.clear();
++					} else {
++						refusedAt = SystemClock.uptimeMillis();
++						if (status == REFUSED)
++							refused++;
++					}
++				}
++				new Handler(Looper.getMainLooper()).post(() -> {
++					if (restart)
++						System.exit(android.os.Process.EXIT_RESTART);
++					then.run();
++				});
++			}
++		}.start();
++	}
++}
+diff --git a/src/api-impl/android/atl/FilesPermission.java b/src/api-impl/android/atl/FilesPermission.java
+deleted file mode 100644
+index b96fabd..0000000
+--- a/src/api-impl/android/atl/FilesPermission.java
++++ /dev/null
+@@ -1,98 +0,0 @@
+-package android.atl;
+-
+-import java.util.Arrays;
+-import java.util.HashSet;
+-import java.util.List;
+-import java.util.Set;
+-
+-import android.os.Handler;
+-import android.os.Looper;
+-import android.os.SystemClock;
+-
+-/* The user's files (storage, media, "all files access"): the launcher keeps the app away from them until the user
+- * allows it, names the permissions concerned in ATL_ASK_PERMISSIONS and has the question itself
+- * (ATL_ALLOW_FILES_COMMAND), since an app must not be able to answer it. A running process cannot get more rights than
+- * it began with, so after a yes the app starts again. */
+-public final class FilesPermission {
+-	private FilesPermission() {}
+-
+-	/** apps ask for one permission after the other; a no counts for all that were asked for at once */
+-	private static final long WINDOW_MS = 5000;
+-	private static final long ONE_QUESTION_MS = 1000;
+-	private static final int ALLOWED = 0;
+-	private static final int REFUSED = 3;
+-
+-	private static final Set<String> open = open();
+-	private static int refused = "1".equals(System.getenv("ATL_REFUSED_ONCE")) ? 1 : 0;
+-	private static long refusedAt = -ONE_QUESTION_MS;
+-
+-	private static Set<String> open() {
+-		String list = System.getenv("ATL_ASK_PERMISSIONS");
+-		return list != null && System.getenv("ATL_ALLOW_FILES_COMMAND") != null
+-		    ? new HashSet<>(Arrays.asList(list.split(","))) : new HashSet<String>();
+-	}
+-
+-	/** whether the app does not have the permission as the user has not allowed it (yet) */
+-	public static boolean missing(String permission) {
+-		return open.contains(permission);
+-	}
+-
+-	/** as on Android: refused once, and the app may ask again */
+-	public static synchronized boolean refusedOnce(String permission) {
+-		return missing(permission) && refused == 1;
+-	}
+-
+-	/** whether one of the permissions the app asks for needs the question */
+-	public static synchronized boolean needsQuestion(List<String> permissions) {
+-		if (refused > 1 || SystemClock.uptimeMillis() - refusedAt < ONE_QUESTION_MS)
+-			return false;
+-		List<String> requested = ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions;
+-		for (String permission : permissions)
+-			if (missing(permission) && requested.contains(permission))
+-				return true;
+-		return false;
+-	}
+-
+-	/* on Wayland a window has its handle only once it is on the screen, and apps ask while they start */
+-	private static String waylandHandle() {
+-		Handler main = new Handler(Looper.getMainLooper());
+-		for (long end = SystemClock.uptimeMillis() + WINDOW_MS; SystemClock.uptimeMillis() < end; SystemClock.sleep(50)) {
+-			main.post(android.app.Activity::nativeExportWindow);
+-			String handle = android.app.Activity.nativeWaitWindowHandle(500);
+-			if (handle != null)
+-				return "wayland:" + handle;
+-		}
+-		return null;
+-	}
+-
+-	/** asks; `then` runs on the main thread after a no. After a yes the app ends and is started again */
+-	public static void ask(final Runnable then) {
+-		final long xid = android.app.Activity.nativeWindowXid(); // the question stays above the app's window
+-		new Thread("files permission") {
+-			@Override
+-			public void run() {
+-				int status = REFUSED;
+-				String handle = xid != 0 ? "x11:" + Long.toHexString(xid) : waylandHandle();
+-				String app = ATLLoadedApp.getPrimaryApplication().pkg.packageName;
+-				try {
+-					status = new ProcessBuilder(System.getenv("ATL_ALLOW_FILES_COMMAND").trim().split("\\s+")[0],
+-					                            "--allow-files", handle != null ? app + "@" + handle : app)
+-					             .inheritIO().start().waitFor();
+-				} catch (java.io.IOException | InterruptedException e) {
+-					e.printStackTrace();
+-				}
+-				synchronized (FilesPermission.class) {
+-					if (status == REFUSED)
+-						refused++;
+-					refusedAt = SystemClock.uptimeMillis();
+-				}
+-				final boolean allowed = status == ALLOWED;
+-				new Handler(Looper.getMainLooper()).post(() -> {
+-					if (allowed)
+-						System.exit(android.os.Process.EXIT_RESTART);
+-					then.run();
+-				});
+-			}
+-		}.start();
+-	}
+-}
+diff --git a/src/api-impl/android/atl/MicrophonePermission.java b/src/api-impl/android/atl/MicrophonePermission.java
+deleted file mode 100644
+index cb1828b..0000000
+--- a/src/api-impl/android/atl/MicrophonePermission.java
++++ /dev/null
+@@ -1,112 +0,0 @@
+-package android.atl;
+-
+-import java.io.File;
+-import java.io.IOException;
+-import java.nio.file.Files;
+-
+-import android.Manifest;
+-import android.app.Activity;
+-import android.app.AlertDialog;
+-import android.content.ContextWrapper;
+-import android.content.pm.PackageManager;
+-import android.content.res.Configuration;
+-import android.content.res.Resources;
+-
+-/* The one permission that nobody else asks the user for: the desktop has a question for the camera and the location,
+- * but whoever may play sound may also record it. As on Android, the app gets the microphone after it asked for it
+- * and the user agreed; the answer is kept beside the app's data folder. */
+-public final class MicrophonePermission {
+-	private MicrophonePermission() {}
+-
+-	private static final String ALLOWED = "allowed";
+-	private static final String DENIED = "denied";
+-	private static final String DENIED_TWICE = "denied twice"; // from then on Android does not ask any more
+-
+-	private static File file() {
+-		String folder = System.getenv("ANDROID_APP_DATA_DIR");
+-		return folder != null ? new File(folder, "microphone") : null;
+-	}
+-
+-	private static String answer() {
+-		File file = file();
+-		if (file == null || !file.isFile())
+-			return "";
+-		try {
+-			return new String(Files.readAllBytes(file.toPath())).trim();
+-		} catch (IOException e) {
+-			return "";
+-		}
+-	}
+-
+-	private static ATLLoadedApp app() {
+-		return ATLLoadedApp.getPrimaryApplication();
+-	}
+-
+-	private static boolean requested() {
+-		return app().pkg.requestedPermissions.contains(Manifest.permission.RECORD_AUDIO)
+-		    && !PackageManager.deniedByUser(Manifest.permission.RECORD_AUDIO);
+-	}
+-
+-	/** apps from before Android 6 do not ask; Android grants them what their manifest names */
+-	public static boolean granted() {
+-		return requested() && (app().pkg.applicationInfo.targetSdkVersion < 23 || file() == null || answer().equals(ALLOWED));
+-	}
+-
+-	public static boolean deniedOnce() {
+-		return requested() && !granted() && answer().equals(DENIED);
+-	}
+-
+-	/** whether Activity.requestPermissions() has to show the question */
+-	public static boolean needsQuestion() {
+-		return requested() && !granted() && !answer().equals(DENIED_TWICE)
+-		    && android.media.AudioRecord.microphonePresent();
+-	}
+-
+-	private static void keep(String answer) {
+-		try {
+-			Files.write(file().toPath(), answer.getBytes());
+-		} catch (IOException e) {
+-			e.printStackTrace();
+-		}
+-	}
+-
+-	/** the activity, without the app's own theme and view classes: those would restyle the question */
+-	private static class PlainContext extends ContextWrapper {
+-		private final Resources.Theme theme;
+-
+-		PlainContext(Activity activity) {
+-			super(activity);
+-			theme = activity.getResources().newTheme();
+-		}
+-
+-		@Override
+-		public Resources.Theme getTheme() {
+-			return theme;
+-		}
+-
+-		@Override
+-		public Object getSystemService(String name) {
+-			if (LAYOUT_INFLATER_SERVICE.equals(name))
+-				return getApplicationContext().getSystemService(name);
+-			return super.getSystemService(name);
+-		}
+-	}
+-
+-	/** then runs once the user has answered, also when they close the question without an answer */
+-	public static void ask(Activity activity, Runnable then) {
+-		Resources system = Resources.getSystem();
+-		String action = system.getString(com.android.internal.R.string.permgroupdesc_microphone);
+-		CharSequence label = activity.getApplicationInfo().loadLabel(activity.getPackageManager());
+-		boolean night = (activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+-		int theme = night ? android.R.style.Theme_DeviceDefault_Dialog_Alert : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+-		boolean before = answer().equals(DENIED);
+-		AlertDialog dialog = new AlertDialog.Builder(new PlainContext(activity), theme)
+-		    .setTitle(label + " \u2013 " + system.getString(com.android.internal.R.string.permgrouplab_microphone))
+-		    .setMessage(action.substring(0, 1).toUpperCase() + action.substring(1) + "?")
+-		    .setPositiveButton(com.android.internal.R.string.allow, (d, which) -> keep(ALLOWED))
+-		    .setNegativeButton(com.android.internal.R.string.deny, (d, which) -> keep(before ? DENIED_TWICE : DENIED))
+-		    .create();
+-		dialog.setOnDismissListener(d -> then.run());
+-		dialog.show();
+-	}
+-}
+diff --git a/src/api-impl/android/content/pm/PackageInstaller.java b/src/api-impl/android/content/pm/PackageInstaller.java
+index ce67902..4f2b009 100644
+--- a/src/api-impl/android/content/pm/PackageInstaller.java
++++ b/src/api-impl/android/content/pm/PackageInstaller.java
+@@ -513,10 +513,8 @@ public class PackageInstaller {
+ 				if (result != null)
+ 					result.accept(0);
+ 			};
+-			if (android.atl.FilesPermission.needsQuestion(Arrays.asList(android.Manifest.permission.MANAGE_EXTERNAL_STORAGE)))
+-				android.atl.FilesPermission.ask(back);
+-			else
+-				new Handler(Looper.getMainLooper()).post(back);
++			android.atl.AskedPermission.FILES.ask(Arrays.asList(android.Manifest.permission.MANAGE_EXTERNAL_STORAGE),
++			                                      () -> new Handler(Looper.getMainLooper()).post(back));
+ 			return true;
+ 		}
+ 		Uri data = intent.getData();
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 1755ff1..7552ce1 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2565,9 +2565,9 @@ public class PackageManager {
+ 	public boolean shouldShowRequestPermissionRationale(String permName) {
+ 		if (checkPermission(permName, android.atl.ATLLoadedApp.getPrimaryApplication().pkg.packageName) == PERMISSION_GRANTED)
+ 			return false;
+-		if (android.atl.FilesPermission.missing(permName) && !android.atl.FilesPermission.refusedOnce(permName))
++		if (android.atl.AskedPermission.missing(permName) && !android.atl.AskedPermission.refusedOnce(permName))
+ 			return false;
+-		if (!deniedByUser(permName) && !android.atl.FilesPermission.refusedOnce(permName) && !(android.Manifest.permission.RECORD_AUDIO.equals(permName) && android.atl.MicrophonePermission.deniedOnce()))
++		if (!deniedByUser(permName) && !android.atl.AskedPermission.refusedOnce(permName))
+ 			return false;
+ 		try {
+ 			getPermissionInfo(permName, 0);
+@@ -2603,7 +2603,7 @@ public class PackageManager {
+ 	}
+ 
+ 	public int checkPermission(String permName, String pkgName) {
+-		if (deniedByUser(permName) || android.atl.FilesPermission.missing(permName))
++		if (deniedByUser(permName) || android.atl.AskedPermission.missing(permName))
+ 			return PERMISSION_DENIED;
+ 		if (permName != null && permName.endsWith(".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"))
+ 			return PERMISSION_GRANTED;
+diff --git a/src/api-impl/android/media/AudioRecord.java b/src/api-impl/android/media/AudioRecord.java
+index 9dc0e95..99039ae 100644
+--- a/src/api-impl/android/media/AudioRecord.java
++++ b/src/api-impl/android/media/AudioRecord.java
+@@ -26,7 +26,14 @@ public class AudioRecord implements AudioRouting, MicrophoneDirection, AudioReco
+ 
+ 	/** in a Flatpak the microphone is PulseAudio's (--socket=pulseaudio); outside only with ATL_UGLY_ENABLE_MICROPHONE */
+ 	public static boolean microphoneAvailable() {
+-		return android.atl.MicrophonePermission.granted() && microphonePresent();
++		return allowed() && microphonePresent();
++	}
++
++	/** by the manifest and by the user, whom the launcher asks */
++	private static boolean allowed() {
++		String permission = android.Manifest.permission.RECORD_AUDIO;
++		return android.atl.ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions.contains(permission)
++		    && !android.content.pm.PackageManager.deniedByUser(permission) && !android.atl.AskedPermission.missing(permission);
+ 	}
+ 
+ 	public static boolean microphonePresent() {
+@@ -71,7 +78,7 @@ public class AudioRecord implements AudioRouting, MicrophoneDirection, AudioReco
+ 				break;
+ 		}
+ 		/* AOSP: without RECORD_AUDIO the native setup fails and the AudioRecord stays uninitialized */
+-		if (android.atl.MicrophonePermission.granted())
++		if (allowed())
+ 			pcm_handle = native_constructor(streamType, sampleRateInHz, channelConfig, audioFormat, bufferSizeInBytes);
+ 	}
+ 
+diff --git a/src/api-impl/android/media/MediaMetadataRetriever.java b/src/api-impl/android/media/MediaMetadataRetriever.java
+index 67ce7ed..7e6b56b 100644
+--- a/src/api-impl/android/media/MediaMetadataRetriever.java
++++ b/src/api-impl/android/media/MediaMetadataRetriever.java
+@@ -1,8 +1,10 @@
+ package android.media;
+ 
+ import android.content.Context;
++import android.content.res.AssetFileDescriptor;
+ import android.graphics.Bitmap;
+ import android.net.Uri;
++import android.os.ParcelFileDescriptor;
+ import java.io.File;
+ import java.io.FileDescriptor;
+ import java.io.FileOutputStream;
+@@ -19,24 +21,67 @@ public class MediaMetadataRetriever implements AutoCloseable {
+ 
+ 	/* the data source for frame extraction: a path, or a region of a file descriptor */
+ 	private String path;
+-	private FileDescriptor fd;
++	private ParcelFileDescriptor fd;
+ 	private long fdOffset;
+ 	private long fdLength;
+ 	private File tempFile;
+ 	private String[] metadata;
+ 
+ 	public void release() {
++		closeSource();
+ 		if (tempFile != null)
+ 			tempFile.delete();
+ 	}
+ 
+-	public void setDataSource(Context context, Uri uri) {
+-		setDataSource(uri.getPath());
++	private void closeSource() {
++		path = null;
++		metadata = null;
++		if (fd != null) {
++			try {
++				fd.close();
++			} catch (IOException e) {
++			}
++			fd = null;
++		}
++	}
++
++	/* AOSP MediaMetadataRetriever.setDataSource(Context, Uri) */
++	public void setDataSource(Context context, Uri uri) throws IllegalArgumentException, SecurityException {
++		if (uri == null)
++			throw new IllegalArgumentException("null uri");
++		String scheme = uri.getScheme();
++		if (scheme == null || scheme.equals("file")) {
++			setDataSource(uri.getPath());
++			return;
++		}
++		AssetFileDescriptor file = null;
++		try {
++			try {
++				file = context.getContentResolver().openAssetFileDescriptor(uri, "r");
++			} catch (java.io.FileNotFoundException e) {
++				throw new IllegalArgumentException("could not access " + uri);
++			}
++			if (file == null)
++				throw new IllegalArgumentException("got null FileDescriptor for " + uri);
++			if (file.getDeclaredLength() < 0)
++				setDataSource(file.getFileDescriptor());
++			else
++				setDataSource(file.getFileDescriptor(), file.getStartOffset(), file.getDeclaredLength());
++		} catch (SecurityException e) {
++			setDataSource(uri.toString());
++		} finally {
++			if (file != null) {
++				try {
++					file.close();
++				} catch (IOException e) {
++				}
++			}
++		}
+ 	}
+ 
+ 	public void setDataSource(String path) {
++		closeSource();
+ 		this.path = path;
+-		metadata = null;
+ 	}
+ 
+ 	/* request headers are not supported by the media backend */
+@@ -44,11 +89,16 @@ public class MediaMetadataRetriever implements AutoCloseable {
+ 		setDataSource(uri);
+ 	}
+ 
++	/* the caller may close its descriptor right after this */
+ 	public void setDataSource(FileDescriptor fd, long offset, long length) {
+-		this.fd = fd;
++		closeSource();
++		try {
++			this.fd = ParcelFileDescriptor.dup(fd);
++		} catch (IOException e) {
++			throw new IllegalArgumentException(e);
++		}
+ 		fdOffset = offset;
+ 		fdLength = length;
+-		metadata = null;
+ 	}
+ 
+ 	/* the media backend reads files, so the data source is copied into a temporary file that
+@@ -87,7 +137,7 @@ public class MediaMetadataRetriever implements AutoCloseable {
+ 	private int nativeFd() {
+ 		if (path == null && fd == null)
+ 			throw new IllegalStateException("no data source");
+-		return fd != null ? fd.getInt$() : -1;
++		return fd != null ? fd.getFd() : -1;
+ 	}
+ 
+ 	public byte[] getEmbeddedPicture() {
+diff --git a/src/api-impl/android/media/MediaScannerConnection.java b/src/api-impl/android/media/MediaScannerConnection.java
+index bc1ed6f..6185cba 100644
+--- a/src/api-impl/android/media/MediaScannerConnection.java
++++ b/src/api-impl/android/media/MediaScannerConnection.java
+@@ -13,8 +13,7 @@ import java.util.concurrent.Executor;
+ import java.util.concurrent.Executors;
+ 
+ /* AOSP media/java/android/media/MediaScannerConnection.java (API 30+ form, which talks to the
+- * MediaStore provider instead of the scanner service). ATL has no MediaStore.scanFile(), so the scan
+- * itself fails the way AOSP's scanFileQuietly() handles any exception: it logs and reports a null Uri.
++ * MediaStore provider instead of the scanner service).
+  * Callbacks run on one background thread as with AOSP's BackgroundThread executor, so apps waiting for
+  * onScanCompleted() / onMediaScannerConnected() are not left waiting forever. */
+ public class MediaScannerConnection implements ServiceConnection {
+@@ -67,7 +66,7 @@ public class MediaScannerConnection implements ServiceConnection {
+ 				throw new IllegalStateException("not connected to MediaScannerService");
+ 			}
+ 			getExecutor().execute(() -> {
+-				final Uri uri = scanFileQuietly(new File(path));
++				final Uri uri = scanFileQuietly(mContext, new File(path));
+ 				runCallBack(mContext, mClient, path, uri);
+ 			});
+ 		}
+@@ -76,7 +75,7 @@ public class MediaScannerConnection implements ServiceConnection {
+ 	public static void scanFile(Context context, String[] paths, String[] mimeTypes, OnScanCompletedListener callback) {
+ 		getExecutor().execute(() -> {
+ 			for (String path : paths) {
+-				final Uri uri = scanFileQuietly(new File(path));
++				final Uri uri = scanFileQuietly(context, new File(path));
+ 				runCallBack(context, callback, path, uri);
+ 			}
+ 		});
+@@ -93,9 +92,13 @@ public class MediaScannerConnection implements ServiceConnection {
+ 		return sBackgroundExecutor;
+ 	}
+ 
+-	private static Uri scanFileQuietly(File file) {
+-		Log.w(TAG, "Failed to scan " + file + ": no media provider");
+-		return null;
++	private static Uri scanFileQuietly(Context context, File file) {
++		try {
++			return android.provider.MediaStore.scanFile(context.getContentResolver(), file);
++		} catch (Exception e) {
++			Log.w(TAG, "Failed to scan " + file, e);
++			return null;
++		}
+ 	}
+ 
+ 	private static void runCallBack(Context context, OnScanCompletedListener callback, String path, Uri uri) {
+diff --git a/src/api-impl/android/os/Environment.java b/src/api-impl/android/os/Environment.java
+index e88a1cb..2230704 100644
+--- a/src/api-impl/android/os/Environment.java
++++ b/src/api-impl/android/os/Environment.java
+@@ -877,7 +877,7 @@ public class Environment {
+ 	public static boolean isExternalStorageManager() {
+ 		final String permission = android.Manifest.permission.MANAGE_EXTERNAL_STORAGE;
+ 		return android.atl.ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions.contains(permission)
+-		    && !android.content.pm.PackageManager.deniedByUser(permission) && !android.atl.FilesPermission.missing(permission);
++		    && !android.content.pm.PackageManager.deniedByUser(permission) && !android.atl.AskedPermission.missing(permission);
+ 	}
+ 
+ 	public static boolean isExternalStorageManager(File path) {
+diff --git a/src/api-impl/android/provider/MediaStore.java b/src/api-impl/android/provider/MediaStore.java
+index 8420688..e40d007 100644
+--- a/src/api-impl/android/provider/MediaStore.java
++++ b/src/api-impl/android/provider/MediaStore.java
+@@ -758,6 +758,14 @@ public class MediaStore {
+ 		return (Uri)resolver.call(AUTHORITY, method, null, in).getParcelable(EXTRA_URI);
+ 	}
+ 
++	/** @hide */
++	public static final String SCAN_FILE_CALL = "scan_file";
++
++	/** AOSP MediaStore.scanFile() @hide */
++	public static Uri scanFile(ContentResolver resolver, java.io.File file) {
++		return (Uri)resolver.call(AUTHORITY, SCAN_FILE_CALL, file.getAbsolutePath(), null).getParcelable(android.content.Intent.EXTRA_STREAM);
++	}
++
+ 	/* AOSP MediaStore.getDocumentUri() / getMediaUri() */
+ 	public static Uri getDocumentUri(Context context, Uri mediaUri) {
+ 		return convertUri(context, GET_DOCUMENT_URI_CALL, mediaUri);
+diff --git a/src/api-impl/android/security/keystore/AndroidKeyStore.java b/src/api-impl/android/security/keystore/AndroidKeyStore.java
+index da9d597..5232f70 100644
+--- a/src/api-impl/android/security/keystore/AndroidKeyStore.java
++++ b/src/api-impl/android/security/keystore/AndroidKeyStore.java
+@@ -48,9 +48,12 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 		return ATLLoadedApp.getPrimaryApplication().getApplication().getPackageName();
+ 	}
+ 
++	private static File folder() {
++		return new File(ATLLoadedApp.getPrimaryApplication().getApplication().getDataDir(), "keystore");
++	}
++
+ 	private static File keyFile(String alias) {
+-		File dir = new File(ATLLoadedApp.getPrimaryApplication().getApplication().getDataDir(), "keystore");
+-		return new File(dir, Base64.getUrlEncoder().withoutPadding().encodeToString(alias.getBytes(StandardCharsets.UTF_8)));
++		return new File(folder(), Base64.getUrlEncoder().withoutPadding().encodeToString(alias.getBytes(StandardCharsets.UTF_8)));
+ 	}
+ 
+ 	/* the entry's certificate, beside the key; base64url has no '.', so this cannot be another alias's key file */
+@@ -256,7 +259,7 @@ public class AndroidKeyStore extends KeyStoreSpi {
+ 		Slog.i(TAG, "engineAliases() called");
+ 		// keys of earlier versions that still are in the desktop's keyring show up once the app has asked for them
+ 		ArrayList<String> aliases = new ArrayList<>();
+-		String[] names = keyFile("").getParentFile().list();
++		String[] names = folder().list();
+ 		if (names != null) {
+ 			for (String name : names) {
+ 				if (name.indexOf('.') < 0) // a certificate or a description otherwise
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 8098e77..dc06bb7 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1041,7 +1041,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	public ViewParent parent;
+ 	public AttributeSet attrs;
+ 	protected ViewGroup.LayoutParams layout_params;
+-	private Context context;
++	Context context;
+ 	private Map<Integer, Object> tags = new HashMap<>();
+ 	private Object tag;
+ 	int gravity = -1; // fallback gravity for layout children
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 6fae883..6e092bc 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -158,7 +158,9 @@ public class Window {
+ 	public Window(Context context, Window.Callback callback) {
+ 		this.callback = callback;
+ 		this.context = context;
+-		decorView = new DecorView(context) {
++		/* A view asks its context for the theme. An activity gets that of its manifest after its window (ActivityThread),
++		 * and one that makes a theme of its own in getTheme() would lose that to the manifest's */
++		decorView = new DecorView(context instanceof android.app.Activity ? ((android.app.Activity)context).getBaseContext() : context) {
+ 			@Override
+ 			public OnBackInvokedDispatcher findOnBackInvokedDispatcher() {
+ 				return onBackInvokedDispatcher;
+@@ -294,6 +296,7 @@ public class Window {
+ 				return startDecorActionMode(this, callback, type);
+ 			}
+ 		};
++		decorView.context = context;
+ 		// DecorView grabs all touch events and propagates them in Java
+ 		decorView.native_registerTouchEventPropagation(decorView.gtkWidget());
+ 		decorView.setId(android.R.id.content);
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index c211f9e..ca565e3 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -440,6 +440,7 @@ srcs = [
+ 	'android/atl/ATLKeyboardDialog.java',
+ 	'android/atl/ATLKeyboardViewer.java',
+ 	'android/atl/ATLLoadedApp.java',
++	'android/atl/AskedPermission.java',
+ 	'android/atl/ATLLoadedAppManager.java',
+ 	'android/atl/ATLCalendarProvider.java',
+ 	'android/atl/ATLContactsProvider.java',
+@@ -455,8 +456,6 @@ srcs = [
+ 	'android/atl/ATLExternalStorageProvider.java',
+ 	'android/atl/ATLRawDocumentsProvider.java',
+ 	'android/atl/ATLSecrets.java',
+-	'android/atl/FilesPermission.java',
+-	'android/atl/MicrophonePermission.java',
+ 	'android/atl/ATLRemoteContentProvider.java',
+ 	'android/atl/ATLStubHits.java',
+ 	'android/atl/ATLViewDump.java',

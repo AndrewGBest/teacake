@@ -564,7 +564,7 @@ steps = ["wait 30", "changes 96 13"]
 name = "Voice Recorder"
 package = "org.fossify.voicerecorder"
 kind = "tool"
-steps = ["see Recorder", "see Player", "try Allow"]
+steps = ["see use the microphone", "last Allow", "gone use the microphone", "see confirm the folder"]
 
 [[app]]
 name = "OpenTTD"
@@ -726,7 +726,7 @@ steps = ["see Chat"]
 name = "Fossify Clock"
 package = "org.fossify.clock"
 kind = "tool"
-steps = ["see AM|PM", "tap Alarm", "wait 1", "tap 96 87", "see Vibrate|Label"]
+steps = ["see Stopwatch", "tap Alarm", "wait 1", "tap 96 87", "see Vibrate|Label"]
 
 [[app]]
 name = "Image Toolbox"
@@ -745,3 +745,15 @@ name = "Ferngeist"
 package = "com.tamimarafat.ferngeist"
 kind = "tool"
 steps = ["see No agents yet", "tap Pair your first", "see Run ferngeist pair"]
+
+[[app]]
+name = "Nextcloud Talk"
+package = "com.nextcloud.talk2"
+kind = "communication"
+steps = ["see Server address"]
+
+[[app]]
+name = "Smouldering Durtles"
+package = "com.smouldering_durtles.wk"
+kind = "education"
+steps = ["see Welcome to Smouldering", "see valid API token"]
