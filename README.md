@@ -135,9 +135,8 @@ What this does not do yet:
   each app in APK Starter's window.
 - Before Linux 7.1, an app that is made to break out still has a way: it can ask
   the desktop to start another program in APK Starter's Flatpak, which can read
-  the data of the other Android apps there. From Linux 7.1 on the kernel can
-  guard that way too, and Teacake makes use of it (tested in parts so far, not
-  yet on a computer with that kernel).
+  the data of the other Android apps there. From Linux 7.1 on, that
+  way is closed too (tried on Linux 7.3).
 - On X11, any program can watch the keyboard. Wayland does not have this fault.
 - The question for the microphone does not stop an app that is made to break
   out: it can reach the desktop's sound server directly.
