@@ -778,3 +778,24 @@ name = "Lecture français"
 package = "org.malinux.lectureFrancais.actLecture"
 kind = "learning"
 steps = ["see Niveau", "tap Niveau 1", "see marmite|malade|lune|papa"]
+
+# draws its words into a texture of one byte per pixel
+[[app]]
+name = "XCSoar"
+package = "org.xcsoar"
+kind = "maps"
+steps = ["see What do you want", "tap 68 88", "see Simulator mode"]
+
+# a Flutter app whose x86 part lacks Flutter itself, so its ARM part runs
+[[app]]
+name = "IR Blaster Remote"
+package = "org.nslabs.ir_blaster"
+kind = "tool"
+steps = ["see IR hardware required", "see Ways to use"]
+
+# shows a toolbar in a window of a service, without an activity
+[[app]]
+name = "DrawAnywhere"
+package = "com.shezik.drawanywhere"
+kind = "drawing"
+steps = ["wait 2"]
