@@ -72,7 +72,7 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| 118 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 116 pass on x86-64 and 114 of 115 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
+| 125 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 124 pass on x86-64 and 121 of 122 on ARM. [APPS.md](APPS.md) has the list and why the other one fails |
 | Apps with code for 64-bit ARM only, on x86-64 | Work through APK Starter's translator, for example the game osu! |
 | A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
 | Speed on a machine with 4 processor cores and no graphics card: Fossify Calendar, AntennaPod and Tasks | A new app shows its first picture after 2 to 3 seconds (the published APK Starter 0.9.6: 12 to 15), later starts take 0.8 to 0.9 seconds (1.3 to 1.7). Games with large files of their own take longer |
@@ -149,7 +149,6 @@ What this does not do yet:
   granted when the manifest names them. You can switch them off for each app in
   APK Starter's window.
 - On X11, any program can watch the keyboard. Wayland does not have this fault.
-- An app that may use the microphone can also record what other programs play.
 
 Droidloom runs a real Android system with Android's own rules for apps.
 

@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 117 of 118 on x86 and 114 of 115 on ARM.
+Working now: 124 of 125 on x86 and 121 of 122 on ARM.
 
 ## Tools
 
@@ -18,6 +18,7 @@ Working now: 117 of 118 on x86 and 114 of 115 on ARM.
 | Amaze | 3.11.5 | works | works |
 | AndroidMic | 2.2.12 | works | works |
 | App Manager | 4.1.1 | works | works |
+| ArrowLoop | 3.3.8 | works | works |
 | Aurora Store | 4.8.6 | works | works |
 | Backlog Tracker | 1.2.8 | works | works |
 | Breathly | 2.2.0 | works | works |
@@ -25,6 +26,7 @@ Working now: 117 of 118 on x86 and 114 of 115 on ARM.
 | Chord Reader 2 | 2.4.2 | works | works |
 | ConnectBot | 1.12.1-oss | works | works |
 | Etar | 1.0.59 | works | works |
+| Ferngeist | 1.8.4 | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
 | Fossify Calendar | 1.12.2 | works | works |
 | Fossify Clock | 1.6.0 | works | works |
@@ -38,6 +40,7 @@ Working now: 117 of 118 on x86 and 114 of 115 on ARM.
 | Joplin | 3.7.14 | works | works |
 | KDE Connect | 1.37.6 | works | works |
 | KeePassDX | 4.6.2 | works | works |
+| KISS Launcher | 3.30.3 | works | works |
 | LocalSend | 1.19.1 | works | works |
 | LocalSend (in parts, for ARM only) | 1.19.1 | works | not tested |
 | Loop Habits | 2.3.2 | works | works |
@@ -66,6 +69,7 @@ Working now: 117 of 118 on x86 and 114 of 115 on ARM.
 | Forkgram | 13.4.7.0 | works | works |
 | K-9 Mail | 26.1 | works | works |
 | Mastodon | 2.13.8 | works | works |
+| Nextcloud Talk | 25.2.1 | works | works |
 | SimpleX | 7.1.10 | works | works |
 | Telegram X | 0.28.11.1800 | works | works |
 | Tusky | 33.1 | works | works |
@@ -85,6 +89,8 @@ Working now: 117 of 118 on x86 and 114 of 115 on ARM.
 | App | Version | x86 | ARM |
 |---|---|---|---|
 | AnkiDroid | 2.25.3 | works | works |
+| Lecture français |  | not tested | not tested |
+| Smouldering Durtles | 1.2.8 | works | works |
 
 ## Media
 
@@ -94,6 +100,7 @@ Working now: 117 of 118 on x86 and 114 of 115 on ARM.
 | AntennaPod (in parts) | 3.13.0 | works | not tested |
 | Auxio | 4.1.5 | works | works |
 | Fossify Gallery | 1.14.3 | works | works |
+| Image Toolbox | 4.1.0-foss | works | works |
 | Jellyfin | 2.7.3 | works | works |
 | Karasu | 1.85.0.995 | works | works |
 | LibreTube | 32.1 | works | works |
@@ -104,6 +111,7 @@ Working now: 117 of 118 on x86 and 114 of 115 on ARM.
 | Open Camera | 1.57 | works | works |
 | Phonograph Plus | 1.12.1 | works | works |
 | VLC | 3.7.2 | works | works |
+| Wolf Gallery | 4.1 | works | works |
 
 ## Drawing and notes
 

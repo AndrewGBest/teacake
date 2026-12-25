@@ -1,0 +1,542 @@
+From 4d5c0a5a4c04c04590c89ac072603fb8bb40addb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 13:36:43 +0000
+Subject: [PATCH] Web pages of apps play the sounds and videos that lie inside
+ the app, and may read their own files
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |   6 +
+ .../widgets/android_webkit_WebView.c          | 145 ++++++++++---
+ src/api-impl/android/view/MotionEvent.java    |  14 ++
+ src/api-impl/android/view/Window.java         |  17 ++
+ src/webext/atl_gst_asset.c                    | 195 ++++++++++++++++++
+ src/webext/atl_webext.c                       |   3 +
+ 6 files changed, 350 insertions(+), 30 deletions(-)
+ create mode 100644 src/webext/atl_gst_asset.c
+
+diff --git a/meson.build b/meson.build
+index 5674296..189f20b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -427,6 +427,12 @@ shared_module('atl_webext', 'src/webext/atl_webext.c',
+               install: true,
+               install_dir: webext_dir)
+ 
++# the sounds and videos of an app's file:///android_asset/ pages; GStreamer finds its plugins in this directory
++shared_module('gstatlasset', 'src/webext/atl_gst_asset.c',
++              dependencies: [ dependency('gstreamer-base-1.0'), dependency('gio-unix-2.0') ],
++              install: true,
++              install_dir: get_option('libdir') / 'gstreamer-1.0')
++
+ # atl.gresources.xml
+ resources = gnome.compile_resources('com.gitlab.android_translation_layer.android_translation_layer', files('src/main-executable/atl.gresource.xml'))
+ 
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index ee9555c..a4929f5 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -38,31 +38,48 @@ static GtkWidget *web_view_wrapper(GtkWidget *web_view)
+ 	return wrapper ? wrapper : gtk_widget_get_parent(web_view);
+ }
+ 
+-static void asset_uri_scheme_request_cb(WebKitURISchemeRequest *request, gpointer user_data)
++/* What an android-asset: URL's path names; its length goes to *size. android-asset:/// stands in for file:/// (see
++ * WebView.loadUrl()). Only file:///android_asset/ is backed by the APK. Anything else, e.g. an absolute path resolved
++ * against an asset base URL, is a local file, as on Android. A page names its assets with that absolute path too
++ * (<link href="/android_asset/style.css">). */
++static GInputStream *asset_open(JNIEnv *env, jobject this, const char *path, goffset *size, gboolean *is_asset, GError **error)
+ {
+-	const gchar *path = webkit_uri_scheme_request_get_path(request);
+-	if (path == NULL)
+-		return;
+-	/* android-asset:/// stands in for file:/// (see WebView.loadUrl()). Only file:///android_asset/
+-	 * is backed by the APK. Anything else, e.g. an absolute path resolved against an asset base URL,
+-	 * is a local file, as on Android. A page names its assets with that absolute path too
+-	 * (<link href="/android_asset/style.css">). */
+ 	g_autofree gchar *asset_path = g_str_has_prefix(path, "/android_asset/") ? g_strconcat("/assets/", path + strlen("/android_asset/"), NULL) : NULL;
+ 	if (asset_path)
+ 		path = asset_path;
+-	if (!g_str_has_prefix(path, "/assets/")) {
++	*is_asset = g_str_has_prefix(path, "/assets/");
++	if (!*is_asset) {
+ 		g_autofree gchar *file_uri = g_strconcat("file://", path, NULL);
+ 		g_autoptr(GFile) file = g_file_new_for_uri(file_uri);
+-		g_autoptr(GError) error = NULL;
+-		g_autoptr(GFileInputStream) stream = g_file_read(file, NULL, &error);
+-		g_autoptr(GFileInfo) info = stream ? g_file_input_stream_query_info(stream, G_FILE_ATTRIBUTE_STANDARD_SIZE, NULL, &error) : NULL;
+-		if (info)
+-			webkit_uri_scheme_request_finish(request, G_INPUT_STREAM(stream), g_file_info_get_size(info), NULL);
+-		else
+-			webkit_uri_scheme_request_finish_error(request, error);
+-		return;
++		g_autoptr(GFileInputStream) stream = g_file_read(file, NULL, error);
++		g_autoptr(GFileInfo) info = stream ? g_file_input_stream_query_info(stream, G_FILE_ATTRIBUTE_STANDARD_SIZE, NULL, error) : NULL;
++		if (!info)
++			return NULL;
++		*size = g_file_info_get_size(info);
++		return G_INPUT_STREAM(g_steal_pointer(&stream));
+ 	}
+ 	path += 1; // remove the leading '/'
++	jobject asset_manager_obj = J__WebView__internalGetAssetManager(env, this);
++	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(asset_manager_obj, "mObject"));
++	(*env)->DeleteLocalRef(env, asset_manager_obj);
++	AssetManager_lock(asset_manager);
++	struct Asset *asset = AssetManager_openNonAsset(asset_manager, path, ACCESS_STREAMING);
++	AssetManager_unlock(asset_manager);
++	if (asset == NULL) {
++		// like the Android WebView: a missing asset is a failed load, not a crash
++		android_log_printf(ANDROID_LOG_WARN, "WebView", "asset not found: %s\n", path);
++		g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "asset not found: %s", path);
++		return NULL;
++	}
++	*size = Asset_getLength(asset);
++	return asset_input_stream_new(asset);
++}
++
++static void asset_uri_scheme_request_cb(WebKitURISchemeRequest *request, gpointer user_data)
++{
++	const gchar *path = webkit_uri_scheme_request_get_path(request);
++	if (path == NULL)
++		return;
+ 	GtkWidget *parent = web_view_wrapper(GTK_WIDGET(webkit_uri_scheme_request_get_web_view(request)));
+ 	if (!WRAPPER_IS_WIDGET(parent)) { // the WebView was destroyed
+ 		GError *error = g_error_new(G_IO_ERROR, G_IO_ERROR_CANCELLED, "WebView destroyed");
+@@ -78,23 +95,27 @@ static void asset_uri_scheme_request_cb(WebKitURISchemeRequest *request, gpointe
+ 		g_error_free(error);
+ 		return;
+ 	}
+-	jobject asset_manager_obj = J__WebView__internalGetAssetManager(env, this);
++	goffset size;
++	gboolean is_asset;
++	g_autoptr(GError) error = NULL;
++	g_autoptr(GInputStream) stream = asset_open(env, this, path, &size, &is_asset, &error);
+ 	(*env)->DeleteLocalRef(env, this);
+-	struct AssetManager *asset_manager = _PTR(_GET_LONG_FIELD(asset_manager_obj, "mObject"));
+-	AssetManager_lock(asset_manager);
+-	struct Asset *asset = AssetManager_openNonAsset(asset_manager, path, ACCESS_STREAMING);
+-	AssetManager_unlock(asset_manager);
+-	if (asset == NULL) {
+-		// like the Android WebView: a missing asset is a failed load, not a crash
+-		android_log_printf(ANDROID_LOG_WARN, "WebView", "asset not found: %s\n", path);
+-		GError *error = g_error_new(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "asset not found: %s", path);
++	if (!stream) {
+ 		webkit_uri_scheme_request_finish_error(request, error);
+-		g_error_free(error);
+ 		return;
+ 	}
+-	GInputStream *stream = asset_input_stream_new(asset);
+-	webkit_uri_scheme_request_finish(request, stream, Asset_getLength(asset), NULL);
+-	g_object_unref(stream);
++	if (!is_asset) {
++		webkit_uri_scheme_request_finish(request, stream, size, NULL);
++		return;
++	}
++	/* A script may read the app's own assets. Android refuses that to file: pages by default, but these look at
++	 * location.protocol and take another way then, which they do not for android-asset: (JClic). Files other than
++	 * assets go without this header, so they keep to setAllowFileAccessFromFileURLs(). */
++	g_autoptr(WebKitURISchemeResponse) response = webkit_uri_scheme_response_new(stream, size);
++	SoupMessageHeaders *headers = soup_message_headers_new(SOUP_MESSAGE_HEADERS_RESPONSE);
++	soup_message_headers_append(headers, "Access-Control-Allow-Origin", "*");
++	webkit_uri_scheme_response_set_http_headers(response, headers);
++	webkit_uri_scheme_request_finish_with_response(request, response);
+ }
+ 
+ /* The Java bridge (addJavascriptInterface()): a call from the page is a synchronous XMLHttpRequest to this
+@@ -296,6 +317,8 @@ static gboolean frame_scripts_reply(JNIEnv *env, const char *request, GOutputStr
+ 	return g_output_stream_write_all(out, reply->str, reply->len, NULL, NULL, NULL);
+ }
+ 
++static gboolean media_reply(JNIEnv *env, const char *uri, GOutputStream *out);
++
+ static gboolean intercept_connection_cb(GThreadedSocketService *service, GSocketConnection *connection, GObject *source, gpointer user_data)
+ {
+ 	JNIEnv *env;
+@@ -313,6 +336,13 @@ static gboolean intercept_connection_cb(GThreadedSocketService *service, GSocket
+ 				break;
+ 			continue;
+ 		}
++		if (g_str_has_prefix(line, "A\t")) {
++			gboolean ok = media_reply(env, line + 2, out);
++			g_free(line);
++			if (!ok)
++				break;
++			continue;
++		}
+ 		g_autofree char *reply = NULL; // the thread stays attached: intercept_ask() frees its local references
+ 		gboolean document = g_str_has_prefix(line, "M\t"); // see intercept_set_document()
+ 		char **field = g_strsplit(document ? line + 2 : line, "\t", 4);
+@@ -356,6 +386,60 @@ static char **intercept_parse(GBytes *bytes, GBytes **body)
+ 	return g_strsplit(head, "\n", -1);
+ }
+ 
++/* "A\t<URL>\n": a sound or video file of a page with an android-asset: or atl-intercept: URL (atl_gst_asset.c), answered
++ * by "<length>\n<bytes>", or by "-1\n" */
++static gboolean media_reply(JNIEnv *env, const char *uri, GOutputStream *out)
++{
++	goffset size = -1;
++	g_autoptr(GInputStream) stream = NULL;
++	g_autofree guint64 *pages = NULL;
++	guint count = 0;
++	g_mutex_lock(&intercept_lock);
++	GBytes *bytes = NULL; // the answer that send_request_cb() of atl_webext.c just asked for
++	g_autofree gpointer key = NULL;
++	if (!g_hash_table_contains(intercept_main, uri))
++		g_hash_table_steal_extended(intercept_responses, uri, &key, (gpointer *)&bytes);
++	pages = g_new(guint64, g_hash_table_size(intercept_pages) + 1);
++	GHashTableIter iter;
++	gpointer id;
++	g_hash_table_iter_init(&iter, intercept_pages);
++	while (g_hash_table_iter_next(&iter, &id, NULL))
++		pages[count++] = GPOINTER_TO_UINT(id);
++	g_mutex_unlock(&intercept_lock);
++	g_autofree char *original = intercept_original_uri(uri);
++	if (original) {
++		for (guint i = 0; !bytes && i < count; i++)
++			bytes = intercept_ask(env, pages[i], original, "GET", "", FALSE);
++		if (bytes) {
++			g_autoptr(GBytes) body = NULL;
++			g_auto(GStrv) head = intercept_parse(bytes, &body);
++			if (head[0] && atoi(head[0]) < 400) {
++				size = g_bytes_get_size(body);
++				stream = g_memory_input_stream_new_from_bytes(body);
++			}
++		}
++	} else {
++		g_autoptr(GUri) parsed = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
++		(*env)->PushLocalFrame(env, 16);
++		jobject this = NULL; // the app has one set of assets, so any of its WebViews will do
++		g_mutex_lock(&intercept_lock);
++		for (guint i = 0; !this && i < count; i++) {
++			jweak weak = g_hash_table_lookup(intercept_pages, GUINT_TO_POINTER(pages[i]));
++			this = weak ? (*env)->NewLocalRef(env, weak) : NULL;
++		}
++		g_mutex_unlock(&intercept_lock);
++		gboolean is_asset;
++		if (parsed && this)
++			stream = asset_open(env, this, g_uri_get_path(parsed), &size, &is_asset, NULL);
++		(*env)->PopLocalFrame(env, NULL);
++	}
++	g_clear_pointer(&bytes, g_bytes_unref);
++	g_autofree char *length = g_strdup_printf("%" G_GOFFSET_FORMAT "\n", stream ? size : -1);
++	if (!g_output_stream_write_all(out, length, strlen(length), NULL, NULL, NULL))
++		return FALSE;
++	return !stream || g_output_stream_splice(out, stream, G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE, NULL, NULL) == size;
++}
++
+ /* The relative URLs in an intercepted response: WebKit would resolve them against the atl-intercept: URL the response
+  * came from. They are replaced with the URLs they have on Android. */
+ static void absolute_specifier(const GMatchInfo *match, GString *result, const char *base)
+@@ -1912,6 +1996,7 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 		webkit_web_context_register_uri_scheme(webkit_web_view_get_context(WEBKIT_WEB_VIEW(webview)), "android-asset", asset_uri_scheme_request_cb, NULL, NULL);
+ 		webkit_security_manager_register_uri_scheme_as_local(webkit_web_context_get_security_manager(webkit_web_view_get_context(WEBKIT_WEB_VIEW(webview))), "android-asset");
+ 		WebKitWebContext *web_context = webkit_web_view_get_context(WEBKIT_WEB_VIEW(webview));
++		webkit_security_manager_register_uri_scheme_as_cors_enabled(webkit_web_context_get_security_manager(web_context), "android-asset");
+ 		webkit_web_context_register_uri_scheme(web_context, JAVA_BRIDGE_SCHEME, java_bridge_request_cb, NULL, NULL);
+ 		webkit_security_manager_register_uri_scheme_as_cors_enabled(webkit_web_context_get_security_manager(web_context), JAVA_BRIDGE_SCHEME);
+ 		webkit_security_manager_register_uri_scheme_as_secure(webkit_web_context_get_security_manager(web_context), JAVA_BRIDGE_SCHEME);
+diff --git a/src/api-impl/android/view/MotionEvent.java b/src/api-impl/android/view/MotionEvent.java
+index ff183a3..5076a35 100644
+--- a/src/api-impl/android/view/MotionEvent.java
++++ b/src/api-impl/android/view/MotionEvent.java
+@@ -1588,6 +1588,12 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 		return ev;
+ 	}
+ 
++	/* AOSP's validatePointerIndex(); apps catch this when a finger has left */
++	private void checkPointerIndex(int pointerIndex) {
++		if (pointerIndex < 0 || pointerIndex >= ids.length)
++			throw new IllegalArgumentException("pointerIndex out of range");
++	}
++
+ 	private static final int MAX_POINTERS = 16;
+ 	private static final int MAX_SAMPLES = 0xFFFF; // UINT16_MAX, Input.h
+ 
+@@ -1701,6 +1707,9 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 	                                 PointerCoords[] pointerCoords, int metaState, int buttonState,
+ 	                                 float xPrecision, float yPrecision, int deviceId,
+ 	                                 int edgeFlags, int source, int flags) {
++		// as AOSP's nativeInitialize(); React Native's gestures catch this
++		if (pointerCount < 1 || pointerCount > MAX_POINTERS)
++			throw new IllegalArgumentException("pointerCount must be 1.." + MAX_POINTERS);
+ 		MotionEvent ev = obtain();
+ 		// ev.mNativePtr = nativeInitialize(ev.mNativePtr,
+ 		//                                  deviceId, source, action, flags, edgeFlags, metaState, buttonState,
+@@ -2352,6 +2361,7 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 	 */
+ 	@Export
+ 	public final int getPointerId(int pointerIndex) {
++		checkPointerIndex(pointerIndex);
+ 		return ids[pointerIndex];
+ 	}
+ 
+@@ -2403,6 +2413,7 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 	 */
+ 	@Export("getXAt")
+ 	public final float getX(int pointerIndex) {
++		checkPointerIndex(pointerIndex);
+ 		return coords[4 * pointerIndex + X_OFFSET];
+ 	}
+ 
+@@ -2419,14 +2430,17 @@ public final class MotionEvent extends InputEvent implements Parcelable {
+ 	 */
+ 	@Export("getYAt")
+ 	public final float getY(int pointerIndex) {
++		checkPointerIndex(pointerIndex);
+ 		return coords[4 * pointerIndex + Y_OFFSET];
+ 	}
+ 
+ 	public final float getRawX(int pointerIndex) {
++		checkPointerIndex(pointerIndex);
+ 		return coords[4 * pointerIndex + RAW_X_OFFSET];
+ 	}
+ 
+ 	public final float getRawY(int pointerIndex) {
++		checkPointerIndex(pointerIndex);
+ 		return coords[4 * pointerIndex + RAW_Y_OFFSET];
+ 	}
+ 
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 841d4d4..62cb772 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -2014,6 +2014,23 @@ public class Window {
+ 		dispatchWindowAttributesChanged(attrs);
+ 	}
+ 
++	/* AOSP Window: hints to the display's frame rate chooser */
++	public void setFrameRateBoostOnTouchEnabled(boolean enabled) {
++		getAttributes().setFrameRateBoostOnTouchEnabled(enabled);
++	}
++
++	public boolean getFrameRateBoostOnTouchEnabled() {
++		return getAttributes().getFrameRateBoostOnTouchEnabled();
++	}
++
++	public void setFrameRatePowerSavingsBalanced(boolean enabled) {
++		getAttributes().setFrameRatePowerSavingsBalanced(enabled);
++	}
++
++	public boolean isFrameRatePowerSavingsBalanced() {
++		return getAttributes().isFrameRatePowerSavingsBalanced();
++	}
++
+ 	public void setWindowAnimations(int resId) {
+ 		params.windowAnimations = resId;
+ 		dispatchWindowAttributesChanged(params);
+diff --git a/src/webext/atl_gst_asset.c b/src/webext/atl_gst_asset.c
+new file mode 100644
+index 0000000..904f1e4
+--- /dev/null
++++ b/src/webext/atl_gst_asset.c
+@@ -0,0 +1,195 @@
++/* GStreamer source for android-asset: and atl-intercept: URLs, in WebKit's web process: the sound and video files that
++ * the pages of an app name relatively (<audio src="click.mp3"> in file:///android_asset/index.html, or in a page that
++ * the app itself answers in shouldInterceptRequest(), as Capacitor's do).
++ *
++ * WebKit fetches only http(s): and blob: media itself and hands every other URL to GStreamer. The app process reads the
++ * file, as it does for pictures and scripts (media_reply() in android_webkit_WebView.c): "A\t<URL>\n" on a connection of
++ * its own to the socket of atl_webext.c, answered by "<length>\n<bytes>", or by "-1\n" if there is no such file. */
++
++#define _GNU_SOURCE
++#include <fcntl.h>
++#include <string.h>
++#include <unistd.h>
++#include <gio/gio.h>
++#include <gio/gunixsocketaddress.h>
++#include <gst/base/gstbasesrc.h>
++#include <gst/gst.h>
++
++struct _AtlAssetSrc {
++	GstBaseSrc parent;
++	char *uri;
++	GBytes *bytes; // the whole file, between start() and stop()
++};
++
++G_DECLARE_FINAL_TYPE(AtlAssetSrc, atl_asset_src, ATL, ASSET_SRC, GstBaseSrc)
++
++static GstStaticPadTemplate src_template = GST_STATIC_PAD_TEMPLATE("src", GST_PAD_SRC, GST_PAD_ALWAYS, GST_STATIC_CAPS_ANY);
++
++static GBytes *fetch(const char *uri, GError **error)
++{
++	const char *socket = g_getenv("ATL_WEBEXT_SOCKET");
++	if (!socket) {
++		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED, "no connection to the app");
++		return NULL;
++	}
++	g_autoptr(GSocketClient) client = g_socket_client_new();
++	// named by the file descriptor of its folder, as in atl_webext.c
++	g_autofree char *dir = g_path_get_dirname(socket);
++	g_autofree char *name = g_path_get_basename(socket);
++	int dir_fd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
++	g_autofree char *short_path = g_strdup_printf("/proc/self/fd/%d/%s", dir_fd, name);
++	g_autoptr(GSocketAddress) address = g_unix_socket_address_new(short_path);
++	g_autoptr(GSocketConnection) connection = g_socket_client_connect(client, G_SOCKET_CONNECTABLE(address), NULL, error);
++	if (dir_fd >= 0)
++		close(dir_fd);
++	if (!connection)
++		return NULL;
++	g_socket_set_timeout(g_socket_connection_get_socket(connection), 10);
++	g_autofree char *line = g_strconcat("A\t", uri, "\n", NULL);
++	if (!g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(connection)), line, strlen(line), NULL, NULL, error))
++		return NULL;
++	g_autoptr(GDataInputStream) in = g_data_input_stream_new(g_io_stream_get_input_stream(G_IO_STREAM(connection)));
++	g_autofree char *length_line = g_data_input_stream_read_line(in, NULL, NULL, error);
++	if (!length_line)
++		return NULL;
++	gint64 length = g_ascii_strtoll(length_line, NULL, 10);
++	if (length < 0) {
++		g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "%s not found", uri);
++		return NULL;
++	}
++	char *data = g_try_malloc(length + 1);
++	gsize got = 0;
++	if (!data) {
++		g_set_error(error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "%s is too large", uri);
++		return NULL;
++	}
++	if (!g_input_stream_read_all(G_INPUT_STREAM(in), data, length, &got, NULL, error)) {
++		g_free(data);
++		return NULL;
++	}
++	return g_bytes_new_take(data, got);
++}
++
++static gboolean atl_asset_src_start(GstBaseSrc *base)
++{
++	AtlAssetSrc *self = ATL_ASSET_SRC(base);
++	g_autoptr(GError) error = NULL;
++	if (self->uri && !strpbrk(self->uri, "\r\n"))
++		self->bytes = fetch(self->uri, &error);
++	if (!self->bytes) {
++		GST_ELEMENT_ERROR(self, RESOURCE, NOT_FOUND, (NULL), ("%s", error ? error->message : "no URI"));
++		return FALSE;
++	}
++	return TRUE;
++}
++
++static gboolean atl_asset_src_stop(GstBaseSrc *base)
++{
++	g_clear_pointer(&ATL_ASSET_SRC(base)->bytes, g_bytes_unref);
++	return TRUE;
++}
++
++static gboolean atl_asset_src_get_size(GstBaseSrc *base, guint64 *size)
++{
++	AtlAssetSrc *self = ATL_ASSET_SRC(base);
++	if (!self->bytes)
++		return FALSE;
++	*size = g_bytes_get_size(self->bytes);
++	return TRUE;
++}
++
++static gboolean atl_asset_src_is_seekable(GstBaseSrc *base)
++{
++	return TRUE;
++}
++
++static GstFlowReturn atl_asset_src_create(GstBaseSrc *base, guint64 offset, guint length, GstBuffer **buffer)
++{
++	AtlAssetSrc *self = ATL_ASSET_SRC(base);
++	gsize size = g_bytes_get_size(self->bytes);
++	if (offset >= size)
++		return GST_FLOW_EOS;
++	length = MIN(length, size - offset);
++	g_autoptr(GBytes) part = g_bytes_new_from_bytes(self->bytes, offset, length);
++	GstBuffer *result = gst_buffer_new_wrapped_bytes(part);
++	GST_BUFFER_OFFSET(result) = offset;
++	GST_BUFFER_OFFSET_END(result) = offset + length;
++	if (*buffer) { // the caller's own memory, in pull mode
++		gst_buffer_fill(*buffer, 0, g_bytes_get_data(part, NULL), length);
++		gst_buffer_set_size(*buffer, length);
++		gst_buffer_unref(result);
++	} else {
++		*buffer = result;
++	}
++	return GST_FLOW_OK;
++}
++
++static GstURIType uri_get_type(GType type)
++{
++	return GST_URI_SRC;
++}
++
++static const gchar *const *uri_get_protocols(GType type)
++{
++	static const gchar *const protocols[] = { "android-asset", "atl-intercept", NULL };
++	return protocols;
++}
++
++static gchar *uri_get_uri(GstURIHandler *handler)
++{
++	return g_strdup(ATL_ASSET_SRC(handler)->uri);
++}
++
++static gboolean uri_set_uri(GstURIHandler *handler, const gchar *uri, GError **error)
++{
++	AtlAssetSrc *self = ATL_ASSET_SRC(handler);
++	if (GST_STATE(self) > GST_STATE_READY) {
++		g_set_error_literal(error, GST_URI_ERROR, GST_URI_ERROR_BAD_STATE, "the file is open");
++		return FALSE;
++	}
++	g_free(self->uri);
++	self->uri = g_strdup(uri);
++	return TRUE;
++}
++
++static void uri_handler_init(gpointer interface, gpointer data)
++{
++	GstURIHandlerInterface *handler = interface;
++	handler->get_type = uri_get_type;
++	handler->get_protocols = uri_get_protocols;
++	handler->get_uri = uri_get_uri;
++	handler->set_uri = uri_set_uri;
++}
++
++G_DEFINE_FINAL_TYPE_WITH_CODE(AtlAssetSrc, atl_asset_src, GST_TYPE_BASE_SRC, G_IMPLEMENT_INTERFACE(GST_TYPE_URI_HANDLER, uri_handler_init))
++
++static void atl_asset_src_finalize(GObject *object)
++{
++	g_free(ATL_ASSET_SRC(object)->uri);
++	G_OBJECT_CLASS(atl_asset_src_parent_class)->finalize(object);
++}
++
++static void atl_asset_src_class_init(AtlAssetSrcClass *class)
++{
++	GstBaseSrcClass *base = GST_BASE_SRC_CLASS(class);
++	G_OBJECT_CLASS(class)->finalize = atl_asset_src_finalize;
++	base->start = atl_asset_src_start;
++	base->stop = atl_asset_src_stop;
++	base->get_size = atl_asset_src_get_size;
++	base->is_seekable = atl_asset_src_is_seekable;
++	base->create = atl_asset_src_create;
++	gst_element_class_add_static_pad_template(GST_ELEMENT_CLASS(class), &src_template);
++	gst_element_class_set_static_metadata(GST_ELEMENT_CLASS(class), "Android asset source", "Source/File", "Reads the files of an Android app for its web pages", "Android Translation Layer");
++}
++
++static void atl_asset_src_init(AtlAssetSrc *self)
++{
++}
++
++static gboolean plugin_init(GstPlugin *plugin)
++{
++	return gst_element_register(plugin, "atlassetsrc", GST_RANK_PRIMARY, atl_asset_src_get_type());
++}
++
++#define PACKAGE "android_translation_layer"
++GST_PLUGIN_DEFINE(GST_VERSION_MAJOR, GST_VERSION_MINOR, atlasset, "Files of Android apps for their web pages", plugin_init, "1.0", "GPL", "Android Translation Layer", "https://gitlab.com/android_translation_layer/android_translation_layer")
+diff --git a/src/webext/atl_webext.c b/src/webext/atl_webext.c
+index ce35d71..70d281b 100644
+--- a/src/webext/atl_webext.c
++++ b/src/webext/atl_webext.c
+@@ -212,6 +212,9 @@ G_MODULE_EXPORT void webkit_web_process_extension_initialize_with_user_data(WebK
+ 		lost_connection(error);
+ 		return;
+ 	}
++	// for atl_gst_asset.c, and WebKit's permission to give these URLs to GStreamer
++	g_setenv("ATL_WEBEXT_SOCKET", g_variant_get_string(user_data, NULL), TRUE);
++	g_setenv("WEBKIT_GST_ALLOWED_URI_PROTOCOLS", "android-asset,atl-intercept", TRUE);
+ 	/* a page waits for each answer: an app that does not answer at all costs it this long once */
+ 	g_socket_set_timeout(g_socket_connection_get_socket(connection), 10);
+ 	replies = g_data_input_stream_new(g_io_stream_get_input_stream(G_IO_STREAM(connection)));

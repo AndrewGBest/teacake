@@ -755,19 +755,26 @@ steps = ["see Server address"]
 [[app]]
 name = "Smouldering Durtles"
 package = "com.smouldering_durtles.wk"
-kind = "education"
+kind = "learning"
 steps = ["see Welcome to Smouldering", "see valid API token"]
 
 # its engine is a Go program for ARM; the headings stick out of their cards
 [[app]]
 name = "ArrowLoop"
 package = "arrowloop.halleluja.design"
-kind = "file sync"
+kind = "tool"
 steps = ["see Overview", "tap Jobs", "see No jobs yet", "tap Settings", "see THIS PHONE"]
 
 # reads the contacts of a work profile at its start
 [[app]]
 name = "KISS Launcher"
 package = "fr.neamar.kiss"
-kind = "launcher"
+kind = "tool"
 steps = ["see Search anything"]
+
+# a web page in the app that reads its own files and waits for its sounds
+[[app]]
+name = "Lecture français"
+package = "org.malinux.lectureFrancais.actLecture"
+kind = "learning"
+steps = ["see Niveau", "tap Niveau 1", "see marmite|malade|lune|papa"]

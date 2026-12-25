@@ -247,8 +247,16 @@ fn read_element(found: &mut Manifest, element: &str, attributes: &[Attribute]) {
                 found.split_required |= a.value != 0;
             }
             ("application", Some(ATTR_LABEL), _) => found.label = a.text(),
-            ("action", Some(ATTR_NAME), _) => {
-                found.has_start |= a.text.as_deref() == Some("android.intent.action.MAIN");
+            // MAIN alone does not start an app from a menu
+            ("category", Some(ATTR_NAME), _) => {
+                found.has_start |= matches!(
+                    a.text.as_deref(),
+                    Some(
+                        "android.intent.category.LAUNCHER"
+                            | "android.intent.category.LEANBACK_LAUNCHER"
+                            | "android.intent.category.HOME"
+                    )
+                );
             }
             _ => {}
         }
