@@ -49,6 +49,10 @@ def main():
             if mirror := MIRRORS.get(part.get("url")):
                 part["mirror-urls"] = [part["url"]]
                 part["url"] = mirror
+            # A commit says it all, and stays valid when its branch moves on.
+            if part.get("commit"):
+                part.pop("branch", None)
+                part.pop("tag", None)
         if module["name"] == "apk-starter":
             continue
         for patch in sorted((HERE / "patches" / module["name"]).glob("*.patch")):
