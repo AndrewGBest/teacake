@@ -1,0 +1,169 @@
+From 6d0f504fd4647749657f0ce8f0c66491822c05b7 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 23:15:20 +0000
+Subject: [PATCH] Pictures, views and drawings scaled to nothing never stop
+ cairo from drawing the window
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../graphics/android_atl_GskCanvas.c          |  4 +--
+ src/api-impl-jni/util.c                       | 24 +++++++++++-------
+ src/api-impl-jni/util.h                       |  2 +-
+ src/api-impl/android/atl/GskCanvas.java       | 25 +++++++++++++------
+ 4 files changed, 35 insertions(+), 20 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index 50cf9ed..75ddc80 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -27,9 +27,9 @@ JNIEXPORT jboolean JNICALL Java_android_atl_GskCanvas_native_1wants_1bitmap_1sca
+ 	return atl_snapshot_wants_texture_scale();
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1set_1bitmap_1scale(JNIEnv *env, jclass this_class, jfloat scale)
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1set_1bitmap_1scale(JNIEnv *env, jclass this_class, jfloat scale_x, jfloat scale_y)
+ {
+-	atl_snapshot_texture_scale(scale);
++	atl_snapshot_texture_scale(scale_x, scale_y);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawBitmap__JJIIIIJ(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong texture_ptr, jint x, jint y, jint width, jint height, jlong paint_ptr)
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index eb24c64..f70f958 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -442,11 +442,12 @@ static GdkTexture *halve_texture(GdkTexture *texture)
+ }
+ 
+ /* the scale from the coordinates of the next atl_snapshot_append_texture() in this thread to pixels; 0: unknown */
+-static __thread float next_texture_scale;
++static __thread float next_texture_scale[2];
+ 
+-void atl_snapshot_texture_scale(float scale)
++void atl_snapshot_texture_scale(float scale_x, float scale_y)
+ {
+-	next_texture_scale = scale * MAX(atl_display_info.scale_factor, 1);
++	next_texture_scale[0] = scale_x * MAX(atl_display_info.scale_factor, 1);
++	next_texture_scale[1] = scale_y * MAX(atl_display_info.scale_factor, 1);
+ }
+ 
+ gboolean atl_snapshot_wants_texture_scale(void)
+@@ -459,11 +460,14 @@ gboolean atl_snapshot_wants_texture_scale(void)
+  * of it; a picture of some size is drawn from its pixels instead. */
+ void atl_snapshot_append_texture(GtkSnapshot *snapshot, GdkTexture *texture, const graphene_rect_t *bounds)
+ {
+-	float w = bounds->size.width, h = bounds->size.height, scale = next_texture_scale;
+-	next_texture_scale = 0;
++	float w = bounds->size.width, h = bounds->size.height;
++	float scale_x = next_texture_scale[0], scale_y = next_texture_scale[1];
++	next_texture_scale[0] = next_texture_scale[1] = 0;
+ 	int width = gdk_texture_get_width(texture), height = gdk_texture_get_height(texture);
+ 	if (!(w > 0 && h > 0 && isfinite(w) && isfinite(h) && isfinite(bounds->origin.x) && isfinite(bounds->origin.y)))
+ 		return;
++	if (scale_x > 0 && scale_y > 0 && MIN(w * scale_x, h * scale_y) < 0.01f) // nor for such a small one: cairo's number format overflows
++		return;
+ 	if (!draws_with_cairo() || !GDK_IS_MEMORY_TEXTURE(texture) || (gint64)width * height < CAIRO_SURFACE_MIN_PIXELS
+ 	    || width > G_MAXSHORT || height > G_MAXSHORT || G_BYTE_ORDER != G_LITTLE_ENDIAN) {
+ 		gtk_snapshot_append_texture(snapshot, texture, bounds);
+@@ -473,8 +477,8 @@ void atl_snapshot_append_texture(GtkSnapshot *snapshot, GdkTexture *texture, con
+ 	/* A picture shown at less than half its size is drawn from a copy that is halved as often as that takes, like the
+ 	 * mipmaps of a graphics card. cairo would go through all of its pixels each time. */
+ 	int level = 0;
+-	if (scale > 0)
+-		for (float ratio = MIN(width / (w * scale), height / (h * scale)); ratio >= 2 && level < 12; ratio /= 2)
++	if (scale_x > 0 && scale_y > 0)
++		for (float ratio = MIN(width / (w * scale_x), height / (h * scale_y)); ratio >= 2 && level < 12; ratio /= 2)
+ 			level++;
+ 
+ 	/* converted once for as long as something shows it: the texture has a weak reference, the drawn node one of its own */
+@@ -521,7 +525,7 @@ void atl_snapshot_append_texture(GtkSnapshot *snapshot, GdkTexture *texture, con
+ 	cairo_pattern_t *pattern = cairo_pattern_create_for_surface(surface);
+ 	cairo_surface_destroy(surface);
+ 	cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
+-	if (scale > 0) // the default looks at more pixels to make a picture smaller, which the copy has done
++	if (scale_x > 0) // the default looks at more pixels to make a picture smaller, which the copy has done
+ 		cairo_pattern_set_filter(pattern, CAIRO_FILTER_BILINEAR);
+ 	cairo_matrix_t matrix;
+ 	cairo_matrix_init_scale(&matrix, gdk_texture_get_width(pixels) / w, gdk_texture_get_height(pixels) / h);
+@@ -1046,7 +1050,9 @@ void atl_snapshot_concat_matrix(GtkSnapshot *snapshot, const graphene_matrix_t *
+ 			return;
+ 		}
+ 	}
+-	gtk_snapshot_transform_matrix(snapshot, matrix);
++	GskTransform *transform = atl_transform_matrix(NULL, matrix, 0, 0);
++	gtk_snapshot_transform(snapshot, transform);
++	gsk_transform_unref(transform);
+ }
+ 
+ /* Touch targets per window, as AOSP's InputDispatcher keeps them: a pointer's gesture belongs to the
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index c3c3efe..ef4bad7 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -75,7 +75,7 @@ static inline float atl_view_scale(float factor)
+ 	return isfinite(factor) && fabsf(factor) >= ATL_MIN_VIEW_SCALE ? factor : 0;
+ }
+ void atl_snapshot_append_texture(GtkSnapshot *snapshot, GdkTexture *texture, const graphene_rect_t *bounds);
+-void atl_snapshot_texture_scale(float scale);
++void atl_snapshot_texture_scale(float scale_x, float scale_y);
+ gboolean atl_snapshot_wants_texture_scale(void);
+ GdkTexture *atl_texture_for_renderer(GdkTexture *texture);
+ /* the factor of a scaling: with NaN or infinity cairo stops drawing the whole window */
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index 9fc0288..6c4e0f4 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -309,14 +309,25 @@ public class GskCanvas extends DisplayListCanvas {
+ 
+ 	@Override
+ 	public void scale(float sx, float sy) {
+-		native_scale(snapshot, sx, sy);
++		/* A scale of zero (or NaN) leaves nothing of what is drawn. GSK's renderers cannot draw below such a matrix. */
++		if (!(sx != 0 && sy != 0)) {
++			clipRect(0, 0, 0, 0);
++		} else {
++			native_scale(snapshot, sx, sy);
++		}
+ 		state_stack.peek().preScale(sx, sy);
+ 	}
+ 
+ 	@Override
+ 	public void concat(Matrix matrix) {
+ 		if (matrix != null) {
+-			native_concat(snapshot, matrix.native_instance);
++			float[] m = new float[9];
++			matrix.getValues(m);
++			float det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
++			if (det == 0 || det != det) // as in scale()
++				clipRect(0, 0, 0, 0);
++			else
++				native_concat(snapshot, matrix.native_instance);
+ 			state_stack.peek().preConcat(matrix);
+ 		}
+ 	}
+@@ -387,12 +398,10 @@ public class GskCanvas extends DisplayListCanvas {
+ 		}
+ 		/* under the bitmap's lock: another thread may change its pixels meanwhile (see Bitmap) */
+ 		synchronized (bitmap) {
+-			if (WANTS_BITMAP_SCALE && !(this instanceof CairoCanvas) && bitmap.getWidth() * bitmap.getHeight() >= 128 * 128) {
+-				Matrix matrix = new Matrix();
+-				getMatrix(matrix);
++			if (WANTS_BITMAP_SCALE && !(this instanceof CairoCanvas)) {
+ 				float[] m = new float[9];
+-				matrix.getValues(m);
+-				native_set_bitmap_scale((float)Math.max(Math.hypot(m[0], m[3]), Math.hypot(m[1], m[4])));
++				state_stack.peek().getValues(m);
++				native_set_bitmap_scale((float)Math.hypot(m[0], m[3]), (float)Math.hypot(m[1], m[4]));
+ 			}
+ 			if (src == null)
+ 				native_drawBitmap(snapshot, imageOf(bitmap), dst.left, dst.top, dst.width(), dst.height(), paint != null ? paint.paint : default_paint.paint);
+@@ -752,7 +761,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 	/* without a graphics card the size in which a bitmap appears is needed to draw it quickly */
+ 	private static final boolean WANTS_BITMAP_SCALE = native_wants_bitmap_scale();
+ 	private static native boolean native_wants_bitmap_scale();
+-	private static native void native_set_bitmap_scale(float scale);
++	private static native void native_set_bitmap_scale(float scale_x, float scale_y);
+ 	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, long paint);
+ 	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, int src_x, int src_y, int src_width, int src_height, long paint);
+ 	protected native void native_strokeRect(long snapshot, float left, float top, float right, float bottom, long paint);

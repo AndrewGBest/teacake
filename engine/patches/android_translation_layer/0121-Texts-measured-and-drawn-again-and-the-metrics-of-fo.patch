@@ -1,0 +1,411 @@
+From fd45152ef0aa0f79ada3bdc6a83958e1fd31278a Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 22:46:03 +0000
+Subject: [PATCH] Texts measured and drawn again and the metrics of fonts come
+ from a cache
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/graphics/AndroidPaint.h      |   4 +
+ .../graphics/android_atl_CairoCanvas.c        |   8 +-
+ .../graphics/android_atl_GskCanvas.c          |   8 +-
+ .../graphics/android_graphics_Paint.c         | 292 ++++++++++++++----
+ 4 files changed, 237 insertions(+), 75 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/AndroidPaint.h b/src/api-impl-jni/graphics/AndroidPaint.h
+index 29d3924..44580bd 100644
+--- a/src/api-impl-jni/graphics/AndroidPaint.h
++++ b/src/api-impl-jni/graphics/AndroidPaint.h
+@@ -73,6 +73,10 @@ struct android_shaped_glyph {
+ void android_paint_shape_run(struct AndroidPaint *paint, const jchar *text, int len, int start, int end, bool rtl,
+                              float *advances, GArray *glyphs_out, float *total);
+ 
++/* a line of text (Java's UTF-16) laid out with the paint's font, letter spacing and, for decorated, its underline and
++ * strike through, for Canvas.drawText(). It can come from a cache: a new reference, not to be changed. */
++PangoLayout *android_paint_text_layout(struct AndroidPaint *paint, PangoContext *context, JNIEnv *env, jstring text, bool decorated);
++
+ /* Paint.setLetterSpacing as a Pango attribute over the whole text (Pango wants absolute units) */
+ static inline void android_paint_apply_letter_spacing(PangoLayout *layout, struct AndroidPaint *paint)
+ {
+diff --git a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+index f3710c8..1472f1b 100644
+--- a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+@@ -447,13 +447,7 @@ JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawText(JNIEnv *env
+ {
+ 	struct canvas *c = _PTR(canvas_ptr);
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoLayout *layout = pango_layout_new(android_paint_pango_context(paint, paint->font));
+-	pango_layout_set_font_description(layout, paint->font);
+-	android_paint_apply_letter_spacing(layout, paint);
+-	const char *str = (*env)->GetStringUTFChars(env, text, NULL);
+-	pango_layout_set_text(layout, str, -1);
+-	(*env)->ReleaseStringUTFChars(env, text, str);
+-	android_paint_apply_text_decoration(layout, paint);
++	PangoLayout *layout = android_paint_text_layout(paint, android_paint_pango_context(paint, paint->font), env, text, true);
+ 	PangoRectangle rect;
+ 	pango_layout_get_pixel_extents(layout, NULL, &rect);
+ 	y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index f0b0563..cce413e 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -545,13 +545,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawText(JNIEnv *env,
+ {
+ 	GdkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoLayout *layout = pango_layout_new(android_paint_pango_context(paint, paint->font));
+-	pango_layout_set_font_description(layout, paint->font);
+-	android_paint_apply_letter_spacing(layout, paint);
+-	const char *str = (*env)->GetStringUTFChars(env, text, NULL);
+-	pango_layout_set_text(layout, str, -1);
+-	(*env)->ReleaseStringUTFChars(env, text, str);
+-	android_paint_apply_text_decoration(layout, paint);
++	PangoLayout *layout = android_paint_text_layout(paint, android_paint_pango_context(paint, paint->font), env, text, true);
+ 	PangoRectangle rect;
+ 	pango_layout_get_pixel_extents(layout, NULL, &rect);
+ 	y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 8d253ea..3160f4d 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -210,15 +210,184 @@ JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1set_1color_1filter(JN
+ 	color_filter_from_matrix(m, &paint->color_matrix, &paint->color_offset);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text_ptr, jobject bounds)
++/* a copy of the UTF-16 text with unpaired surrogates replaced by U+FFFD (same length, so indices stay valid) */
++static gunichar2 *utf16_sanitized(const jchar *text, int len)
+ {
+-	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoLayout *layout = pango_layout_new(atl_pango_context());
++	gunichar2 *buf = g_new(gunichar2, len + 1);
++	for (int i = 0; i < len; i++) {
++		jchar c = text[i];
++		if (c >= 0xD800 && c <= 0xDBFF) {
++			if (i + 1 < len && text[i + 1] >= 0xDC00 && text[i + 1] <= 0xDFFF) {
++				buf[i] = c;
++				buf[i + 1] = text[i + 1];
++				i++;
++				continue;
++			}
++			c = 0xFFFD;
++		} else if (c >= 0xDC00 && c <= 0xDFFF) {
++			c = 0xFFFD;
++		}
++		buf[i] = c;
++	}
++	buf[len] = 0;
++	return buf;
++}
++
++/* Apps measure and draw the same texts again and again (a game all of them for every picture), and ask for the font's
++ * metrics each time, for which Pango shapes sample texts. Like Minikin's LayoutCache on Android this keeps the last
++ * results. Each thread has its own, as Pango's objects belong to a thread. There are two generations: a text that is
++ * found in the older one moves to the younger, and when that is full the older one is dropped. */
++enum text_result { TEXT_LAYOUT, TEXT_ADVANCES, TEXT_METRICS };
++
++struct text_entry {
++	/* the key */
++	guint hash;
++	enum text_result kind;
++	bool rtl, underline, strike_thru;
++	float letter_spacing;
++	PangoContext *context; /* only compared, the entries go when it changes */
++	PangoFontDescription *font;
++	int start, end;
++	int len; /* in UTF-16 units */
++	const jchar *text;
++	/* the results */
++	PangoLayout *layout;
++	float total;
++	float *advances;
++	float height, ascent, descent, top, bottom;
++};
++
++struct text_cache {
++	PangoContext *context;
++	guint serial;
++	GHashTable *young, *old;
++};
++
++#define TEXT_CACHE_ENTRIES 200 /* in a generation */
++#define TEXT_CACHE_MAX_LEN 256
++
++static guint text_entry_hash(gconstpointer e)
++{
++	return ((const struct text_entry *)e)->hash;
++}
++
++static gboolean text_entry_equal(gconstpointer ap, gconstpointer bp)
++{
++	const struct text_entry *a = ap, *b = bp;
++	return a->hash == b->hash && a->kind == b->kind && a->rtl == b->rtl && a->underline == b->underline
++	    && a->strike_thru == b->strike_thru && a->letter_spacing == b->letter_spacing && a->context == b->context
++	    && a->start == b->start && a->end == b->end && a->len == b->len
++	    && !memcmp(a->text, b->text, a->len * sizeof(jchar)) && pango_font_description_equal(a->font, b->font);
++}
++
++static void text_entry_free(gpointer p)
++{
++	struct text_entry *e = p;
++	pango_font_description_free(e->font);
++	g_clear_object(&e->layout);
++	g_free(e->advances);
++	g_free((gpointer)e->text);
++	g_free(e);
++}
++
++static void text_cache_free(gpointer p)
++{
++	struct text_cache *cache = p;
++	g_hash_table_unref(cache->young);
++	g_hash_table_unref(cache->old);
++	g_free(cache);
++}
++
++static GPrivate thread_text_cache = G_PRIVATE_INIT(text_cache_free);
++
++/* the entry for a key; for a new one *found is false, and the caller fills in the results. It stays valid until the
++ * next call. */
++static struct text_entry *text_cache_get(struct text_entry *key, bool *found)
++{
++	struct text_cache *cache = g_private_get(&thread_text_cache);
++	PangoContext *context = atl_pango_context();
++	guint serial = pango_context_get_serial(context); /* changes with the fonts */
++	if (!cache) {
++		cache = g_new0(struct text_cache, 1);
++		cache->young = g_hash_table_new_full(text_entry_hash, text_entry_equal, text_entry_free, NULL);
++		cache->old = g_hash_table_new_full(text_entry_hash, text_entry_equal, text_entry_free, NULL);
++		g_private_set(&thread_text_cache, cache);
++	} else if (cache->context != context || cache->serial != serial) {
++		g_hash_table_remove_all(cache->young);
++		g_hash_table_remove_all(cache->old);
++	}
++	cache->context = context;
++	cache->serial = serial;
++
++	guint hash = pango_font_description_hash(key->font) * 31 + key->kind;
++	for (int i = 0; i < key->len; i++)
++		hash = hash * 31 + key->text[i];
++	key->hash = hash;
++	struct text_entry *entry = g_hash_table_lookup(cache->young, key);
++	*found = true;
++	if (entry)
++		return entry;
++	entry = g_hash_table_lookup(cache->old, key);
++	if (entry) {
++		g_hash_table_steal(cache->old, entry);
++	} else {
++		*found = false;
++		entry = g_memdup2(key, sizeof(*key));
++		entry->font = pango_font_description_copy(key->font);
++		entry->text = g_memdup2(key->text, key->len * sizeof(jchar));
++	}
++	if (g_hash_table_size(cache->young) >= TEXT_CACHE_ENTRIES) {
++		GHashTable *full = cache->young;
++		cache->young = cache->old;
++		cache->old = full;
++		g_hash_table_remove_all(cache->young);
++	}
++	g_hash_table_add(cache->young, entry);
++	return entry;
++}
++
++static PangoLayout *new_text_layout(struct AndroidPaint *paint, PangoContext *context, const jchar *chars, int len, bool decorated)
++{
++	PangoLayout *layout = pango_layout_new(context);
+ 	pango_layout_set_font_description(layout, paint->font);
+ 	android_paint_apply_letter_spacing(layout, paint);
+-	const char *str = (*env)->GetStringUTFChars(env, text_ptr, NULL);
+-	pango_layout_set_text(layout, str, -1);
+-	(*env)->ReleaseStringUTFChars(env, text_ptr, str);
++	/* Pango rejects the whole text for one unpaired surrogate */
++	gunichar2 *buf = utf16_sanitized(chars, len);
++	glong bytes = 0;
++	gchar *str = g_utf16_to_utf8(buf, len, NULL, &bytes, NULL);
++	g_free(buf);
++	pango_layout_set_text(layout, str ? str : "", str ? bytes : 0);
++	g_free(str);
++	if (decorated)
++		android_paint_apply_text_decoration(layout, paint);
++	return layout;
++}
++
++PangoLayout *android_paint_text_layout(struct AndroidPaint *paint, PangoContext *context, JNIEnv *env, jstring text, bool decorated)
++{
++	int len = (*env)->GetStringLength(env, text);
++	if (len > TEXT_CACHE_MAX_LEN) {
++		const jchar *chars = (*env)->GetStringChars(env, text, NULL);
++		PangoLayout *layout = new_text_layout(paint, context, chars, len, decorated);
++		(*env)->ReleaseStringChars(env, text, chars);
++		return layout;
++	}
++	jchar chars[TEXT_CACHE_MAX_LEN];
++	(*env)->GetStringRegion(env, text, 0, len, chars);
++	bool found;
++	struct text_entry *entry = text_cache_get(&(struct text_entry){
++		.kind = TEXT_LAYOUT, .context = context, .font = paint->font, .letter_spacing = paint->letter_spacing,
++		.underline = decorated && paint->underline, .strike_thru = decorated && paint->strike_thru,
++		.len = len, .text = chars}, &found);
++	if (!found)
++		entry->layout = new_text_layout(paint, context, chars, len, decorated);
++	return g_object_ref(entry->layout);
++}
++
++JNIEXPORT void JNICALL Java_android_graphics_Paint_native_1get_1text_1bounds(JNIEnv *env, jclass clazz, jlong paint_ptr, jstring text_ptr, jobject bounds)
++{
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	PangoLayout *layout = android_paint_text_layout(paint, atl_pango_context(), env, text_ptr, false);
+ 	PangoRectangle rect;
+ 	pango_layout_get_pixel_extents(layout, NULL, &rect);
+ 	rect.y -= (float)pango_layout_get_baseline(layout) / PANGO_SCALE;
+@@ -321,45 +490,48 @@ static void paint_font_padding(PangoContext *context, struct AndroidPaint *paint
+ 		atl_font_padding(font, top, bottom);
+ }
+ 
+-JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics(JNIEnv *env, jclass clazz, jlong paint_ptr, jobject metrics)
++static struct text_entry *paint_font_metrics(struct AndroidPaint *paint)
+ {
+-	struct AndroidPaint *paint = _PTR(paint_ptr);
+ 	PangoContext *context = atl_pango_context();
+-	PangoFontMetrics *font_metrics = pango_context_get_metrics(context, paint->font, NULL);
+-	float height = (float)pango_font_metrics_get_height(font_metrics) / PANGO_SCALE;
++	bool found;
++	struct text_entry *entry = text_cache_get(&(struct text_entry){.kind = TEXT_METRICS, .context = context, .font = paint->font, .text = (const jchar[1]){0}}, &found);
++	if (!found) {
++		PangoFontMetrics *font_metrics = pango_context_get_metrics(context, paint->font, NULL);
++		entry->height = (float)pango_font_metrics_get_height(font_metrics) / PANGO_SCALE;
++		entry->ascent = (float)pango_font_metrics_get_ascent(font_metrics) / PANGO_SCALE;
++		entry->descent = (float)pango_font_metrics_get_descent(font_metrics) / PANGO_SCALE;
++		pango_font_metrics_unref(font_metrics);
++		paint_font_padding(context, paint, &entry->top, &entry->bottom);
++	}
++	return entry;
++}
++
++JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics(JNIEnv *env, jclass clazz, jlong paint_ptr, jobject metrics)
++{
++	struct text_entry *m = paint_font_metrics(_PTR(paint_ptr));
+ 	if (metrics) {
+-		float ascent = (float)pango_font_metrics_get_ascent(font_metrics) / PANGO_SCALE;
+-		float descent = (float)pango_font_metrics_get_descent(font_metrics) / PANGO_SCALE;
+-		float top, bottom;
+-		paint_font_padding(context, paint, &top, &bottom);
+-		_SET_FLOAT_FIELD(metrics, "top", -ascent - top);
+-		_SET_FLOAT_FIELD(metrics, "ascent", -ascent);
+-		_SET_FLOAT_FIELD(metrics, "descent", descent);
+-		_SET_FLOAT_FIELD(metrics, "bottom", descent + bottom);
+-		_SET_FLOAT_FIELD(metrics, "leading", height - ascent - descent);
++		_SET_FLOAT_FIELD(metrics, "top", -m->ascent - m->top);
++		_SET_FLOAT_FIELD(metrics, "ascent", -m->ascent);
++		_SET_FLOAT_FIELD(metrics, "descent", m->descent);
++		_SET_FLOAT_FIELD(metrics, "bottom", m->descent + m->bottom);
++		_SET_FLOAT_FIELD(metrics, "leading", m->height - m->ascent - m->descent);
+ 	}
+-	pango_font_metrics_unref(font_metrics);
+-	return height;
++	return m->height;
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_graphics_Paint_native_1get_1font_1metrics_1int(JNIEnv *env, jclass clazz, jlong paint_ptr, jobject metrics)
+ {
+-	struct AndroidPaint *paint = _PTR(paint_ptr);
+-	PangoContext *context = atl_pango_context();
+-	PangoFontMetrics *font_metrics = pango_context_get_metrics(context, paint->font, NULL);
+-	int height = ceil((float)pango_font_metrics_get_height(font_metrics) / PANGO_SCALE);
++	struct text_entry *m = paint_font_metrics(_PTR(paint_ptr));
++	int height = ceilf(m->height);
+ 	if (metrics) {
+-		int ascent = ceil((float)pango_font_metrics_get_ascent(font_metrics) / PANGO_SCALE);
+-		int descent = ceil((float)pango_font_metrics_get_descent(font_metrics) / PANGO_SCALE);
+-		float top, bottom;
+-		paint_font_padding(context, paint, &top, &bottom);
+-		_SET_INT_FIELD(metrics, "top", -ascent - (int)ceilf(top));
++		int ascent = ceilf(m->ascent);
++		int descent = ceilf(m->descent);
++		_SET_INT_FIELD(metrics, "top", -ascent - (int)ceilf(m->top));
+ 		_SET_INT_FIELD(metrics, "ascent", -ascent);
+ 		_SET_INT_FIELD(metrics, "descent", descent);
+-		_SET_INT_FIELD(metrics, "bottom", descent + (int)ceilf(bottom));
++		_SET_INT_FIELD(metrics, "bottom", descent + (int)ceilf(m->bottom));
+ 		_SET_INT_FIELD(metrics, "leading", height - ascent - descent);
+ 	}
+-	pango_font_metrics_unref(font_metrics);
+ 	return height;
+ }
+ 
+@@ -752,29 +924,6 @@ void android_paint_draw_glyphs_cairo(cairo_t *cr, PangoFont *font, PangoGlyphStr
+  * its first char, the other chars of the cluster get 0. Letter spacing is added per cluster, half of it before
+  * and half after the cluster (minikin's Layout does the same for Paint.setLetterSpacing). */
+ 
+-/* a copy of the UTF-16 text with unpaired surrogates replaced by U+FFFD (same length, so indices stay valid) */
+-static gunichar2 *utf16_sanitized(const jchar *text, int len)
+-{
+-	gunichar2 *buf = g_new(gunichar2, len + 1);
+-	for (int i = 0; i < len; i++) {
+-		jchar c = text[i];
+-		if (c >= 0xD800 && c <= 0xDBFF) {
+-			if (i + 1 < len && text[i + 1] >= 0xDC00 && text[i + 1] <= 0xDFFF) {
+-				buf[i] = c;
+-				buf[i + 1] = text[i + 1];
+-				i++;
+-				continue;
+-			}
+-			c = 0xFFFD;
+-		} else if (c >= 0xDC00 && c <= 0xDFFF) {
+-			c = 0xFFFD;
+-		}
+-		buf[i] = c;
+-	}
+-	buf[len] = 0;
+-	return buf;
+-}
+-
+ void android_paint_shape_run(struct AndroidPaint *paint, const jchar *text, int len, int start, int end, bool rtl,
+                              float *advances, GArray *glyphs_out, float *total)
+ {
+@@ -854,15 +1003,36 @@ JNIEXPORT jfloat JNICALL Java_android_graphics_Paint_native_1get_1text_1advances
+ 	struct AndroidPaint *paint = _PTR(paint_ptr);
+ 	if (count <= 0 || context_count <= 0)
+ 		return 0;
+-	jchar *text = g_new(jchar, context_count);
++	jchar small[TEXT_CACHE_MAX_LEN];
++	bool cached = context_count <= TEXT_CACHE_MAX_LEN;
++	jchar *text = cached ? small : g_new(jchar, context_count);
+ 	(*env)->GetCharArrayRegion(env, text_arr, context_index, context_count, text);
+-	float *advances = g_new(float, context_count);
++	int start = index - context_index;
++	float *advances = NULL;
+ 	float total;
+-	android_paint_shape_run(paint, text, context_count, index - context_index, index - context_index + count, is_rtl, advances, NULL, &total);
++	bool found = false;
++	struct text_entry *entry = NULL;
++	if (cached) {
++		entry = text_cache_get(&(struct text_entry){
++			.kind = TEXT_ADVANCES, .context = atl_pango_context(), .font = paint->font, .letter_spacing = paint->letter_spacing,
++			.rtl = is_rtl, .start = start, .end = start + count, .len = context_count, .text = text}, &found);
++		advances = entry->advances;
++		total = entry->total;
++	}
++	if (!found) {
++		advances = g_new(float, context_count);
++		android_paint_shape_run(paint, text, context_count, start, start + count, is_rtl, advances, NULL, &total);
++		if (cached) {
++			entry->advances = advances;
++			entry->total = total;
++		}
++	}
+ 	if (advances_arr)
+-		(*env)->SetFloatArrayRegion(env, advances_arr, advances_index, count, advances + (index - context_index));
+-	g_free(advances);
+-	g_free(text);
++		(*env)->SetFloatArrayRegion(env, advances_arr, advances_index, count, advances + start);
++	if (!cached) {
++		g_free(advances);
++		g_free(text);
++	}
+ 	return total;
+ }
+ 

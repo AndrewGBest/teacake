@@ -1,0 +1,137 @@
+From e26f1df9549e0a41c9f1493be6c152de6924f03c Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 23:09:38 +0000
+Subject: [PATCH] Views scaled to almost nothing or turned about X and Y are
+ drawn right by cairo
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Activity.c   |  2 +-
+ .../graphics/android_view_RenderNode.c        |  2 +-
+ src/api-impl-jni/util.c                       | 25 +++++++++++++++++++
+ src/api-impl-jni/util.h                       |  8 ++++++
+ src/api-impl-jni/views/android_view_View.c    |  8 +++---
+ 5 files changed, 39 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index eb8bc6e..efe36bc 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -87,7 +87,7 @@ static void atl_window_ghost_snapshot(GtkWidget *widget, GtkSnapshot *snapshot)
+ 	graphene_matrix_t matrix;
+ 	/* a 2D affine transformation: x' = xx * x + xy * y + x_0, y' = yx * x + yy * y + y_0 */
+ 	graphene_matrix_init_from_2d(&matrix, ghost->matrix[0], ghost->matrix[3], ghost->matrix[1], ghost->matrix[4], ghost->matrix[2], ghost->matrix[5]);
+-	GskTransform *transform = gsk_transform_matrix(NULL, &matrix);
++	GskTransform *transform = atl_transform_matrix(NULL, &matrix, 0, 0);
+ 	gtk_snapshot_save(snapshot);
+ 	gtk_snapshot_transform(snapshot, transform);
+ 	gtk_snapshot_push_opacity(snapshot, ghost->alpha);
+diff --git a/src/api-impl-jni/graphics/android_view_RenderNode.c b/src/api-impl-jni/graphics/android_view_RenderNode.c
+index 771cc82..7f2c9f1 100644
+--- a/src/api-impl-jni/graphics/android_view_RenderNode.c
++++ b/src/api-impl-jni/graphics/android_view_RenderNode.c
+@@ -148,7 +148,7 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeTransform(JNIEnv *env
+ 	/* hwui: translate, preRotate and preScale around the pivot; GSK applies the last operation first */
+ 	transform = gsk_transform_translate(transform, &GRAPHENE_POINT_INIT(translate_x + pivot_x, translate_y + pivot_y));
+ 	transform = gsk_transform_rotate(transform, atl_angle(rotate));
+-	transform = gsk_transform_scale(transform, atl_scale(scale_x), atl_scale(scale_y));
++	transform = gsk_transform_scale(transform, atl_view_scale(scale_x), atl_view_scale(scale_y));
+ 	transform = gsk_transform_translate(transform, &GRAPHENE_POINT_INIT(-pivot_x, -pivot_y));
+ 	if (transform) {
+ 		transformed_node = gsk_transform_node_new(node, transform);
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index d0a2229..eb24c64 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -980,6 +980,31 @@ gboolean atl_compute_point_in_window(GtkWidget *widget, const graphene_point_t *
+ 	return TRUE;
+ }
+ 
++/* The matrix of a view as a transform, taking next. GSK does not look into the matrix of gsk_transform_matrix(): it
++ * draws what is below through an offscreen, and with cairo as a pink rectangle. Perspective, for which cairo has no
++ * drawing, is flattened there, so that it is right around the center of the view. */
++GskTransform *atl_transform_matrix(GskTransform *next, const graphene_matrix_t *matrix, float center_x, float center_y)
++{
++	gboolean perspective = fabsf(graphene_matrix_get_value(matrix, 0, 3)) >= 1e-6f || fabsf(graphene_matrix_get_value(matrix, 1, 3)) >= 1e-6f
++	                    || fabsf(graphene_matrix_get_value(matrix, 3, 3) - 1) >= 1e-6f;
++	if (perspective && !draws_with_cairo())
++		return gsk_transform_matrix(next, matrix);
++	float px = graphene_matrix_get_value(matrix, 0, 3), py = graphene_matrix_get_value(matrix, 1, 3);
++	float w = px * center_x + py * center_y + graphene_matrix_get_value(matrix, 3, 3);
++	float xx = graphene_matrix_get_value(matrix, 0, 0), yx = graphene_matrix_get_value(matrix, 0, 1);
++	float xy = graphene_matrix_get_value(matrix, 1, 0), yy = graphene_matrix_get_value(matrix, 1, 1);
++	/* where the center comes to be, and the derivative there */
++	float x = (xx * center_x + xy * center_y + graphene_matrix_get_value(matrix, 3, 0)) / w;
++	float y = (yx * center_x + yy * center_y + graphene_matrix_get_value(matrix, 3, 1)) / w;
++	xx = (xx - x * px) / w, xy = (xy - x * py) / w;
++	yx = (yx - y * px) / w, yy = (yy - y * py) / w;
++	float dx = x - xx * center_x - xy * center_y, dy = y - yx * center_x - yy * center_y;
++	/* seen from the side or shrunk to nothing, or not a number */
++	if (!(fabsf(xx * yy - xy * yx) >= ATL_MIN_VIEW_SCALE * ATL_MIN_VIEW_SCALE) || !isfinite(xx + yx + xy + yy + dx + dy))
++		return gsk_transform_scale(next, 0, 0);
++	return gsk_transform_matrix_2d(next, xx, yx, xy, yy, dx, dy);
++}
++
+ /*
+  * Concatenate an android.graphics.Matrix to the snapshot like Skia's SkCanvas::concat(const SkMatrix&):
+  * an identity matrix changes nothing, and translate/scale matrices (SkMatrix::getType() without
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 56f864c..c3c3efe 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -66,6 +66,14 @@ void atl_safe_gtk_widget_queue_resize(GtkWidget *widget);
+ void atl_unref_on_main_thread(gpointer object);
+ void atl_paintable_invalidate(GdkPaintable *paintable, gboolean size);
+ PangoContext *atl_pango_context(void);
++GskTransform *atl_transform_matrix(GskTransform *next, const graphene_matrix_t *matrix, float center_x, float center_y);
++/* A view scaled to less is not to be seen. cairo cannot draw a picture in it: its number format overflows, and it stops
++ * drawing the whole window. */
++#define ATL_MIN_VIEW_SCALE 0.001f
++static inline float atl_view_scale(float factor)
++{
++	return isfinite(factor) && fabsf(factor) >= ATL_MIN_VIEW_SCALE ? factor : 0;
++}
+ void atl_snapshot_append_texture(GtkSnapshot *snapshot, GdkTexture *texture, const graphene_rect_t *bounds);
+ void atl_snapshot_texture_scale(float scale);
+ gboolean atl_snapshot_wants_texture_scale(void);
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 8d7ce77..1837053 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1320,7 +1320,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
+ 	GskTransform *transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(allocation.x, allocation.y));
+ 	/* a matrix without inverse (scale 0) draws nothing, but AOSP hit-tests the view as if it had no matrix
+ 	 * (View.getInverseMatrix() falls back to the identity); GTK would invert it to NaN and pick the view anywhere */
+-	wrapper->singular_matrix = wrapper->jobj && _GET_BOOL_FIELD(wrapper->jobj, "hasTransform") && (atl_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleX")) == 0 || atl_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleY")) == 0);
++	wrapper->singular_matrix = wrapper->jobj && _GET_BOOL_FIELD(wrapper->jobj, "hasTransform") && (atl_view_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleX")) == 0 || atl_view_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleY")) == 0);
+ 	if (wrapper->singular_matrix) {
+ 		gsk_transform_unref(transform);
+ 		transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(l, t));
+@@ -1330,7 +1330,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
+ 		jobject matrix = J__View__getMatrix(env, wrapper->jobj);
+ 		gsk_transform_unref(transform);
+ 		transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(l, t));
+-		transform = gsk_transform_matrix(transform, _PTR(_GET_LONG_FIELD(matrix, "native_instance")));
++		transform = atl_transform_matrix(transform, _PTR(_GET_LONG_FIELD(matrix, "native_instance")), width / 2.f, height / 2.f);
+ 		(*env)->DeleteLocalRef(env, matrix);
+ 	} else if (wrapper->jobj && _GET_BOOL_FIELD(wrapper->jobj, "hasTransform")) {
+ 		graphene_point_t pivot = GRAPHENE_POINT_INIT(width / 2.f, height / 2.f);
+@@ -1338,7 +1338,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
+ 			pivot = GRAPHENE_POINT_INIT(_GET_FLOAT_FIELD(wrapper->jobj, "pivotX"), _GET_FLOAT_FIELD(wrapper->jobj, "pivotY"));
+ 		transform = gsk_transform_translate(transform, &pivot);
+ 		transform = gsk_transform_rotate(transform, atl_angle(_GET_FLOAT_FIELD(wrapper->jobj, "rotation")));
+-		transform = gsk_transform_scale(transform, atl_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleX")), atl_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleY")));
++		transform = gsk_transform_scale(transform, atl_view_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleX")), atl_view_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleY")));
+ 		transform = gsk_transform_translate(transform, &GRAPHENE_POINT_INIT(-pivot.x, -pivot.y));
+ 	}
+ 	/* View.setAnimationMatrix(): AOSP's RenderNodeDrawable::setViewProperties() concats it after left/top and
+@@ -1346,7 +1346,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
+ 	jobject animation_matrix = wrapper->jobj ? _GET_OBJ_FIELD(wrapper->jobj, "animationMatrix", "Landroid/graphics/Matrix;") : NULL;
+ 	if (animation_matrix) {
+ 		GskTransform *outer = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(l, t));
+-		outer = gsk_transform_matrix(outer, _PTR(_GET_LONG_FIELD(animation_matrix, "native_instance")));
++		outer = atl_transform_matrix(outer, _PTR(_GET_LONG_FIELD(animation_matrix, "native_instance")), width / 2.f, height / 2.f);
+ 		outer = gsk_transform_translate(outer, &GRAPHENE_POINT_INIT(-l, -t));
+ 		outer = gsk_transform_transform(outer, transform);
+ 		gsk_transform_unref(transform);

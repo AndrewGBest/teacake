@@ -1,0 +1,164 @@
+From 1039645ef273c6318979c52c1eca3daa7c087921 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 22:36:36 +0000
+Subject: [PATCH] Outlined rectangles are drawn on the graphics card, outlined
+ circles have their right size, lines have round and square ends
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../graphics/android_atl_CairoCanvas.c        | 10 ++++
+ .../graphics/android_atl_GskCanvas.c          | 59 +++++++++++++++++--
+ src/api-impl/android/atl/CairoCanvas.java     |  1 +
+ src/api-impl/android/atl/GskCanvas.java       |  7 ++-
+ 4 files changed, 70 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+index 5a1213b..f3710c8 100644
+--- a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+@@ -387,6 +387,16 @@ static void rounded_rect_path(cairo_t *cr, float left, float top, float right, f
+ 	cairo_close_path(cr);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1strokeRect(JNIEnv *env, jobject this, jlong canvas_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jlong paint_ptr)
++{
++	struct canvas *c = _PTR(canvas_ptr);
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	bool group = begin_draw(c, paint, true);
++	cairo_rectangle(c->cr, left, top, right - left, bottom - top);
++	paint_path(c->cr, paint, CAIRO_FILL_RULE_WINDING);
++	end_draw(c, paint, group, true);
++}
++
+ JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawRoundRect(JNIEnv *env, jobject this, jlong canvas_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jfloat rx, jfloat ry, jlong paint_ptr)
+ {
+ 	struct canvas *c = _PTR(canvas_ptr);
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index 220f8a7..f0b0563 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -241,6 +241,31 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRect(JNIEnv *env,
+ 		gtk_snapshot_pop(snapshot);
+ }
+ 
++/* The outline of a rectangle with mitered corners. As a path GSK would draw it with cairo into a picture of the
++ * rectangle's size and upload that, for every frame. */
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1strokeRect(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jfloat left, jfloat top, jfloat right, jfloat bottom, jlong paint_ptr)
++{
++	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
++	struct AndroidPaint *paint = _PTR(paint_ptr);
++	float width = gsk_stroke_get_line_width(paint->gsk_stroke);
++	graphene_rect_t bounds = GRAPHENE_RECT_INIT(left - width / 2, top - width / 2, right - left + width, bottom - top + width);
++	if (paint->use_color_filter)
++		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
++	bool shadow = android_paint_push_shadow(snapshot, paint);
++	if (paint->is_fill || width >= right - left || width >= bottom - top) {
++		gtk_snapshot_append_color(snapshot, &paint->color, &bounds);
++	} else {
++		GskRoundedRect outline;
++		gsk_rounded_rect_init_from_rect(&outline, &bounds, 0);
++		gtk_snapshot_append_border(snapshot, &outline, (float[4]){width, width, width, width},
++		                           (GdkRGBA[4]){paint->color, paint->color, paint->color, paint->color});
++	}
++	if (shadow)
++		gtk_snapshot_pop(snapshot);
++	if (paint->use_color_filter)
++		gtk_snapshot_pop(snapshot);
++}
++
+ /* The color stops of a gradient. GSK repeats a gradient but has no other tile modes: MIRROR is the stops there and
+  * back, to be repeated over twice the length; DECAL ends in transparent on both sides (inner: whether there is an
+  * outside before the first stop). */
+@@ -466,7 +491,20 @@ static void draw_line(GdkSnapshot *snapshot, struct AndroidPaint *paint, jfloat
+ 	gtk_snapshot_rotate(snapshot, atl_angle(rotation * 180 / M_PI));
+ 	float length = sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0));
+ 	float stroke_width = gsk_stroke_get_line_width(paint->gsk_stroke);
+-	gtk_snapshot_append_color(snapshot, &paint->color, &GRAPHENE_RECT_INIT(0, -stroke_width / 2, length, stroke_width));
++	GskLineCap cap = gsk_stroke_get_line_cap(paint->gsk_stroke);
++	graphene_rect_t line = GRAPHENE_RECT_INIT(0, -stroke_width / 2, length, stroke_width);
++	if (cap != GSK_LINE_CAP_BUTT)
++		graphene_rect_inset(&line, -stroke_width / 2, 0);
++	/* the round ends of a line one pixel wide do not show */
++	bool round = cap == GSK_LINE_CAP_ROUND && stroke_width > 1;
++	if (round) {
++		GskRoundedRect ends;
++		gsk_rounded_rect_init_from_rect(&ends, &line, stroke_width / 2);
++		gtk_snapshot_push_rounded_clip(snapshot, &ends);
++	}
++	gtk_snapshot_append_color(snapshot, &paint->color, &line);
++	if (round)
++		gtk_snapshot_pop(snapshot);
+ 	gtk_snapshot_restore(snapshot);
+ }
+ 
+@@ -595,17 +633,26 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRoundRect(JNIEnv *
+ 	const graphene_size_t radii = GRAPHENE_SIZE_INIT(rx, ry);
+ 	gsk_rounded_rect_init(&round_rect, &GRAPHENE_RECT_INIT(left, top, right - left, bottom - top), &radii, &radii, &radii, &radii);
+ 	float width = gsk_stroke_get_line_width(paint->gsk_stroke);
+-	const float widths[4] = {width, width, width, width};
++	/* half of the stroke lies outside of the shape; filled and stroked it is one larger shape */
++	if (paint->is_stroke) {
++		graphene_rect_inset(&round_rect.bounds, -width / 2, -width / 2);
++		for (int i = 0; i < 4; i++) {
++			if (round_rect.corner[i].width > 0 && round_rect.corner[i].height > 0) {
++				round_rect.corner[i].width += width / 2;
++				round_rect.corner[i].height += width / 2;
++			}
++		}
++	}
++	bool fill = paint->is_fill || 2 * width >= MIN(round_rect.bounds.size.width, round_rect.bounds.size.height);
+ 	if (paint->use_color_filter)
+ 		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
+ 	bool shadow = android_paint_push_shadow(snapshot, paint);
+-	if (paint->is_fill) {
++	if (fill) {
+ 		gtk_snapshot_push_rounded_clip(snapshot, &round_rect);
+ 		gtk_snapshot_append_color(snapshot, gdk_color, &round_rect.bounds);
+ 		gtk_snapshot_pop(snapshot);
+-	}
+-	if (paint->is_stroke) {
+-		gtk_snapshot_append_border(snapshot, &round_rect, widths, gdk_color);
++	} else {
++		gtk_snapshot_append_border(snapshot, &round_rect, (float[4]){width, width, width, width}, gdk_color);
+ 	}
+ 	if (shadow)
+ 		gtk_snapshot_pop(snapshot);
+diff --git a/src/api-impl/android/atl/CairoCanvas.java b/src/api-impl/android/atl/CairoCanvas.java
+index 25a7ed9..0a08cfe 100644
+--- a/src/api-impl/android/atl/CairoCanvas.java
++++ b/src/api-impl/android/atl/CairoCanvas.java
+@@ -81,6 +81,7 @@ public class CairoCanvas extends GskCanvas {
+ 	@Override protected native void native_drawBitmap(long canvas, long surface, int x, int y, int width, int height, long paint);
+ 	@Override protected native void native_drawBitmap(long canvas, long surface, int x, int y, int width, int height, int src_x, int src_y, int src_width, int src_height, long paint);
+ 	@Override protected native void native_drawRect(long canvas, float left, float top, float right, float bottom, long paint);
++	@Override protected native void native_strokeRect(long canvas, float left, float top, float right, float bottom, long paint);
+ 	@Override protected native void native_drawPath(long canvas, long path, int fill_rule, boolean inverse, long paint);
+ 	@Override protected native void native_fillBitmapShader(long canvas, long surface, float left, float top, float right, float bottom, int tile_x, int tile_y, long paint);
+ 	@Override protected native void native_drawLinearGradient(long canvas, float left, float top, float right, float bottom, float x0, float y0, float x1, float y1, int[] colors, float[] positions, int tile_mode, long paint);
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index ae13545..7de684c 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -571,8 +571,12 @@ public class GskCanvas extends DisplayListCanvas {
+ 			return;
+ 		if (fillWithShader(left, top, right, bottom, paint))
+ 			return;
+-		/* the native rectangle is filled; an outline is a path */
+ 		if (paint != null && paint.getStyle() != Paint.Style.FILL) {
++			if (paint.getStrokeJoin() == Paint.Join.MITER && paint.getStrokeMiter() >= 1.5f && paint.getPathEffect() == null
++			    && paint.getShader() == null && left < right && top < bottom) {
++				native_strokeRect(snapshot, left, top, right, bottom, paint.paint);
++				return;
++			}
+ 			Path path = new Path();
+ 			path.addRect(left, top, right, bottom, Path.Direction.CW);
+ 			drawPath(path, paint);
+@@ -740,6 +744,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 
+ 	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, long paint);
+ 	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, int src_x, int src_y, int src_width, int src_height, long paint);
++	protected native void native_strokeRect(long snapshot, float left, float top, float right, float bottom, long paint);
+ 	protected native void native_drawRect(long snapshot, float left, float top, float right, float bottom, long paint);
+ 	protected native void native_drawPath(long snapshot, long path, int fill_rule, boolean inverse, long paint);
+ 	protected native void native_fillBitmapShader(long snapshot, long texture, float left, float top, float right, float bottom, int tile_x, int tile_y, long paint);

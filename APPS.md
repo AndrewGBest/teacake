@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 141 of 142 on x86 and 138 of 139 on ARM.
+Working now: 143 of 144 on x86 and 139 of 141 on ARM.
 
 ## Tools
 
@@ -24,7 +24,7 @@ Working now: 141 of 142 on x86 and 138 of 139 on ARM.
 | Breathly | 2.2.0 | works | works |
 | Breezy Weather | 6.2.3_freenet | works | works |
 | CajuScan | 1.0.11 | works | works |
-| Chord Reader 2 | 2.4.2 | works | works |
+| Chord Reader 2 | 2.4.2 | works | **fails**: “bluetooth page” did not appear |
 | ConnectBot | 1.12.1-oss | works | works |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |
@@ -55,7 +55,7 @@ Working now: 141 of 142 on x86 and 138 of 139 on ARM.
 | Material Files | 1.7.5 | works | works |
 | Meditate | 26.11.1 | works | works |
 | MetaJammer | 0.6.2 | works | works |
-| Midistrum |  | not tested | not tested |
+| Midistrum | 0.2.11 | works | works |
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
@@ -183,7 +183,7 @@ Working now: 141 of 142 on x86 and 138 of 139 on ARM.
 | Lichess | 0.32.4 | works | works |
 | Luanti | 5.18.1 | works | works |
 | Mindustry | 8-fdroid-160.8 | works | works |
-| mobapp-game |  | not tested | not tested |
+| mobapp-game | v0.9.8 | works | works |
 | Moonlight | 12.2 | works | works |
 | Open Surge | 6.1.3.0-fdroid | works | works |
 | OpenTTD | 14.1.rev128 | works | works |
