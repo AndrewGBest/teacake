@@ -1,0 +1,23 @@
+From a48d9254d2e7bb59a2b2bb2305101174128591fb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 15:43:18 +0000
+Subject: [PATCH] A font with arrows in Android's list of fonts
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/androidroot.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+index b0034d7..6395cbe 100644
+--- a/src/apk_starter/androidroot.py
++++ b/src/apk_starter/androidroot.py
+@@ -65,6 +65,7 @@ FONTS = {
+     "NotoSansKR-Regular.otf": ("sans:regular:lang=ko", "ko"),
+     "NotoSansSymbols-Regular-Subsetted.ttf": ("sans:regular:charset=2605 266b", "und-Zsym"),
+     "NotoColorEmoji.ttf": ("emoji", "und-Zsye"),
++    "NotoSansSymbols-Regular-Subsetted2.ttf": ("sans:regular:charset=2939", "und-Zsym"),    # arrows of games
+ }
+ # Other names for the families, as in Android's fonts.xml (frameworks/base/data/fonts/fonts.xml)
+ ALIASES = (("sans-serif-thin", 100), ("sans-serif-light", 300), ("sans-serif-medium", 500), ("sans-serif-black", 900),

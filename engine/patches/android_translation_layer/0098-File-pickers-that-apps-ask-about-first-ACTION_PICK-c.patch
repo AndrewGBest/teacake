@@ -1,0 +1,845 @@
+From d75837c14620b42b158212369cb23b3f31e232a9 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 15:43:17 +0000
+Subject: [PATCH] File pickers that apps ask about first, ACTION_PICK, calls
+ from any thread, Android's own path for an app's data, text from right to
+ left, browsers that overwrite loadUrl()
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Activity.c   | 26 +++++-
+ .../android_widget_TextView.h                 |  4 +-
+ src/api-impl-jni/text/android_text_Layout.c   | 30 +++++++
+ src/api-impl-jni/widgets/AtlEdit.c            |  8 +-
+ .../widgets/android_widget_TextView.c         |  5 +-
+ src/api-impl/android/app/Activity.java        | 12 ++-
+ src/api-impl/android/app/ContextImpl.java     |  6 ++
+ src/api-impl/android/app/PhotoPicker.java     | 50 +++++++++++-
+ .../android/atl/ATLRawDocumentsProvider.java  |  9 +++
+ src/api-impl/android/content/Context.java     |  2 +-
+ .../android/content/pm/PackageManager.java    | 47 ++++++++---
+ src/api-impl/android/os/Environment.java      | 35 +++++---
+ src/api-impl/android/text/Layout.java         | 81 ++++++++++++++++---
+ src/api-impl/android/view/View.java           |  6 +-
+ src/api-impl/android/webkit/WebView.java      | 18 ++++-
+ src/api-impl/android/widget/EditText.java     |  5 +-
+ src/api-impl/android/widget/TextView.java     | 66 ++++++++++++---
+ 17 files changed, 346 insertions(+), 64 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index e789b08..01dfc17 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -2436,24 +2436,42 @@ static GListModel *file_list(GFile *file)
+ 	return G_LIST_MODEL(store);
+ }
+ 
++/* a MIME type in words, as the dialog's list of filters shows it */
++static char *mime_type_name(const char *type)
++{
++	static const char *const kinds[][2] = {{"image/", "Pictures"}, {"video/", "Videos"}, {"audio/", "Sounds"}, {"text/", "Texts"}};
++	for (gsize i = 0; i < G_N_ELEMENTS(kinds); i++) {
++		if (g_str_has_prefix(type, kinds[i][0]) && g_str_has_suffix(type, "/*"))
++			return g_strdup(kinds[i][1]);
++	}
++	g_autofree char *content_type = g_content_type_from_mime_type(type);
++	return content_type ? g_content_type_get_description(content_type) : g_strdup(type);
++}
++
+ /* one filter for the MIME types the app accepts (DocumentsUI's State.acceptMimes); none for all files */
+ static void set_mime_filter(JNIEnv *env, GtkFileDialog *dialog, jobjectArray mime_types, const char *name)
+ {
+ 	if (!mime_types)
+ 		return;
+ 	GtkFileFilter *filter = gtk_file_filter_new();
+-	GString *names = g_string_new(NULL);
++	g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+ 	jsize n = (*env)->GetArrayLength(env, mime_types);
+ 	for (jsize i = 0; i < n; i++) {
+ 		jstring type_jstring = (*env)->GetObjectArrayElement(env, mime_types, i);
+ 		const char *type = (*env)->GetStringUTFChars(env, type_jstring, NULL);
+ 		gtk_file_filter_add_mime_type(filter, type);
+-		g_string_append_printf(names, "%s%s", i ? ", " : "", type);
++		g_autofree char *type_name = mime_type_name(type);
++		if (!g_ptr_array_find_with_equal_func(names, type_name, g_str_equal, NULL))
++			g_ptr_array_add(names, g_steal_pointer(&type_name));
+ 		(*env)->ReleaseStringUTFChars(env, type_jstring, type);
+ 		(*env)->DeleteLocalRef(env, type_jstring);
+ 	}
+-	gtk_file_filter_set_name(filter, name ? name : names->str);
+-	g_string_free(names, TRUE);
++	/* a long list of types would push the dialog's buttons apart */
++	if (names->len > 3)
++		name = name ? name : "Files this app opens";
++	g_ptr_array_add(names, NULL);
++	g_autofree char *all = g_strjoinv(", ", (char **)names->pdata);
++	gtk_file_filter_set_name(filter, name ? name : all);
+ 	GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+ 	g_list_store_append(filters, filter);
+ 	gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+diff --git a/src/api-impl-jni/generated_headers/android_widget_TextView.h b/src/api-impl-jni/generated_headers/android_widget_TextView.h
+index b7d4681..59784aa 100644
+--- a/src/api-impl-jni/generated_headers/android_widget_TextView.h
++++ b/src/api-impl-jni/generated_headers/android_widget_TextView.h
+@@ -486,10 +486,10 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setWrap
+ /*
+  * Class:     android_widget_TextView
+  * Method:    native_setAlignment
+- * Signature: (FF)V
++ * Signature: (FFF)V
+  */
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAlignment
+-  (JNIEnv *, jobject, jfloat, jfloat);
++  (JNIEnv *, jobject, jfloat, jfloat, jfloat);
+ 
+ /*
+  * Class:     android_widget_TextView
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index c93cb95..3aff7d5 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -418,6 +418,36 @@ JNIEXPORT jfloat JNICALL Java_android_text_Layout_native_1get_1secondary_1horizo
+ 	return (jfloat)cursor_rect.x / PANGO_SCALE;
+ }
+ 
++JNIEXPORT jboolean JNICALL Java_android_text_Layout_native_1is_1rtl_1at(JNIEnv *env, jclass class, jlong layout, jint offset)
++{
++	PangoLayout *pango_layout = _PTR(layout);
++	return pango_layout_get_direction(pango_layout, utf16_to_byte_offset(pango_layout_get_text(pango_layout), offset)) == PANGO_DIRECTION_RTL;
++}
++
++JNIEXPORT jboolean JNICALL Java_android_text_Layout_native_1is_1rtl_1line(JNIEnv *env, jclass class, jlong layout, jint line)
++{
++	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(_PTR(layout), line);
++	return pango_line && pango_layout_line_get_resolved_direction(pango_line) == PANGO_DIRECTION_RTL;
++}
++
++/* left and right edges in layout coordinates */
++JNIEXPORT jfloatArray JNICALL Java_android_text_Layout_native_1get_1x_1ranges(JNIEnv *env, jclass class, jlong layout, jint line, jint start, jint end)
++{
++	PangoLayout *pango_layout = _PTR(layout);
++	const char *text = pango_layout_get_text(pango_layout);
++	PangoLayoutLine *pango_line = pango_layout_get_line_readonly(pango_layout, line);
++	int *ranges = NULL, n_ranges = 0;
++	if (pango_line && start < end)
++		pango_layout_line_get_x_ranges(pango_line, utf16_to_byte_offset(text, start), utf16_to_byte_offset(text, end), &ranges, &n_ranges);
++	jfloatArray array = (*env)->NewFloatArray(env, 2 * n_ranges);
++	for (int i = 0; i < 2 * n_ranges; i++) {
++		jfloat x = (jfloat)ranges[i] / PANGO_SCALE;
++		(*env)->SetFloatArrayRegion(env, array, i, 1, &x);
++	}
++	g_free(ranges);
++	return array;
++}
++
+ JNIEXPORT jint JNICALL Java_android_text_Layout_native_1get_1offset_1for_1horizontal(JNIEnv *env, jclass class, jlong layout, jint line, jfloat x)
+ {
+ 	PangoLayout *pango_layout = _PTR(layout);
+diff --git a/src/api-impl-jni/widgets/AtlEdit.c b/src/api-impl-jni/widgets/AtlEdit.c
+index 2a64083..101f664 100644
+--- a/src/api-impl-jni/widgets/AtlEdit.c
++++ b/src/api-impl-jni/widgets/AtlEdit.c
+@@ -234,12 +234,11 @@ static void update_hint(AtlEdit *edit)
+ {
+ 	if (edit->text) {
+ 		gtk_text_set_placeholder_text(GTK_TEXT(edit->text), edit->hint);
+-		if (!edit->has_hint_color)
+-			return;
+ 	} else {
+ 		gboolean visible = edit->hint && *edit->hint && !edit->composing && gtk_text_buffer_get_char_count(edit->buffer) == 0;
+ 		gtk_label_set_text(GTK_LABEL(edit->hint_label), edit->hint ? edit->hint : "");
+-		gtk_label_set_xalign(GTK_LABEL(edit->hint_label), edit->xalign);
++		gboolean rtl = edit->hint && pango_find_base_dir(edit->hint, -1) == PANGO_DIRECTION_RTL;
++		gtk_label_set_xalign(GTK_LABEL(edit->hint_label), rtl ? 1 - edit->xalign : edit->xalign);
+ 		if (visible != gtk_widget_get_child_visible(edit->hint_label)) {
+ 			gtk_widget_set_child_visible(edit->hint_label, visible);
+ 			gtk_widget_queue_resize(GTK_WIDGET(edit));
+@@ -250,6 +249,8 @@ static void update_hint(AtlEdit *edit)
+ 	for (GtkWidget *child = edit->text ? gtk_widget_get_first_child(edit->text) : edit->hint_label; child; child = edit->text ? gtk_widget_get_next_sibling(child) : NULL) {
+ 		if (!GTK_IS_LABEL(child))
+ 			continue;
++		if (edit->text && edit->hint && pango_find_base_dir(edit->hint, -1) == PANGO_DIRECTION_RTL)
++			gtk_label_set_xalign(GTK_LABEL(child), 1 - edit->xalign);
+ 		PangoAttrList *text_attributes = edit->text ? gtk_text_get_attributes(GTK_TEXT(edit->text)) : NULL;
+ 		PangoAttrList *attributes = text_attributes ? pango_attr_list_copy(text_attributes) : pango_attr_list_new();
+ 		if (edit->has_hint_color) {
+@@ -433,6 +434,7 @@ static void apply_alignment(AtlEdit *edit)
+ {
+ 	if (edit->text) {
+ 		gtk_editable_set_alignment(GTK_EDITABLE(edit->text), edit->xalign);
++		update_hint(edit);
+ 		return;
+ 	}
+ 	gtk_text_view_set_justification(GTK_TEXT_VIEW(edit->view), edit->xalign == 0.5f ? GTK_JUSTIFY_CENTER : edit->xalign == 1.f ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index b5fbfc2..f0a246e 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -182,7 +182,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setLines(JNIEnv *env
+ 	gtk_label_set_ellipsize(label, ellipsize_mode);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAlignment(JNIEnv *env, jobject this, jfloat xalign, jfloat yalign)
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAlignment(JNIEnv *env, jobject this, jfloat xalign, jfloat yalign, jfloat start)
+ {
+ 	GtkWidget *widget = _PTR(_GET_LONG_FIELD(this, "widget"));
+ 	/* a Button has the box of its label in a GtkButton */
+@@ -191,7 +191,8 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setAlignment(JNIEnv
+ 		return;
+ 	gtk_label_set_xalign(label, xalign);
+ 	gtk_label_set_yalign(label, yalign);
+-	gtk_label_set_justify(label, xalign == 0.5f ? GTK_JUSTIFY_CENTER : xalign == 1.f ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
++	/* Pango's left is the side where the text of a paragraph starts */
++	gtk_label_set_justify(label, start == 0.5f ? GTK_JUSTIFY_CENTER : start == 1.f ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
+ }
+ 
+ /* AOSP's TextView includes the font padding by default (includeFontPadding): its first line starts
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 66bf34c..f3ffdfd 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -712,7 +712,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		nativePickImages(mimeTypes, maxItems, requestCode);
+ 	}
+ 
+-	public void startActivityForResult(Intent intent, int requestCode, Bundle options) {
++	public void startActivityForResult(Intent asked, int requestCode, Bundle options) {
++		/* apps may call this from any thread (Godot's GL thread); the dialogs that answer it are GTK's */
++		if (!Looper.getMainLooper().isCurrentThread()) {
++			new Handler(Looper.getMainLooper()).post(() -> startActivityForResult(asked, requestCode, options));
++			return;
++		}
++		final Intent intent = PhotoPicker.withoutSystemComponent(asked);
+ 		Slog.i(TAG, "startActivityForResult(" + intent + ", " + requestCode + "," + options + ") called");
+ 		/* AOSP: ACTION_CHOOSER starts the ChooserActivity, which starts the chosen target with
+ 		 * FLAG_ACTIVITY_FORWARD_RESULT, so its result reaches this activity. ATL has no chooser list: the target is
+@@ -721,6 +727,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 			startActivityForResult((Intent)intent.getParcelableExtra(Intent.EXTRA_INTENT), requestCode, options);
+ 			return;
+ 		}
++		if (PhotoPicker.contentRequestForPick(intent) != null && !getPackageManager().isOwnActivity(intent)) {
++			startActivityForResult(PhotoPicker.contentRequestForPick(intent), requestCode, options);
++			return;
++		}
+ 		/* AOSP: the system's PackageInstallerActivity confirms a PackageInstaller session */
+ 		if (android.content.pm.PackageInstaller.handleConfirmIntent(intent))
+ 			return;
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 156046f..cf446cc 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -492,6 +492,7 @@ public final class ContextImpl extends Context {
+ 	@Override
+ 	public void startActivity(Intent intent) {
+ 		Slog.i(TAG, "startActivity(" + intent + ") called");
++		intent = PhotoPicker.withoutSystemComponent(intent);
+ 		/* AOSP: the system's PackageInstallerActivity confirms a PackageInstaller session */
+ 		if (android.content.pm.PackageInstaller.handleConfirmIntent(intent))
+ 			return;
+@@ -526,6 +527,11 @@ public final class ContextImpl extends Context {
+ 				Slog.i(TAG, "startActivity: " + className + " takes the file from the desktop: " + intent);
+ 			} else if (intent.getData() != null && (className = ownActivityForData(intent)) != null) {
+ 				Slog.i(TAG, "startActivity: " + className + " of the app takes " + intent.getData());
++			} else if (intent.getData() != null && !Looper.getMainLooper().isCurrentThread()) {
++				/* apps may call this from any thread, GTK opens files and links from its own */
++				final Intent extern = intent;
++				new Handler(Looper.getMainLooper()).post(() -> startActivity(extern));
++				return;
+ 			} else if (intent.getData() != null) {
+ 				Slog.i(TAG, "starting extern activity with intent: " + intent);
+ 				if (intent.getData().getScheme().equals("content")) {
+diff --git a/src/api-impl/android/app/PhotoPicker.java b/src/api-impl/android/app/PhotoPicker.java
+index 958a212..d061641 100644
+--- a/src/api-impl/android/app/PhotoPicker.java
++++ b/src/api-impl/android/app/PhotoPicker.java
+@@ -9,7 +9,7 @@ import android.provider.MediaStore;
+ /* MediaStore.ACTION_PICK_IMAGES: on Android, MediaProvider's photo picker answers it. ATL shows the GTK
+  * file dialog instead (Activity.nativePickImages()); checking the request and building the result are
+  * taken from the android-14 picker (packages/providers/MediaProvider, photopicker/). */
+-class PhotoPicker {
++public class PhotoPicker {
+ 
+ 	/* photopicker/util/MimeFilterUtils.getMimeTypeFilters(); null means all images and videos */
+ 	static String[] getMimeTypeFilters(Intent intent) throws IllegalArgumentException {
+@@ -143,4 +143,52 @@ class PhotoPicker {
+ 
+ 		return intent;
+ 	}
++
++	/* ACTION_PICK of pictures, videos or sounds: on Android the gallery or the music app answers it with an entry of
++	 * MediaStore. There is no such app here, so the same question goes to the file dialog as ACTION_GET_CONTENT. The kind
++	 * is the intent's type, or else follows from MediaStore's collection in its data (MediaProvider.getType()).
++	 * null: not such a pick */
++	static Intent contentRequestForPick(Intent intent) {
++		if (!Intent.ACTION_PICK.equals(intent.getAction()) || intent.getComponent() != null)
++			return null;
++		String type = intent.getType();
++		Uri data = intent.getData();
++		if (type == null && data != null && MediaStore.AUTHORITY.equals(data.getAuthority()) && data.getPathSegments().size() > 1) {
++			String collection = data.getPathSegments().get(1);
++			if (collection.equals("images") || collection.equals("video") || collection.equals("audio"))
++				type = collection.equals("images") ? "image/*" : collection + "/*";
++		} else if (type != null && type.startsWith("vnd.android.cursor.dir/")) {
++			String kind = type.substring("vnd.android.cursor.dir/".length());
++			type = kind.equals("image") || kind.equals("video") || kind.equals("audio") ? kind + "/*" : null;
++		}
++		if (!isMimeTypeMedia(type) && !startsWithIgnoreCase(type, "audio/"))
++			return null;
++		Intent request = new Intent(Intent.ACTION_GET_CONTENT).setType(type);
++		request.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false));
++		if (intent.hasExtra(Intent.EXTRA_MIME_TYPES))
++			request.putExtra(Intent.EXTRA_MIME_TYPES, intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES));
++		return request;
++	}
++
++	/** @hide ATL: the component, if Activity.startActivityForResult() answers the intent with a file dialog; PackageManager then
++	 * names the system's own activity for it, since apps ask before they start one (Flutter's file_picker) */
++	public static String answeredBy(Intent intent) {
++		if (contentRequestForPick(intent) != null || MediaStore.ACTION_PICK_IMAGES.equals(intent.getAction())
++		    || (Intent.ACTION_GET_CONTENT.equals(intent.getAction()) && handlesGetContent(intent)))
++			return "com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity";
++		if (DocumentsPicker.ACTIONS.contains(intent.getAction()))
++			return "com.android.documentsui/com.android.documentsui.picker.PickActivity";
++		return null;
++	}
++
++	/** @hide ATL: apps that list the activities for an intent name the chosen one in it; ATL answers by the action, so a
++	 * component of PackageManager.systemActivity() is taken out again */
++	static Intent withoutSystemComponent(Intent intent) {
++		if (intent.getComponent() == null || !SYSTEM_PACKAGES.contains(intent.getComponent().getPackageName()))
++			return intent;
++		return new Intent(intent).setComponent(null).setPackage(null);
++	}
++
++	private static final java.util.List<String> SYSTEM_PACKAGES = java.util.Arrays.asList(
++	    "com.android.providers.media.module", "com.android.documentsui", "com.android.settings", "atl");
+ }
+diff --git a/src/api-impl/android/atl/ATLRawDocumentsProvider.java b/src/api-impl/android/atl/ATLRawDocumentsProvider.java
+index 05c6b20..bd3cd3e 100644
+--- a/src/api-impl/android/atl/ATLRawDocumentsProvider.java
++++ b/src/api-impl/android/atl/ATLRawDocumentsProvider.java
+@@ -96,6 +96,15 @@ public class ATLRawDocumentsProvider extends FileSystemProvider {
+ 		return RAW_PREFIX + file.getAbsolutePath();
+ 	}
+ 
++	/* the pictures and sounds of ACTION_PICK are MediaStore's on Android, and apps ask those for the path; only a
++	 * query that names the column gets it (RowBuilder.add() leaves out columns that the cursor does not have) */
++	@Override
++	protected MatrixCursor.RowBuilder includeFile(MatrixCursor result, String docId, File file) throws FileNotFoundException {
++		MatrixCursor.RowBuilder row = super.includeFile(result, docId, file);
++		row.add("_data", (file != null ? file : getFileForDocId(docId, true)).getAbsolutePath());
++		return row;
++	}
++
+ 	@Override
+ 	protected Uri buildNotificationUri(String docId) {
+ 		return DocumentsContract.buildChildDocumentsUri(AUTHORITY, docId);
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 6f661d3..6f85b8d 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -244,7 +244,7 @@ public abstract class Context {
+ 		ATLLoadedApp primary_application = ATLLoadedApp.getPrimaryApplication();
+ 
+ 		ApplicationInfo application_info = primary_application.pkg.applicationInfo;
+-		application_info.dataDir = Environment.getAppDataDirectory().getAbsolutePath();
++		application_info.dataDir = Environment.getAppInternalDirectory(primary_application.pkg.packageName).getPath();
+ 		application_info.deviceProtectedDataDir = application_info.dataDir + "/user_de";
+ 		application_info.nativeLibraryDir = android.atl.ATLPaths.app_lib_dir.getPath();
+ 		// like ActivityThread.handleBindApplication
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 33ca8ef..43ae251 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -3192,17 +3192,8 @@ public class PackageManager {
+ 			}
+ 		}
+ 
+-		/* the page of Android's settings that apps open for "all files access" (PackageInstaller.handlePackageIntent()) */
+-		if (activity_info == null && intent.getComponent() == null
+-		    && (android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION.equals(intent.getAction())
+-		        || android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION.equals(intent.getAction()))) {
+-			activity_info = new ActivityInfo();
+-			activity_info.packageName = "com.android.settings";
+-			activity_info.name = "com.android.settings.Settings$ManageExternalStorageActivity";
+-			activity_info.exported = true;
+-			activity_info.applicationInfo = new ApplicationInfo();
+-			activity_info.applicationInfo.packageName = activity_info.packageName;
+-		}
++		if (activity_info == null && intent.getComponent() == null)
++			activity_info = systemActivity(intent);
+ 
+ 		if (activity_info == null) {
+ 			return null;
+@@ -3215,6 +3206,40 @@ public class PackageManager {
+ 		return info;
+ 	}
+ 
++	/* the activities of Android's own apps whose job ATL does itself: the page of the settings for "all files access"
++	 * (PackageInstaller.handlePackageIntent()), the pickers for files and pictures, the browser */
++	private static ActivityInfo systemActivity(Intent intent) {
++		String component = android.app.PhotoPicker.answeredBy(intent);
++		if (android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION.equals(intent.getAction())
++		    || android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION.equals(intent.getAction()))
++			component = "com.android.settings/com.android.settings.Settings$ManageExternalStorageActivity";
++		else if (isWebLink(intent) && (intent.getPackage() == null || intent.getPackage().equals("atl")))
++			component = "atl/atl.browser";
++		if (component == null)
++			return null;
++		ActivityInfo info = new ActivityInfo();
++		info.packageName = component.substring(0, component.indexOf('/'));
++		info.name = component.substring(component.indexOf('/') + 1);
++		info.exported = true;
++		info.applicationInfo = new ApplicationInfo();
++		info.applicationInfo.packageName = info.packageName;
++		return info;
++	}
++
++	private static boolean isWebLink(Intent intent) {
++		return Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null
++		    && ("http".equals(intent.getData().getScheme()) || "https".equals(intent.getData().getScheme()));
++	}
++
++	/** @hide ATL: whether an activity of the app itself takes the intent's action */
++	public boolean isOwnActivity(Intent intent) {
++		for (PackageParser.Activity activity : ATLLoadedApp.getPrimaryApplication().pkg.activities)
++			for (PackageParser.IntentInfo info : activity.intents)
++				if (info.matchAction(intent.getAction()))
++					return true;
++		return false;
++	}
++
+ 	/**
+ 	 * Determine the best action to perform for a given Intent for a given user. This
+ 	 * is how {@link Intent#resolveActivity} finds an activity if a class has not
+diff --git a/src/api-impl/android/os/Environment.java b/src/api-impl/android/os/Environment.java
+index 2230704..8864ff7 100644
+--- a/src/api-impl/android/os/Environment.java
++++ b/src/api-impl/android/os/Environment.java
+@@ -343,24 +343,35 @@ public class Environment {
+ 	 * @see #isExternalStorageRemovable()
+ 	 */
+ 	public static File getExternalStorageDirectory() {
+-		if (external_storage_dir_file == null) {
+-			/* Android's own path if the launcher made it (a link to the app's data directory): apps compare paths
+-			 * with it, and take a folder for hidden if there is a name with a dot at its start above it */
+-			File emulated = new File("/storage/emulated/0");
+-			File dir = getAppDataDirectory();
+-			try {
+-				if (emulated.getCanonicalPath().equals(dir.getCanonicalPath()))
+-					dir = emulated;
+-			} catch (java.io.IOException e) {
+-			}
+-			external_storage_dir_file = dir;
+-		}
++		/* Android's own path if the launcher made it (a link to the app's data directory): apps compare paths
++		 * with it, and take a folder for hidden if there is a name with a dot at its start above it */
++		if (external_storage_dir_file == null)
++			external_storage_dir_file = nameOfAppDataDirectory("/storage/emulated/0");
+ 
+ 		return external_storage_dir_file;
+ 	}
+ 
+ 	private static File external_storage_dir_file;
+ 
++	/** ATL: the app's data directory under Android's own path: old Flutter apps (2019) end if there is no dot in it,
++	 * which the package name brings, and apps tell by the path what is on the external storage.
++	 * @hide */
++	public static File getAppInternalDirectory(String packageName) {
++		File dir = nameOfAppDataDirectory("/data/user/0/" + packageName);
++		return dir != getAppDataDirectory() ? dir : getExternalStorageDirectory();
++	}
++
++	/* the path if it leads to the app's data directory, else that directory */
++	private static File nameOfAppDataDirectory(String path) {
++		File name = new File(path);
++		File dir = getAppDataDirectory();
++		try {
++			return name.getCanonicalPath().equals(dir.getCanonicalPath()) ? name : dir;
++		} catch (java.io.IOException e) {
++			return dir;
++		}
++	}
++
+ 	/** ATL: the app's data directory, which its external storage is in as well.
+ 	 * @hide */
+ 	public static File getAppDataDirectory() {
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index 01b1515..6bbb043 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -623,18 +623,21 @@ public class Layout {
+ 	void setAlignment(Alignment align) {
+ 		this.align = align;
+ 		if (paras == null) {
+-			native_set_alignment(layout, pangoAlignment(align));
++			native_set_alignment(layout, pangoAlignment(align, text, 0, text.length()));
+ 			return;
+ 		}
+ 		/* AOSP Layout.drawText(): the last AlignmentSpan of a paragraph aligns it */
+ 		for (Para p : paras) {
+ 			AlignmentSpan[] spans = getParagraphSpans(replacementText, p.start, p.end, AlignmentSpan.class);
+ 			p.align = spans.length > 0 ? spans[spans.length - 1].getAlignment() : align;
+-			native_set_alignment(p.layout, pangoAlignment(p.align));
++			native_set_alignment(p.layout, pangoAlignment(p.align, replacementText, p.start, p.end));
+ 		}
+ 	}
+ 
+-	private static int pangoAlignment(Alignment align) {
++	/* Pango's left is the side where the text of a paragraph starts, right the other */
++	private static int pangoAlignment(Alignment align, CharSequence text, int start, int end) {
++		if ((align == Alignment.ALIGN_LEFT || align == Alignment.ALIGN_RIGHT) && text != null && TextDirectionHeuristics.FIRSTSTRONG_LTR.isRtl(text, start, end - start))
++			align = align == Alignment.ALIGN_LEFT ? Alignment.ALIGN_OPPOSITE : Alignment.ALIGN_NORMAL;
+ 		if (align == Alignment.ALIGN_CENTER)
+ 			return 1;
+ 		else if (align == Alignment.ALIGN_OPPOSITE || align == Alignment.ALIGN_RIGHT)
+@@ -797,7 +800,15 @@ public class Layout {
+ 	public int getParagraphDirection(int line) {
+ 		if (line < 0 || line >= getLineCount())
+ 			throw new ArrayIndexOutOfBoundsException();
+-		return DIR_LEFT_TO_RIGHT;
++		return isRtlLine(line) ? DIR_RIGHT_TO_LEFT : DIR_LEFT_TO_RIGHT;
++	}
++
++	private boolean isRtlLine(int line) {
++		if (paras != null) {
++			Para p = paraOfLine(line);
++			return native_is_rtl_line(p.layout, line - p.firstLine);
++		}
++		return native_is_rtl_line(layout, line);
+ 	}
+ 
+ 	public static final int DIR_LEFT_TO_RIGHT = 1;
+@@ -852,7 +863,39 @@ public class Layout {
+ 
+ 	public int getBottomPadding() { return bottomPadding; }
+ 
+-	public boolean isRtlCharAt(int offset) { return false; }
++	public boolean isRtlCharAt(int offset) {
++		if (paras != null) {
++			Para p = paraOfOffset(offset);
++			return native_is_rtl_at(p.layout, offset - p.start);
++		}
++		return native_is_rtl_at(layout, offset - textStart);
++	}
++
++	/* left and right edges of the pieces that the text from start to end makes on a line: several where the
++	 * direction of the text changes */
++	private float[] rangesInLine(int line, int start, int end) {
++		if (paras == null)
++			return native_get_x_ranges(layout, line, start - textStart, end - textStart);
++		Para p = paraOfLine(line);
++		float[] ranges = native_get_x_ranges(p.layout, line - p.firstLine, start - p.start, end - p.start);
++		for (int i = 0; i < ranges.length; i++)
++			ranges[i] += p.x;
++		return ranges;
++	}
++
++	private boolean hasRtl(int startLine, int endLine) {
++		CharSequence text = getText();
++		for (int line = startLine; line <= endLine; line++)
++			if (isRtlLine(line))
++				return true;
++		for (int i = getLineStart(startLine), end = Math.min(getLineEnd(endLine), text.length()); i < end; i++) {
++			byte directionality = Character.getDirectionality(text.charAt(i));
++			if (directionality == Character.DIRECTIONALITY_RIGHT_TO_LEFT || directionality == Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC)
++				return true;
++		}
++		return false;
++	}
++
+ 
+ 	public float getSecondaryHorizontal(int offset) {
+ 		if (getLineDirections(0) == null)
+@@ -968,7 +1011,7 @@ public class Layout {
+ 		if (paras != null) {
+ 			/* AOSP: 0 for a left aligned line, otherwise where the alignment puts it after the margin */
+ 			Para p = paraOfLine(line);
+-			if (p.align == null || p.align == Alignment.ALIGN_NORMAL || p.align == Alignment.ALIGN_LEFT)
++			if ((p.align == null || p.align == Alignment.ALIGN_NORMAL || p.align == Alignment.ALIGN_LEFT) && !isRtlLine(line))
+ 				return 0;
+ 			return p.x + native_get_line_left(p.layout, line - p.firstLine);
+ 		}
+@@ -981,7 +1024,7 @@ public class Layout {
+ 		if (paras != null) {
+ 			/* AOSP: getLineMax() (margin and text) for a left aligned line */
+ 			Para p = paraOfLine(line);
+-			if (p.align == null || p.align == Alignment.ALIGN_NORMAL || p.align == Alignment.ALIGN_LEFT)
++			if ((p.align == null || p.align == Alignment.ALIGN_NORMAL || p.align == Alignment.ALIGN_LEFT) && !isRtlLine(line))
+ 				return getLineMax(line);
+ 			return p.x + native_get_line_right(p.layout, line - p.firstLine);
+ 		}
+@@ -1037,8 +1080,8 @@ public class Layout {
+ 		return spacing_add;
+ 	}
+ 
+-	/* AOSP's getSelection() for left-to-right lines (isRtlCharAt() is false here): the range on its first and
+-	 * last line, the first line filled to the right edge and the lines between over the whole width */
++	/* AOSP's getSelection(): the range on its first and last line, the first line filled to the edge where its text
++	 * ends and the lines between over the whole width */
+ 	public void getSelectionPath(int start, int end, Path path) {
+ 		path.reset();
+ 		if (start == end)
+@@ -1052,6 +1095,23 @@ public class Layout {
+ 		int endLine = getLineForOffset(end);
+ 		int top = getLineTop(startLine);
+ 		int bottom = getLineBottom(endLine);
++		if (hasRtl(startLine, endLine)) {
++			for (int i = startLine; i <= endLine; i++) {
++				int lineTop = getLineTop(i), lineBottom = getLineBottom(i);
++				if (i > startLine && i < endLine) {
++					path.addRect(0, lineTop, getWidth(), lineBottom, Path.Direction.CW);
++					continue;
++				}
++				float[] ranges = rangesInLine(i, Math.max(start, getLineStart(i)), Math.min(end, getLineEnd(i)));
++				for (int j = 0; j < ranges.length; j += 2)
++					path.addRect(ranges[j], lineTop, ranges[j + 1], lineBottom, Path.Direction.CW);
++				if (i < endLine && isRtlLine(i))
++					path.addRect(0, lineTop, getLineLeft(i), lineBottom, Path.Direction.CW);
++				else if (i < endLine)
++					path.addRect(getLineRight(i), lineTop, getWidth(), lineBottom, Path.Direction.CW);
++			}
++			return;
++		}
+ 		if (startLine == endLine) {
+ 			path.addRect(getPrimaryHorizontal(start), top, getPrimaryHorizontal(end), bottom, Path.Direction.CW);
+ 			return;
+@@ -1447,6 +1507,9 @@ public class Layout {
+ 	protected native int native_get_line_for_offset(long layout, int offset);
+ 	protected native float native_get_primary_horizontal(long layout, int offset);
+ 	protected native float native_get_secondary_horizontal(long layout, int offset);
++	private static native boolean native_is_rtl_at(long layout, int offset);
++	private static native boolean native_is_rtl_line(long layout, int line);
++	private static native float[] native_get_x_ranges(long layout, int line, int start, int end);
+ 	protected native int native_get_offset_for_horizontal(long layout, int line, float x);
+ 	protected static native float native_get_desired_width(long layout);
+ 	protected static native void native_free(long layout);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index dc06bb7..4b8c3f8 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1522,6 +1522,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		if (a.hasValue(com.android.internal.R.styleable.View_tooltipText))
+ 			setTooltipText(a.getText(com.android.internal.R.styleable.View_tooltipText));
+ 
++		mTextDirection = a.getInt(com.android.internal.R.styleable.View_textDirection, TEXT_DIRECTION_INHERIT);
+ 		if (a.hasValue(com.android.internal.R.styleable.View_textAlignment)) {
+ 			int textAlignment = a.getInt(com.android.internal.R.styleable.View_textAlignment, 0);
+ 			setTextAlignment(textAlignment);
+@@ -7829,10 +7830,13 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		mTransitionName = transitionName;
+ 	}
+ 
+-	private int mTextDirection = 0; // TEXT_DIRECTION_INHERIT
++	private int mTextDirection; // TEXT_DIRECTION_INHERIT; the constructor sets it
+ 
+ 	public void setTextDirection(int textDirection) {
++		if (mTextDirection == textDirection)
++			return;
+ 		mTextDirection = textDirection;
++		onRtlPropertiesChanged(getLayoutDirection());
+ 	}
+ 
+ 	/* AOSP View.getTextDirection(): the resolved direction (TEXT_DIRECTION_INHERIT is resolved through the parents and
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index f32d6eb..c70943b 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -1849,6 +1849,12 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	}
+ 
+ 	public void loadUrl(String url) {
++		load(url);
++	}
++
++	/* the public methods do not call each other: apps override one of them and call another from it (Jelly's
++	 * WebViewExt.loadUrl(String) adds its headers so) */
++	private void load(String url) {
+ 		if (isDestroyed())
+ 			return;
+ 		if (url.startsWith("javascript:")) {
+@@ -1867,7 +1873,7 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	 * submits in place of the page that holds it (native_postUrl()) */
+ 	public void postUrl(String url, byte[] postData) {
+ 		if (!android.webkit.URLUtil.isNetworkUrl(url)) {
+-			loadUrl(url);
++			load(url);
+ 			return;
+ 		}
+ 		if (isDestroyed())
+@@ -1910,7 +1916,7 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	/* AOSP WebView.loadUrl(String, Map): as loadUrl(String), the headers go with the request */
+ 	public void loadUrl(String url, Map<String, String> additionalHttpHeaders) {
+ 		if (additionalHttpHeaders == null || additionalHttpHeaders.isEmpty() || url.startsWith("javascript:")) {
+-			loadUrl(url);
++			load(url);
+ 			return;
+ 		}
+ 		if (isDestroyed())
+@@ -1975,7 +1981,7 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	}
+ 
+ 	public void goBack() {
+-		goBackOrForward(-1);
++		step(-1);
+ 	}
+ 
+ 	public boolean canGoForward() {
+@@ -1983,7 +1989,7 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	}
+ 
+ 	public void goForward() {
+-		goBackOrForward(1);
++		step(1);
+ 	}
+ 
+ 	/* AOSP WebView.canGoBackOrForward(): whether the history has an entry steps away from the current one */
+@@ -1995,6 +2001,10 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 
+ 	/* AOSP WebView.goBackOrForward(): nothing if the entry is not there */
+ 	public void goBackOrForward(int steps) {
++		step(steps);
++	}
++
++	private void step(int steps) {
+ 		if (isDestroyed())
+ 			return;
+ 		native_goBackOrForward(webkitWidget(), steps);
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 38c8d6a..2116abb 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -93,8 +93,9 @@ public class EditText extends TextView {
+ 	private native void native_setMultiline(long widget, boolean multiline);
+ 
+ 	@Override
+-	void applyNativeAlignment(float xalign, float yalign) {
+-		gtk(() -> native_setEditAlignment(widget, xalign, yalign));
++	void applyNativeAlignment(float start, float yalign) {
++		/* GTK's widgets for editing take the side where the text starts, as it is typed */
++		gtk(() -> native_setEditAlignment(widget, start, yalign));
+ 	}
+ 	private native void native_setEditAlignment(long widget, float xalign, float yalign);
+ 
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index e6d3480..26aaa54 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -364,6 +364,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		/* as AOSP's setText(): the transformation decides what is shown (getText() stays the text that was set) */
+ 		mTransformed = mTransformation == null ? this.text : mTransformation.getTransformation(this.text, this);
+ 		updateNativeText();
++		if (isRtlText() != mRtlText)
++			applyAlignment();
+ 		if (!isLayoutRequested())
+ 			requestLayout();
+ 		if (notify) {
+@@ -1373,25 +1375,40 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		return getPaint().getTextSize();
+ 	}
+ 
+-	/* GtkLabel mirrors the alignment in right-to-left layouts, so LEFT and RIGHT are
+-	 * treated like START and END */
+ 	@Override
+ 	public void setGravity(int gravity) {
+ 		this.gravity = gravity;
+ 		applyAlignment();
+ 	}
+ 
++	/* the direction of the text's first paragraph when the alignment was applied last */
++	private boolean mRtlText;
++
++	private boolean isRtlText() {
++		CharSequence shown = mTransformed;
++		if (shown == null)
++			return false;
++		int end = TextUtils.indexOf(shown, '\n');
++		return getTextDirectionHeuristic().isRtl(shown, 0, end < 0 ? shown.length() : end);
++	}
++
+ 	/* the horizontal alignment is the one of the resolved text alignment (the gravity for the
+-	 * default), the vertical one is the gravity's */
++	 * default), the vertical one is the gravity's. ALIGN_NORMAL is the side where the text starts */
+ 	private void applyAlignment() {
+-		float xalign = 0.f;
++		mRtlText = isRtlText();
++		float start = 0.f; // 0: where the text starts, 1: the other side
+ 		switch (getLayoutAlignment()) {
+ 			case ALIGN_CENTER:
+-				xalign = 0.5f;
++				start = 0.5f;
+ 				break;
+ 			case ALIGN_OPPOSITE:
++				start = 1.f;
++				break;
++			case ALIGN_LEFT:
++				start = mRtlText ? 1.f : 0.f;
++				break;
+ 			case ALIGN_RIGHT:
+-				xalign = 1.f;
++				start = mRtlText ? 0.f : 1.f;
+ 				break;
+ 		}
+ 		float yalign = 0.f;
+@@ -1400,11 +1417,12 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 			yalign = 0.5f;
+ 		else if (vertical == Gravity.BOTTOM)
+ 			yalign = 1.f;
+-		applyNativeAlignment(xalign, yalign);
++		applyNativeAlignment(start, yalign);
+ 	}
+ 
+-	void applyNativeAlignment(float xalign, float yalign) {
+-		gtk(() -> native_setAlignment(xalign, yalign));
++	void applyNativeAlignment(float start, float yalign) {
++		final float xalign = mRtlText ? 1 - start : start;
++		gtk(() -> native_setAlignment(xalign, yalign, start));
+ 	}
+ 
+ 	@Override
+@@ -1412,7 +1430,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		super.onRtlPropertiesChanged(layoutDirection);
+ 		applyAlignment();
+ 	}
+-	private native void native_setAlignment(float xalign, float yalign);
++	private native void native_setAlignment(float xalign, float yalign, float start);
+ 
+ 	/* like AOSP: the baseline of the first line, below the top padding and moved by the vertical
+ 	 * gravity (BaselineLayout, baseline-aligned LinearLayouts and others place the text by it) */
+@@ -1907,8 +1925,34 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		setHyphenationFrequency(params.getHyphenationFrequency());
+ 	}
+ 
++	/* Copyright (C) 2006 The Android Open Source Project (without the digits of phone numbers) */
+ 	public TextDirectionHeuristic getTextDirectionHeuristic() {
+-		return TextDirectionHeuristics.LTR;
++		if (mTransformation instanceof PasswordTransformationMethod) {
++			// passwords fields should be LTR
++			return TextDirectionHeuristics.LTR;
++		}
++
++		// Always need to resolve layout direction first
++		final boolean defaultIsRtl = (getLayoutDirection() == LAYOUT_DIRECTION_RTL);
++
++		// Now, we can select the heuristic
++		switch (getTextDirection()) {
++			default:
++			case TEXT_DIRECTION_FIRST_STRONG:
++				return (defaultIsRtl ? TextDirectionHeuristics.FIRSTSTRONG_RTL : TextDirectionHeuristics.FIRSTSTRONG_LTR);
++			case TEXT_DIRECTION_ANY_RTL:
++				return TextDirectionHeuristics.ANYRTL_LTR;
++			case TEXT_DIRECTION_LTR:
++				return TextDirectionHeuristics.LTR;
++			case TEXT_DIRECTION_RTL:
++				return TextDirectionHeuristics.RTL;
++			case TEXT_DIRECTION_LOCALE:
++				return TextDirectionHeuristics.LOCALE;
++			case TEXT_DIRECTION_FIRST_STRONG_LTR:
++				return TextDirectionHeuristics.FIRSTSTRONG_LTR;
++			case TEXT_DIRECTION_FIRST_STRONG_RTL:
++				return TextDirectionHeuristics.FIRSTSTRONG_RTL;
++		}
+ 	}
+ 
+ 	public Bundle getInputExtras(boolean key) {

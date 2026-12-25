@@ -1,0 +1,44 @@
+From 4afb81da1104b38226a69b2452fd0299a573323f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 15:43:18 +0000
+Subject: [PATCH] Files below /system are where their names say, and Java code
+ sees ANDROID_ROOT
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ libcore/ojluni/src/main/java/java/io/UnixFileSystem.java | 5 +++++
+ libcore/ojluni/src/main/java/java/lang/System.java       | 4 +++-
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/libcore/ojluni/src/main/java/java/io/UnixFileSystem.java b/libcore/ojluni/src/main/java/java/io/UnixFileSystem.java
+index 1659b17d..3bc7c3a3 100644
+--- a/libcore/ojluni/src/main/java/java/io/UnixFileSystem.java
++++ b/libcore/ojluni/src/main/java/java/io/UnixFileSystem.java
+@@ -143,6 +143,11 @@ class UnixFileSystem extends FileSystem {
+     private ExpiringCache javaHomePrefixCache = new ExpiringCache();
+ 
+     public String canonicalize(String path) throws IOException {
++        // ATL: /system leads to files of this computer by links; on Android its files are where their names say, and
++        // apps check that (Godot reads fonts only below ANDROID_ROOT)
++        if (path.startsWith("/system/") && !path.contains("/.") && !path.contains("//") && !path.endsWith("/")) {
++            return path;
++        }
+         if (!useCanonCaches) {
+             return canonicalize0(path);
+         } else {
+diff --git a/libcore/ojluni/src/main/java/java/lang/System.java b/libcore/ojluni/src/main/java/java/lang/System.java
+index ef08be05..3f95ff3f 100644
+--- a/libcore/ojluni/src/main/java/java/lang/System.java
++++ b/libcore/ojluni/src/main/java/java/lang/System.java
+@@ -1407,7 +1407,9 @@ public final class System {
+             throw new NullPointerException("name == null");
+         }
+ 
+-        return Libcore.os.getenv(name);
++        String value = Libcore.os.getenv(name);
++        // ATL: ART itself must not see it, it would look for its own files there
++        return value == null && name.equals("ANDROID_ROOT") ? "/system" : value;
+     }
+ 
+ 

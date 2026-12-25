@@ -72,7 +72,7 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| 126 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 125 pass on x86-64 and 122 of 123 on ARM. [APPS.md](APPS.md) has the list and why the other one fails |
+| 129 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 128 pass on x86-64 and 124 of 126 on ARM. [APPS.md](APPS.md) has the list and why the others fail |
 | Apps with code for 64-bit ARM only, on x86-64 | Work through APK Starter's translator, for example the game osu! |
 | A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
 | Speed on a machine with 4 processor cores and no graphics card: Fossify Calendar, AntennaPod and Tasks | A new app shows its first picture after 2 to 3 seconds (the published APK Starter 0.9.6: 12 to 15), later starts take 0.8 to 0.9 seconds (1.3 to 1.7). Games with large files of their own take longer |

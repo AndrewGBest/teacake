@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 125 of 126 on x86 and 122 of 123 on ARM.
+Working now: 128 of 129 on x86 and 124 of 126 on ARM.
 
 ## Tools
 
@@ -37,7 +37,7 @@ Working now: 125 of 126 on x86 and 122 of 123 on ARM.
 | GymMane | 2.9.0 | works | works |
 | Home Assistant (with Google services) | 2026.12.3-full | works | works |
 | Huallet | 1.3.8 | works | works |
-| IR Blaster Remote |  | not tested | not tested |
+| IR Blaster Remote | 3.3.2 | works | **fails**: “IR hardware required” did not appear |
 | Joplin | 3.7.14 | works | works |
 | KDE Connect | 1.37.6 | works | works |
 | KeePassDX | 4.6.2 | works | works |
@@ -118,7 +118,7 @@ Working now: 125 of 126 on x86 and 122 of 123 on ARM.
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
-| DrawAnywhere |  | not tested | not tested |
+| DrawAnywhere | 2.3 | works | works |
 | HabsGleich | 1.8.2 | works | works |
 | Krita | 5.1.5 | works | works |
 | Pocket Paint | 2.14.0 | works | works |
@@ -132,7 +132,7 @@ Working now: 125 of 126 on x86 and 122 of 123 on ARM.
 | Organic Maps | 2026.12.02-5-FDroid | works | works |
 | OsmAnd | 5.5.4 | works | works |
 | Vespucci | 22.2.1.0 | works | works |
-| XCSoar |  | not tested | not tested |
+| XCSoar | 7.47.1 | works | works |
 
 ## Browsers
 

@@ -791,7 +791,7 @@ steps = ["see What do you want", "tap 68 88", "see Simulator mode"]
 name = "IR Blaster Remote"
 package = "org.nslabs.ir_blaster"
 kind = "tool"
-steps = ["see IR hardware required", "see Ways to use"]
+steps = ["see IR hardware", "see Audio IR adapter"]
 
 # shows a toolbar in a window of a service, without an activity
 [[app]]
@@ -799,3 +799,24 @@ name = "DrawAnywhere"
 package = "com.shezik.drawanywhere"
 kind = "drawing"
 steps = ["wait 2"]
+
+# a Flutter app of 2019, which ends if there is no dot in the path of its data
+[[app]]
+name = "Spartathlon"
+package = "ch.thgoebel.spartathlonapp"
+kind = "tool"
+steps = ["see Spartathlon", "see Dashboard"]
+
+# opens the file dialog from the thread that draws the game, and needs the system's fonts for its arrows
+[[app]]
+name = "Jigsaw"
+package = "io.gitlab.derjosef.jigsaw"
+kind = "game"
+steps = ["see Puzzle Picture", "wait 3", "see Puzzle Size"]
+
+# asks whether there is a file picker before it opens one
+[[app]]
+name = "CajuScan"
+package = "com.marotoweb.cajuscan_app"
+kind = "tool"
+steps = ["see Registo de despesas", "tap Importar ficheiro", "see Cancel"]
