@@ -1,0 +1,785 @@
+From 7ccb1480e119a2d3a115e60a579fe415a9b50cb3 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 17:52:44 +0000
+Subject: [PATCH] WebView: titles, icons, new windows, errors, certificates,
+ sign-in, zoom and more reach the app
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android_webkit_WebView.h                  |  32 ++
+ .../widgets/android_webkit_WebView.c          | 290 +++++++++++++++++-
+ src/api-impl/android/graphics/Bitmap.java     |   5 +
+ src/api-impl/android/webkit/WebSettings.java  |   8 +-
+ src/api-impl/android/webkit/WebView.java      | 264 +++++++++++++++-
+ 5 files changed, 580 insertions(+), 19 deletions(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_webkit_WebView.h b/src/api-impl-jni/generated_headers/android_webkit_WebView.h
+index 9245261..b26f557 100644
+--- a/src/api-impl-jni/generated_headers/android_webkit_WebView.h
++++ b/src/api-impl-jni/generated_headers/android_webkit_WebView.h
+@@ -787,6 +787,38 @@ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1clearCache
+ JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1setBackgroundColor
+   (JNIEnv *, jobject, jlong, jint);
+ 
++/*
++ * Class:     android_webkit_WebView
++ * Method:    native_setZoom
++ * Signature: (JFF)V
++ */
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1setZoom
++  (JNIEnv *, jobject, jlong, jfloat, jfloat);
++
++/*
++ * Class:     android_webkit_WebView
++ * Method:    native_allowCertificate
++ * Signature: (JLjava/lang/String;Ljava/lang/String;)V
++ */
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1allowCertificate
++  (JNIEnv *, jobject, jlong, jstring, jstring);
++
++/*
++ * Class:     android_webkit_WebView
++ * Method:    native_authenticate
++ * Signature: (JLjava/lang/String;Ljava/lang/String;)V
++ */
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1authenticate
++  (JNIEnv *, jclass, jlong, jstring, jstring);
++
++/*
++ * Class:     android_webkit_WebView
++ * Method:    native_watchResources
++ * Signature: (JZ)V
++ */
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1watchResources
++  (JNIEnv *, jobject, jlong, jboolean);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index a4929f5..7dc7391 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -842,6 +842,7 @@ static void blank_load_cancel(WebKitWebView *web_view)
+ static void app_load_begin(WebKitWebView *web_view)
+ {
+ 	blank_load_cancel(web_view);
++	g_object_set_data(G_OBJECT(web_view), "atl-failure", NULL);
+ 	g_object_set_data(G_OBJECT(web_view), "atl-app-load", GINT_TO_POINTER(1));
+ 	g_object_set_data(G_OBJECT(web_view), "atl-document", NULL);
+ 	g_object_set_data(G_OBJECT(web_view), "atl-data-pending", NULL);
+@@ -1042,6 +1043,9 @@ static void data_load_start(WebKitWebView *web_view, struct data_load *load)
+ 		webkit_web_view_load_bytes(web_view, document ? document : load->data, load->mime_type, "utf-8", load->base_url);
+ }
+ 
++// "atl-failure" of a web view
++enum { FAILURE_REPORTED = 1, FAILURE_ERROR_PAGE };
++
+ static void web_view_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_event, gpointer user_data)
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(web_view_wrapper(GTK_WIDGET(web_view)));
+@@ -1070,6 +1074,19 @@ static void web_view_load_changed(WebKitWebView *web_view, WebKitLoadEvent load_
+ 			pending->uri = g_strdup(webkit_web_view_get_uri(web_view));
+ 		g_object_set_data_full(G_OBJECT(web_view), "atl-data", pending, pending ? (GDestroyNotify)data_load_free : NULL);
+ 	}
++	if (load_event == WEBKIT_LOAD_COMMITTED)
++		g_object_set_data_full(G_OBJECT(web_view), "atl-shown-uri", g_strdup(webkit_web_view_get_uri(web_view)), g_free);
++	/* after a failure (load_failed_cb()) WebKit ends the load with the address of the page before it and loads its error
++	 * page, for the app one load that ends with the failed address */
++	int failure = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(web_view), "atl-failure"));
++	if (failure) {
++		if (load_event == WEBKIT_LOAD_STARTED)
++			g_object_set_data(G_OBJECT(web_view), "atl-failure", GINT_TO_POINTER(FAILURE_ERROR_PAGE));
++		if (load_event == WEBKIT_LOAD_STARTED || failure == FAILURE_REPORTED)
++			return;
++		if (load_event == WEBKIT_LOAD_FINISHED)
++			g_object_set_data(G_OBJECT(web_view), "atl-failure", NULL);
++	}
+ 	JNIEnv *env = get_jni_env();
+ 	jobject this = webview_jobject(env, wrapper);
+ 	if (!this)
+@@ -1099,6 +1116,12 @@ static void web_view_uri_changed(WebKitWebView *web_view, GParamSpec *pspec, gpo
+ 	// the URI of a load that the app just asked for is not a page that finished
+ 	if (g_object_get_data(G_OBJECT(web_view), "atl-app-load"))
+ 		return;
++	// a load that failed or was stopped: the URI is the shown page's again
++	const char *uri = webkit_web_view_get_uri(web_view);
++	if (!webkit_web_view_is_loading(web_view) && !g_strcmp0(uri, g_object_get_data(G_OBJECT(web_view), "atl-shown-uri")))
++		return;
++	if (!webkit_web_view_is_loading(web_view))
++		g_object_set_data_full(G_OBJECT(web_view), "atl-shown-uri", g_strdup(uri), g_free);
+ 	if (!webkit_web_view_is_loading(web_view))
+ 		web_view_load_changed(web_view, WEBKIT_LOAD_FINISHED, user_data);
+ }
+@@ -1163,8 +1186,244 @@ static void failed_to_find_text_cb(WebKitFindController *find_controller, Wrappe
+ 	find_result(wrapper, 0);
+ }
+ 
++static void title_changed_cb(WebKitWebView *web_view, GParamSpec *pspec, WrapperWidget *wrapper)
++{
++	const char *title = webkit_web_view_get_title(web_view);
++	JNIEnv *env = get_jni_env();
++	jobject this = title && *title ? webview_jobject(env, wrapper) : NULL;
++	if (!this)
++		return;
++	J__WebView__internalTitle(env, this, _JSTRING(title));
++	(*env)->DeleteLocalRef(env, this);
++}
++
++static void favicon_changed_cb(WebKitWebView *web_view, GParamSpec *pspec, WrapperWidget *wrapper)
++{
++	GdkTexture *icon = webkit_web_view_get_favicon(web_view);
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	if (!this)
++		return;
++	J__WebView__internalFavicon(env, this, _INTPTR(icon ? g_object_ref(icon) : NULL));
++	(*env)->DeleteLocalRef(env, this);
++}
++
++static void load_progress_cb(WebKitWebView *web_view, GParamSpec *pspec, WrapperWidget *wrapper)
++{
++	int percent = webkit_web_view_get_estimated_load_progress(web_view) * 100;
++	// in steps of 5, the app hears of the start (10) and the end (100) with load-changed
++	if (percent <= 10 || percent >= 100 || percent / 5 == GPOINTER_TO_INT(g_object_get_data(G_OBJECT(web_view), "atl-progress")))
++		return;
++	g_object_set_data(G_OBJECT(web_view), "atl-progress", GINT_TO_POINTER(percent / 5));
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	if (!this)
++		return;
++	J__WebView__internalProgress(env, this, percent);
++	(*env)->DeleteLocalRef(env, this);
++}
++
++static void close_cb(WebKitWebView *web_view, WrapperWidget *wrapper)
++{
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	if (!this)
++		return;
++	J__WebView__internalClose(env, this);
++	(*env)->DeleteLocalRef(env, this);
++}
++
++/* WebViewClient.ERROR_* of a failed load, as Chromium maps its own errors (ErrorCodeConversionHelper) */
++static int web_error_code(const GError *error)
++{
++	if (error->domain == G_RESOLVER_ERROR)
++		return -2; // ERROR_HOST_LOOKUP
++	if (error->domain == G_TLS_ERROR)
++		return -11; // ERROR_FAILED_SSL_HANDSHAKE
++	if (error->domain == G_IO_ERROR) {
++		switch (error->code) {
++		case G_IO_ERROR_CONNECTION_REFUSED:
++		case G_IO_ERROR_HOST_UNREACHABLE:
++		case G_IO_ERROR_NETWORK_UNREACHABLE:
++		case G_IO_ERROR_PROXY_FAILED:
++			return -6; // ERROR_CONNECT
++		case G_IO_ERROR_TIMED_OUT:
++			return -8; // ERROR_TIMEOUT
++		case G_IO_ERROR_NOT_FOUND:
++			return -14; // ERROR_FILE_NOT_FOUND
++		default:
++			return -7; // ERROR_IO
++		}
++	}
++	if (error->domain == WEBKIT_NETWORK_ERROR) {
++		if (error->code == WEBKIT_NETWORK_ERROR_UNKNOWN_PROTOCOL)
++			return -10; // ERROR_UNSUPPORTED_SCHEME
++		if (error->code == WEBKIT_NETWORK_ERROR_FILE_DOES_NOT_EXIST)
++			return -14;
++	}
++	return -1; // ERROR_UNKNOWN
++}
++
++static gboolean load_failed_cb(WebKitWebView *web_view, WebKitLoadEvent event, const char *uri, GError *error, WrapperWidget *wrapper)
++{
++	/* a load that another one, the app, a download or a player ended is no error on Android either (and WebKit shows no
++	 * error page: webkitWebViewLoadFail()) */
++	if (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED) ||
++	    g_error_matches(error, WEBKIT_POLICY_ERROR, WEBKIT_POLICY_ERROR_FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE) ||
++	    g_error_matches(error, WEBKIT_MEDIA_ERROR, WEBKIT_MEDIA_ERROR_WILL_HANDLE_LOAD))
++		return FALSE;
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	if (!this)
++		return FALSE;
++	g_object_set_data(G_OBJECT(web_view), "atl-failure", GINT_TO_POINTER(FAILURE_REPORTED));
++	g_object_set_data(G_OBJECT(web_view), "atl-app-load", NULL);
++	J__WebView__internalLoadFailed(env, this, _JSTRING(uri), web_error_code(error), _JSTRING(error->message));
++	(*env)->DeleteLocalRef(env, this);
++	// the app loads something itself, as an own error page: not WebKit's
++	if (!g_object_get_data(G_OBJECT(web_view), "atl-app-load"))
++		return FALSE;
++	g_object_set_data(G_OBJECT(web_view), "atl-failure", NULL);
++	return TRUE;
++}
++
++static gboolean tls_failed_cb(WebKitWebView *web_view, const char *uri, GTlsCertificate *certificate, GTlsCertificateFlags errors, WrapperWidget *wrapper)
++{
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	if (!this)
++		return FALSE;
++	// android.net.http.SslError
++	int error = errors & G_TLS_CERTIFICATE_UNKNOWN_CA ? 3 : errors & G_TLS_CERTIFICATE_BAD_IDENTITY ? 2 :
++	            errors & G_TLS_CERTIFICATE_EXPIRED ? 1 : errors & G_TLS_CERTIFICATE_NOT_ACTIVATED ? 0 : 5;
++	g_autofree char *pem = NULL;
++	g_object_get(certificate, "certificate-pem", &pem, NULL);
++	J__WebView__internalSslError(env, this, _JSTRING(uri), _JSTRING(pem ? pem : ""), error);
++	(*env)->DeleteLocalRef(env, this);
++	return TRUE;
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1allowCertificate(JNIEnv *env, jobject this, jlong widget_ptr, jstring pem_jstr, jstring host_jstr)
++{
++	if (!host_jstr)
++		return;
++	const char *pem = (*env)->GetStringUTFChars(env, pem_jstr, NULL);
++	const char *host = (*env)->GetStringUTFChars(env, host_jstr, NULL);
++	g_autoptr(GTlsCertificate) certificate = g_tls_certificate_new_from_pem(pem, -1, NULL);
++	if (certificate)
++		webkit_network_session_allow_tls_certificate_for_host(webkit_web_view_get_network_session(WEBKIT_WEB_VIEW(_PTR(widget_ptr))), certificate, host);
++	(*env)->ReleaseStringUTFChars(env, host_jstr, host);
++	(*env)->ReleaseStringUTFChars(env, pem_jstr, pem);
++}
++
++static gboolean authenticate_cb(WebKitWebView *web_view, WebKitAuthenticationRequest *request, WrapperWidget *wrapper)
++{
++	WebKitAuthenticationScheme scheme = webkit_authentication_request_get_scheme(request);
++	if (scheme == WEBKIT_AUTHENTICATION_SCHEME_CLIENT_CERTIFICATE_REQUESTED || scheme == WEBKIT_AUTHENTICATION_SCHEME_CLIENT_CERTIFICATE_PIN_REQUESTED)
++		return FALSE;
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	if (!this)
++		return FALSE;
++	const char *realm = webkit_authentication_request_get_realm(request);
++	g_object_ref(request); // until native_authenticate()
++	jboolean taken = J__WebView__internalAuthenticate(env, this, _INTPTR(request), _JSTRING(webkit_authentication_request_get_host(request)),
++	                                                  _JSTRING(realm ? realm : ""), webkit_authentication_request_is_retry(request));
++	if (!taken)
++		g_object_unref(request);
++	(*env)->DeleteLocalRef(env, this);
++	return taken;
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1authenticate(JNIEnv *env, jclass class, jlong request_ptr, jstring user_jstr, jstring password_jstr)
++{
++	g_autoptr(WebKitAuthenticationRequest) request = _PTR(request_ptr);
++	if (!user_jstr) {
++		webkit_authentication_request_authenticate(request, NULL);
++		return;
++	}
++	const char *user = (*env)->GetStringUTFChars(env, user_jstr, NULL);
++	const char *password = (*env)->GetStringUTFChars(env, password_jstr, NULL);
++	WebKitCredential *credential = webkit_credential_new(user, password, WEBKIT_CREDENTIAL_PERSISTENCE_FOR_SESSION);
++	webkit_authentication_request_authenticate(request, credential);
++	webkit_credential_free(credential);
++	(*env)->ReleaseStringUTFChars(env, password_jstr, password);
++	(*env)->ReleaseStringUTFChars(env, user_jstr, user);
++}
++
++static void web_process_terminated_cb(WebKitWebView *web_view, WebKitWebProcessTerminationReason reason, WrapperWidget *wrapper)
++{
++	if (reason == WEBKIT_WEB_PROCESS_TERMINATED_BY_API)
++		return;
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	if (!this)
++		return;
++	J__WebView__internalRenderProcessGone(env, this, reason == WEBKIT_WEB_PROCESS_CRASHED);
++	(*env)->DeleteLocalRef(env, this);
++}
++
++static void resource_response_cb(WebKitWebResource *resource, GParamSpec *pspec, WebKitWebView *web_view)
++{
++	WebKitURIResponse *response = webkit_web_resource_get_response(resource);
++	guint status = response ? webkit_uri_response_get_status_code(response) : 0;
++	if (status < 400)
++		return;
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, WRAPPER_WIDGET(web_view_wrapper(GTK_WIDGET(web_view))));
++	if (!this)
++		return;
++	const char *method = g_object_get_data(G_OBJECT(resource), "atl-method"), *type = webkit_uri_response_get_mime_type(response);
++	J__WebView__internalHttpError(env, this, _JSTRING(webkit_web_resource_get_uri(resource)), _JSTRING(method ? method : "GET"),
++	                              resource == webkit_web_view_get_main_resource(web_view), status, type ? _JSTRING(type) : NULL);
++	(*env)->DeleteLocalRef(env, this);
++}
++
++static void resource_load_started_cb(WebKitWebView *web_view, WebKitWebResource *resource, WebKitURIRequest *request, gpointer user_data)
++{
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, WRAPPER_WIDGET(web_view_wrapper(GTK_WIDGET(web_view))));
++	if (!this || g_object_get_data(G_OBJECT(web_view), "atl-failure"))
++		return;
++	g_object_set_data_full(G_OBJECT(resource), "atl-method", g_strdup(webkit_uri_request_get_http_method(request)), g_free);
++	g_signal_connect_object(resource, "notify::response", G_CALLBACK(resource_response_cb), web_view, 0);
++	J__WebView__internalLoadResource(env, this, _JSTRING(webkit_uri_request_get_uri(request)));
++	(*env)->DeleteLocalRef(env, this);
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1watchResources(JNIEnv *env, jobject this, jlong widget_ptr, jboolean watch)
++{
++	GObject *web_view = G_OBJECT(_PTR(widget_ptr));
++	g_signal_handlers_disconnect_by_func(web_view, resource_load_started_cb, NULL);
++	if (watch)
++		g_signal_connect(web_view, "resource-load-started", G_CALLBACK(resource_load_started_cb), NULL);
++}
++
++static void open_new_window(WrapperWidget *wrapper, WebKitNavigationAction *action)
++{
++	JNIEnv *env = get_jni_env();
++	jobject this = webview_jobject(env, wrapper);
++	if (!this)
++		return;
++	J__WebView__internalNewWindow(env, this, _JSTRING(webkit_uri_request_get_uri(webkit_navigation_action_get_request(action))),
++	                              webkit_navigation_action_is_user_gesture(action));
++	(*env)->DeleteLocalRef(env, this);
++}
++
++// window.open(); links ask decide_policy() before
++static GtkWidget *create_cb(WebKitWebView *web_view, WebKitNavigationAction *action, WrapperWidget *wrapper)
++{
++	open_new_window(wrapper, action);
++	return NULL;
++}
++
+ static gboolean decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, WrapperWidget *wrapper)
+ {
++	if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
++		open_new_window(wrapper, webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision)));
++		webkit_policy_decision_ignore(decision);
++		return TRUE;
++	}
+ 	if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+ 		WebKitNavigationPolicyDecision *nav = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+ 		WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nav);
+@@ -1421,12 +1680,31 @@ static void web_view_css_changed(GtkWidget *webview, GtkCssStyleChange *change)
+  * out changes of up to 2 %), so a desktop text scaling such as 144 dpi with a 150 % monitor would scale
+  * web content twice. Undo that zoom; this follows WebKit when gtk-xft-dpi changes, whichever handler runs
+  * first. An unset gtk-xft-dpi is 96 dpi, see font_dpi_for_web_kit(). */
++struct web_zoom {
++	double page, text;	/* WebView.zoomBy() and WebSettings.setTextZoom() */
++};
++
+ static void undo_font_dpi_zoom(GtkSettings *settings, GParamSpec *pspec, WebKitWebView *webview)
+ {
+ 	int xft_dpi;
+ 	g_object_get(settings, "gtk-xft-dpi", &xft_dpi, NULL);
+ 	double page_scale = xft_dpi > 0 ? xft_dpi / (96 * 1024.0) : 1;
+-	webkit_web_view_set_zoom_level(webview, fabs(page_scale - 1) > 0.02 ? 1 / page_scale : 1);
++	/* WebKit has one zoom, of the page or of its text alone: a zoomed page takes the text's zoom along */
++	struct web_zoom *zoom = g_object_get_data(G_OBJECT(webview), "atl-zoom");
++	double level = zoom ? zoom->page * zoom->text : 1;
++	webkit_settings_set_zoom_text_only(webkit_web_view_get_settings(webview), zoom && zoom->page == 1 && zoom->text != 1);
++	webkit_web_view_set_zoom_level(webview, fabs(page_scale - 1) > 0.02 ? level / page_scale : level);
++}
++
++JNIEXPORT void JNICALL Java_android_webkit_WebView_native_1setZoom(JNIEnv *env, jobject this, jlong widget_ptr, jfloat page, jfloat text)
++{
++	GObject *webview = G_OBJECT(_PTR(widget_ptr));
++	struct web_zoom *zoom = g_object_get_data(webview, "atl-zoom");
++	if (!zoom)
++		g_object_set_data_full(webview, "atl-zoom", zoom = g_new0(struct web_zoom, 1), g_free);
++	zoom->page = page;
++	zoom->text = text > 0 ? text : 1;
++	undo_font_dpi_zoom(gtk_settings_get_default(), NULL, WEBKIT_WEB_VIEW(webview));
+ }
+ 
+ /* While gtk-xft-dpi is unset (-1), GTK draws text at 96 dpi (gtkcssinitialvalue.c), but WebKitGTK zooms pages by
+@@ -2123,6 +2401,16 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 	webkit_user_script_unref(wheel_script);
+ 	g_signal_connect(G_OBJECT(webview), "load-changed", G_CALLBACK(web_view_load_changed), NULL);
+ 	g_signal_connect(G_OBJECT(webview), "notify::uri", G_CALLBACK(web_view_uri_changed), NULL);
++	g_signal_connect(webview, "notify::title", G_CALLBACK(title_changed_cb), wrapper);
++	webkit_website_data_manager_set_favicons_enabled(webkit_network_session_get_website_data_manager(webkit_web_view_get_network_session(WEBKIT_WEB_VIEW(webview))), TRUE);
++	g_signal_connect(webview, "notify::favicon", G_CALLBACK(favicon_changed_cb), wrapper);
++	g_signal_connect(webview, "notify::estimated-load-progress", G_CALLBACK(load_progress_cb), wrapper);
++	g_signal_connect(webview, "create", G_CALLBACK(create_cb), wrapper);
++	g_signal_connect(webview, "close", G_CALLBACK(close_cb), wrapper);
++	g_signal_connect(webview, "load-failed", G_CALLBACK(load_failed_cb), wrapper);
++	g_signal_connect(webview, "load-failed-with-tls-errors", G_CALLBACK(tls_failed_cb), wrapper);
++	g_signal_connect(webview, "authenticate", G_CALLBACK(authenticate_cb), wrapper);
++	g_signal_connect(webview, "web-process-terminated", G_CALLBACK(web_process_terminated_cb), wrapper);
+ 	g_signal_connect(webview, "decide-policy", G_CALLBACK(decide_policy), wrapper);
+ 	g_signal_connect(webview, "context-menu", G_CALLBACK(context_menu_cb), NULL);
+ 	g_signal_connect(webview, "mouse-target-changed", G_CALLBACK(mouse_target_changed_cb), wrapper);
+diff --git a/src/api-impl/android/graphics/Bitmap.java b/src/api-impl/android/graphics/Bitmap.java
+index f126f78..bdbae80 100644
+--- a/src/api-impl/android/graphics/Bitmap.java
++++ b/src/api-impl/android/graphics/Bitmap.java
+@@ -124,6 +124,11 @@ public final class Bitmap implements Parcelable {
+ 	private static final AtomicInteger nextGenerationId = new AtomicInteger(1);
+ 	private int generationId = nextGenerationId.getAndIncrement();
+ 
++	/** @hide a picture of a GdkTexture, whose reference it takes over */
++	public static Bitmap atlFromTexture(long texture) {
++		return new Bitmap(texture);
++	}
++
+ 	Bitmap(long texture) {
+ 		this(texture, Config.ARGB_8888);
+ 	}
+diff --git a/src/api-impl/android/webkit/WebSettings.java b/src/api-impl/android/webkit/WebSettings.java
+index 6a76f0c..5cf52ca 100644
+--- a/src/api-impl/android/webkit/WebSettings.java
++++ b/src/api-impl/android/webkit/WebSettings.java
+@@ -182,7 +182,13 @@ public class WebSettings {
+ 		return useWideViewPort;
+ 	}
+ 
+-	public void setTextZoom(int textZoom) { mTextZoom = textZoom; }
++	public void setTextZoom(int textZoom) {
++		if (mTextZoom == textZoom)
++			return;
++		mTextZoom = textZoom;
++		if (webView != null)
++			webView.applyZoom();
++	}
+ 
+ 	/* ContentSettingsAdapter: the text size is a text zoom of the enum's percentage */
+ 	@Deprecated
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index c70943b..1413868 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -3,6 +3,7 @@ package android.webkit;
+ import android.atl.annotation.Export;
+ import android.content.Context;
+ import android.content.res.AssetManager;
++import android.os.Handler;
+ import android.os.Looper;
+ import android.text.TextUtils;
+ import android.util.AttributeSet;
+@@ -209,6 +210,11 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 
+ 	public void setWebViewClient(WebViewClient webViewClient) {
+ 		this.webViewClient = webViewClient;
++		// a page has many of them: told only to an app that listens
++		boolean resources = webViewClient != null && (overrides(webViewClient, "onLoadResource", WebView.class, String.class) ||
++		    overrides(webViewClient, "onReceivedHttpError", WebView.class, WebResourceRequest.class, WebResourceResponse.class));
++		if (!isDestroyed())
++			native_watchResources(webkitWidget(), resources);
+ 	}
+ 
+ 	/* SharedWebViewChromium: a WebView without client has a default WebViewClient (sNullWebViewClient) */
+@@ -355,14 +361,29 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 		return null;
+ 	}
+ 
+-	/* AOSP WebView.zoomBy(): range check, then the provider zooms the page. ATL's WebKit page zoom is not
+-	 * driven from here: checked, not applied. */
++	/* The app's zoom of the page. As in Chromium (AwContents.zoomBy()) it stays within the limits of a page, here
++	 * WebKit's page zoom, which breaks the lines anew like a browser's Ctrl and plus. */
++	private static final float MIN_ZOOM = .25f, MAX_ZOOM = 5;
++	private float pageZoom = 1;
++
+ 	public void zoomBy(float zoomFactor) {
+ 		if (zoomFactor < 0.01)
+ 			throw new IllegalArgumentException("zoomFactor must be greater than 0.01.");
+ 		if (zoomFactor > 100.0)
+ 			throw new IllegalArgumentException("zoomFactor must be less than 100.");
++		float oldScale = getScale();
++		pageZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, pageZoom * zoomFactor));
++		applyZoom();
++		if (getScale() != oldScale && webViewClient != null)
++			webViewClient.onScaleChanged(this, oldScale, getScale());
++	}
++
++	void applyZoom() {
++		if (!isDestroyed())
++			native_setZoom(webkitWidget(), pageZoom, getSettings().getTextZoom() / 100f);
+ 	}
++	private native void native_setZoom(long widget, float page, float text);
++	private native void native_watchResources(long widget, boolean watch);
+ 
+ 	/* AOSP: sets the page's online state (navigator.onLine); WebKit follows the host's network state, so nothing
+ 	 * to set. enableSlowWholeDocumentDraw(): Chromium-only drawing mode, WebKit always paints the whole page. */
+@@ -378,36 +399,36 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 		new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> callback.onComplete(requestId));
+ 	}
+ 
+-	/* AOSP WebView.zoomIn()/zoomOut(): the provider returns whether the page could be zoomed (AwContents.canZoomIn/
+-	 * canZoomOut). ATL's WebKit page zoom is not driven from here (see zoomBy()), so no zoom is possible. */
++	/* AOSP WebView.zoomIn()/zoomOut(): by a quarter, as Chromium's ZoomManager; false at the end of the range */
+ 	public boolean zoomIn() {
+-		return false;
++		if (!canZoomIn())
++			return false;
++		zoomBy(1.25f);
++		return true;
+ 	}
+ 
+ 	public boolean zoomOut() {
+-		return false;
++		if (!canZoomOut())
++			return false;
++		zoomBy(1 / 1.25f);
++		return true;
+ 	}
+ 
+-	/* AOSP WebView.canZoomIn()/canZoomOut() (deprecated): AwContents compares the page scale with its minimum and
+-	 * maximum; ATL's page scale stays at its only value (see zoomIn()), so neither way is open */
+ 	@Deprecated
+ 	public boolean canZoomIn() {
+-		return false;
++		return MAX_ZOOM - pageZoom > .007f;
+ 	}
+ 
+ 	@Deprecated
+ 	public boolean canZoomOut() {
+-		return false;
++		return pageZoom - MIN_ZOOM > .007f;
+ 	}
+ 
+-	/* AOSP WebView.invokeZoomPicker(): AwZoomControls shows the zoom buttons; ATL has no page zoom to offer
+-	 * (see zoomIn()) and no zoom buttons, so nothing is shown */
++	/* AOSP WebView.invokeZoomPicker(): AwZoomControls shows the zoom buttons; ATL has no zoom buttons */
+ 	public void invokeZoomPicker() {}
+ 
+-	/* AOSP WebView.getFavicon() is the provider's page icon, null until one was received; ATL does not deliver
+-	 * page icons. */
+ 	public android.graphics.Bitmap getFavicon() {
+-		return null;
++		return favicon;
+ 	}
+ 
+ 	/* AOSP WebView.setRendererPriorityPolicy(): WebViewChromium maps the priority to AwContents' (an unknown one
+@@ -868,6 +889,14 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 			progress = 10;
+ 			if (webChromeClient != null)
+ 				webChromeClient.onProgressChanged(this, 10);
++		} else if (loadState == /*WEBKIT_LOAD_COMMITTED*/ 2) {
++			if (webViewClient != null) {
++				webViewClient.doUpdateVisitedHistory(this, url, url.equals(visibleUrl));
++				final WebViewClient client = webViewClient;
++				final String visible = url;
++				new Handler(Looper.getMainLooper()).post(() -> client.onPageCommitVisible(this, visible));
++			}
++			visibleUrl = url;
+ 		} else if (loadState == /*WEBKIT_LOAD_FINISHED*/ 3) {
+ 			progress = 100;
+ 			if (webChromeClient != null)
+@@ -878,6 +907,207 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 		}
+ 	}
+ 
++	private String visibleUrl; // of the page that was committed last
++
++	@Export
++	void internalProgress(int percent) {
++		if (percent <= progress || percent >= 100)
++			return;
++		progress = percent;
++		if (webChromeClient != null)
++			webChromeClient.onProgressChanged(this, percent);
++	}
++
++	@Export
++	void internalTitle(String title) {
++		if (webChromeClient != null)
++			webChromeClient.onReceivedTitle(this, title);
++	}
++
++	private android.graphics.Bitmap favicon;
++
++	@Export
++	void internalFavicon(long texture) {
++		favicon = texture == 0 ? null : android.graphics.Bitmap.atlFromTexture(texture);
++		if (favicon != null && webChromeClient != null)
++			webChromeClient.onReceivedIcon(this, favicon);
++	}
++
++	@Export
++	void internalClose() {
++		if (webChromeClient != null)
++			webChromeClient.onCloseWindow(this);
++	}
++
++	/* a link with target="_blank" or window.open(). As in Chromium (AwContentsClientBridge, AwWebContentsDelegate
++	 * ::AddNewContents()): without setSupportMultipleWindows() the page opens in this view, with it the app gives a
++	 * view for it. WebKit wants the new page at once where Android lets the app take its time, so the new view loads
++	 * the address by itself and the two pages do not know each other (window.opener). */
++	@Export
++	void internalNewWindow(String url, boolean userGesture) {
++		if (!userGesture && !getSettings().getJavaScriptCanOpenWindowsAutomatically())
++			return;
++		if (!getSettings().supportMultipleWindows()) {
++			openPage(url);
++			return;
++		}
++		if (webChromeClient == null)
++			return;
++		Handler handler = new Handler(Looper.getMainLooper()) {
++			@Override
++			public void handleMessage(android.os.Message message) {
++				WebView view = ((WebViewTransport)message.obj).getWebView();
++				if (view != null && !view.isDestroyed())
++					view.openPage(url);
++			}
++		};
++		webChromeClient.onCreateWindow(this, false, userGesture, handler.obtainMessage(0, new WebViewTransport()));
++	}
++
++	private void openPage(String url) {
++		if (url.isEmpty() || url.equals("about:blank"))
++			return;
++		if (!internalShouldOverrideUrlLoading(url))
++			loadUrl(internalToAppUrl(url));
++	}
++
++	private static WebResourceRequest request(String url, String method, boolean mainFrame) {
++		final android.net.Uri uri = android.net.Uri.parse(url);
++		return new WebResourceRequest() {
++			public android.net.Uri getUrl() { return uri; }
++			public boolean isForMainFrame() { return mainFrame; }
++			public boolean isRedirect() { return false; }
++			public boolean hasGesture() { return false; }
++			public String getMethod() { return method; }
++			public Map<String, String> getRequestHeaders() { return new HashMap<>(); }
++		};
++	}
++
++	/* code: WebViewClient.ERROR_*; WebKit shows its error page like Chromium's */
++	@Export
++	void internalLoadFailed(String url, int code, String description) {
++		if (webViewClient != null)
++			webViewClient.onReceivedError(this, request(internalToAppUrl(url), "GET", true), new WebResourceError() {
++				@Override
++				public int getErrorCode() { return code; }
++				@Override
++				public CharSequence getDescription() { return description; }
++			});
++	}
++
++	@Export
++	void internalLoadResource(String url) {
++		if (webViewClient != null)
++			webViewClient.onLoadResource(this, internalToAppUrl(url));
++	}
++
++	@Export
++	void internalHttpError(String url, String method, boolean mainFrame, int status, String mimeType) {
++		if (webViewClient == null)
++			return;
++		String reason = java.net.HttpURLConnection.HTTP_NOT_FOUND == status ? "Not Found" : "Error";
++		webViewClient.onReceivedHttpError(this, request(internalToAppUrl(url), method, mainFrame),
++		                                  new WebResourceResponse(mimeType, null, status, reason, new HashMap<>(), new java.io.ByteArrayInputStream(new byte[0])));
++	}
++
++	/* a certificate that is not valid, as of a server at home that signed its own: the app decides, or asks. It is
++	 * then valid for this host until the app ends. */
++	@Export
++	void internalSslError(String url, String pem, int error) {
++		if (webViewClient == null)
++			return;
++		java.security.cert.X509Certificate certificate = null;
++		try {
++			certificate = (java.security.cert.X509Certificate)java.security.cert.CertificateFactory.getInstance("X.509")
++			    .generateCertificate(new java.io.ByteArrayInputStream(pem.getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
++		} catch (java.security.cert.CertificateException e) {
++			android.util.Log.w("WebView", "certificate of " + url, e);
++		}
++		webViewClient.onReceivedSslError(this, new SslErrorHandler() {
++			private boolean answered;
++
++			@Override
++			public void proceed() {
++				if (answered)
++					return;
++				answered = true;
++				post(() -> {
++					if (isDestroyed())
++						return;
++					native_allowCertificate(webkitWidget(), pem, android.net.Uri.parse(url).getHost());
++					loadUrl(url);
++				});
++			}
++
++			@Override
++			public void cancel() {
++				answered = true;
++			}
++		}, certificate != null ? new android.net.http.SslError(error, certificate, url)
++		                       : new android.net.http.SslError(error, new android.net.http.SslCertificate("", "", "", ""), url));
++	}
++	private native void native_allowCertificate(long widget, String pem, String host);
++
++	/* false: the app does not care, and WebKit asks for the name and password in its own dialog, where Android's
++	 * WebView would give up */
++	@Export
++	boolean internalAuthenticate(long request, String host, String realm, boolean retry) {
++		if (webViewClient == null || !overrides(webViewClient, "onReceivedHttpAuthRequest", WebView.class, HttpAuthHandler.class, String.class, String.class))
++			return false;
++		webViewClient.onReceivedHttpAuthRequest(this, new HttpAuthHandler() {
++			private boolean answered;
++
++			private void answer(String user, String password) {
++				if (answered)
++					return;
++				answered = true;
++				native_authenticate(request, user, password);
++			}
++
++			@Override
++			public boolean useHttpAuthUsernamePassword() {
++				return !retry;
++			}
++
++			@Override
++			public void proceed(String user, String password) {
++				answer(user == null ? "" : user, password == null ? "" : password);
++			}
++
++			@Override
++			public void cancel() {
++				answer(null, null);
++			}
++		}, host, realm);
++		return true;
++	}
++	private static native void native_authenticate(long request, String user, String password);
++
++	private static boolean overrides(WebViewClient client, String name, Class<?>... parameters) {
++		try {
++			return client.getClass().getMethod(name, parameters).getDeclaringClass() != WebViewClient.class;
++		} catch (NoSuchMethodException e) {
++			return false;
++		}
++	}
++
++	private long lastRenderProcessGone;
++
++	/* where an app that does not take care of it would be ended on Android, the page is loaded again */
++	@Export
++	void internalRenderProcessGone(boolean crashed) {
++		boolean handled = webViewClient != null && webViewClient.onRenderProcessGone(this, new RenderProcessGoneDetail() {
++			@Override
++			public boolean didCrash() { return crashed; }
++			@Override
++			public int rendererPriorityAtExit() { return RENDERER_PRIORITY_IMPORTANT; }
++		});
++		long now = android.os.SystemClock.uptimeMillis();
++		if (!handled && !isDestroyed() && now - lastRenderProcessGone > 10000)
++			reload();
++		lastRenderProcessGone = now;
++	}
++
+ 	/* as Chromium's AwContentsClientBridge.newDownload(): url, the user agent, Content-Disposition, MIME type and
+ 	 * length of the response that is a download */
+ 	@Export
+@@ -2157,9 +2387,9 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	}
+ 
+ 	/* AwContents.getScale(): page scale times the display density; a CSS pixel is a dp (see
+-	 * undo_font_dpi_zoom() in android_webkit_WebView.c), and the page is not zoomed */
++	 * undo_font_dpi_zoom() in android_webkit_WebView.c) */
+ 	public float getScale() {
+-		return getContext().getResources().getDisplayMetrics().density;
++		return pageZoom * getContext().getResources().getDisplayMetrics().density;
+ 	}
+ 
+ 	@Override

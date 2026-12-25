@@ -1,0 +1,1149 @@
+From 157e37c21118733d72f1d1f9323480a044350040 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 17:52:42 +0000
+Subject: [PATCH] NsdManager: finds and offers services in the local network
+ (multicast DNS)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android/net/nsd/MulticastDns.java         | 672 ++++++++++++++++++
+ src/api-impl/android/net/nsd/NsdManager.java  | 367 ++++++++--
+ src/api-impl/meson.build                      |   2 +
+ 3 files changed, 995 insertions(+), 46 deletions(-)
+ create mode 100644 src/api-impl/android/net/nsd/MulticastDns.java
+
+diff --git a/src/api-impl/android/net/nsd/MulticastDns.java b/src/api-impl/android/net/nsd/MulticastDns.java
+new file mode 100644
+index 0000000..992c691
+--- /dev/null
++++ b/src/api-impl/android/net/nsd/MulticastDns.java
+@@ -0,0 +1,672 @@
++package android.net.nsd;
++
++import android.os.Handler;
++import android.os.HandlerThread;
++import android.os.SystemClock;
++import android.util.Log;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.net.DatagramPacket;
++import java.net.Inet4Address;
++import java.net.Inet6Address;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.MulticastSocket;
++import java.net.NetworkInterface;
++import java.net.SocketException;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.Iterator;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Random;
++import java.util.Set;
++
++/**
++ * Finding and offering services in the local network without a server: multicast DNS (RFC 6762) with DNS service
++ * discovery (RFC 6763), what NsdManager stands for on Android. It shares its port with the desktop's Avahi and runs
++ * only while an app asks for it. All but the receiving happens on one thread.
++ */
++final class MulticastDns {
++	private static final String TAG = "MulticastDns";
++	private static final int PORT = 5353, MAX_PACKET = 9000;
++	static final int A = 1, PTR = 12, TXT = 16, AAAA = 28, SRV = 33, ANY = 255;
++	private static final int CLASS_IN = 1, TOP_BIT = 0x8000; // cache-flush in answers, unicast wanted in questions
++	private static final int TTL_HOST = 120, TTL_OTHER = 4500;
++
++	/** a name as its labels: a service's name may contain dots */
++	static final class Name {
++		final String[] labels;
++		private final String key;
++
++		Name(String... labels) {
++			this.labels = labels;
++			key = String.join("\0", labels).toLowerCase(Locale.ROOT);
++		}
++
++		/** "_http._tcp" and the like, with or without dots at the ends */
++		static Name parse(String dotted, String... more) {
++			List<String> labels = new ArrayList<>();
++			for (String label : dotted.split("\\."))
++				if (!label.isEmpty())
++					labels.add(label);
++			labels.addAll(Arrays.asList(more));
++			return new Name(labels.toArray(new String[0]));
++		}
++
++		Name under(String label) {
++			String[] all = new String[labels.length + 1];
++			all[0] = label;
++			System.arraycopy(labels, 0, all, 1, labels.length);
++			return new Name(all);
++		}
++
++		@Override
++		public boolean equals(Object other) {
++			return other instanceof Name && key.equals(((Name)other).key);
++		}
++
++		@Override
++		public int hashCode() {
++			return key.hashCode();
++		}
++
++		@Override
++		public String toString() {
++			return String.join(".", labels);
++		}
++	}
++
++	static final class Record {
++		final Name name;
++		final int type;
++		final int ttl; // seconds
++		Name target; // PTR, SRV
++		int port; // SRV
++		byte[] data; // A, AAAA, TXT
++		boolean shared; // several devices answer with their own (PTR)
++		long expires;
++
++		Record(Name name, int type, int ttl) {
++			this.name = name;
++			this.type = type;
++			this.ttl = ttl;
++			expires = SystemClock.elapsedRealtime() + ttl * 1000L;
++			shared = type == PTR;
++		}
++
++		boolean sameData(Record other) {
++			return port == other.port && Arrays.equals(data, other.data) && (target == null ? other.target == null : target.equals(other.target));
++		}
++	}
++
++	/** something that wants to hear of every change of the known records */
++	interface Watcher {
++		void changed();
++	}
++
++	/** a service of this app */
++	static final class Offer {
++		final Name type;
++		final Set<String> subtypes;
++		final int port;
++		final byte[] txt;
++		Name name;
++		boolean announced;
++
++		Offer(Name type, Set<String> subtypes, String name, int port, byte[] txt) {
++			this.type = type;
++			this.subtypes = subtypes;
++			this.name = type.under(name);
++			this.port = port;
++			this.txt = txt.length == 0 ? new byte[1] : txt;
++		}
++	}
++
++	private static MulticastDns instance;
++
++	static synchronized MulticastDns get() {
++		if (instance == null)
++			instance = new MulticastDns();
++		return instance;
++	}
++
++	final Handler handler;
++	private final InetSocketAddress group;
++	private final Name host = new Name("Android-" + Long.toHexString(new Random().nextLong() & 0xffffffffffL), "local");
++	private final Map<Name, List<Record>> known = new LinkedHashMap<>();
++	private final Set<Watcher> watchers = new HashSet<>();
++	private final List<Offer> offers = new ArrayList<>();
++	private MulticastSocket socket;
++	private List<NetworkInterface> interfaces = new ArrayList<>();
++	private final Runnable expire = this::expire;
++
++	private MulticastDns() {
++		HandlerThread thread = new HandlerThread("mdns");
++		thread.start();
++		handler = new Handler(thread.getLooper());
++		try {
++			group = new InetSocketAddress(InetAddress.getByAddress(new byte[] {(byte)224, 0, 0, (byte)251}), PORT);
++		} catch (IOException e) {
++			throw new AssertionError(e);
++		}
++	}
++
++	/* ---- the socket, open while it is needed ---- */
++
++	private void open() throws IOException {
++		if (socket != null)
++			return;
++		MulticastSocket socket = new MulticastSocket(PORT);
++		socket.setTimeToLive(255);
++		interfaces = new ArrayList<>();
++		NetworkInterface loopback = null;
++		for (NetworkInterface each : Collections.list(NetworkInterface.getNetworkInterfaces())) {
++			if (!each.isUp() || each.isPointToPoint() || !hasIPv4(each))
++				continue;
++			if (each.isLoopback())
++				loopback = each;
++			else if (each.supportsMulticast())
++				join(socket, each);
++		}
++		if (interfaces.isEmpty() && loopback != null)
++			join(socket, loopback); // no network: at least the programs of this computer
++		this.socket = socket;
++		Thread receiver = new Thread(() -> receive(socket), "mdns-receive");
++		receiver.setDaemon(true);
++		receiver.start();
++	}
++
++	private static boolean hasIPv4(NetworkInterface each) {
++		for (InetAddress address : Collections.list(each.getInetAddresses()))
++			if (address instanceof Inet4Address)
++				return true;
++		return false;
++	}
++
++	private void join(MulticastSocket socket, NetworkInterface each) {
++		try {
++			socket.joinGroup(group, each);
++			interfaces.add(each);
++		} catch (IOException e) {
++			Log.w(TAG, "no multicast on " + each.getName() + ": " + e.getMessage());
++		}
++	}
++
++	private void closeIfUnused() {
++		if (!watchers.isEmpty() || !offers.isEmpty() || socket == null)
++			return;
++		socket.close();
++		socket = null;
++		known.clear();
++		handler.removeCallbacks(expire);
++	}
++
++	private void receive(MulticastSocket socket) {
++		byte[] buffer = new byte[MAX_PACKET];
++		while (!socket.isClosed()) {
++			DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
++			try {
++				socket.receive(packet);
++			} catch (IOException e) {
++				if (!socket.isClosed())
++					Log.w(TAG, "receiving ended", e);
++				return;
++			}
++			byte[] message = Arrays.copyOf(buffer, packet.getLength());
++			InetSocketAddress from = (InetSocketAddress)packet.getSocketAddress();
++			handler.post(() -> {
++				if (this.socket != socket)
++					return;
++				try {
++					read(message, from);
++				} catch (RuntimeException e) { // whatever is wrong in a message from the network
++					Log.w(TAG, "broken message from " + from + ": " + e);
++				}
++			});
++		}
++	}
++
++	private void send(byte[] message, NetworkInterface each, InetSocketAddress to) {
++		try {
++			if (each != null)
++				socket.setNetworkInterface(each);
++			socket.send(new DatagramPacket(message, message.length, to));
++		} catch (IOException e) {
++			Log.w(TAG, "sending failed: " + e.getMessage());
++		}
++	}
++
++	/* ---- messages ---- */
++
++	private static final class Writer {
++		final ByteArrayOutputStream out = new ByteArrayOutputStream();
++
++		void u16(int value) {
++			out.write(value >> 8);
++			out.write(value);
++		}
++
++		void name(Name name) {
++			for (String label : name.labels) {
++				byte[] bytes = label.getBytes(StandardCharsets.UTF_8);
++				int length = Math.min(bytes.length, 63);
++				out.write(length);
++				out.write(bytes, 0, length);
++			}
++			out.write(0);
++		}
++
++		void header(int id, int flags, int questions, int answers) {
++			u16(id);
++			u16(flags);
++			u16(questions);
++			u16(answers);
++			u16(0);
++			u16(0);
++		}
++
++		void record(Record record, boolean legacy) {
++			name(record.name);
++			u16(record.type);
++			u16(CLASS_IN | (record.shared || legacy ? 0 : TOP_BIT));
++			int ttl = legacy ? Math.min(record.ttl, 10) : record.ttl;
++			u16(ttl >> 16);
++			u16(ttl);
++			Writer data = new Writer();
++			if (record.type == SRV) {
++				data.u16(0);
++				data.u16(0);
++				data.u16(record.port);
++			}
++			if (record.target != null)
++				data.name(record.target);
++			else
++				data.out.write(record.data, 0, record.data.length);
++			byte[] bytes = data.out.toByteArray();
++			u16(bytes.length);
++			out.write(bytes, 0, bytes.length);
++		}
++	}
++
++	private static final class Reader {
++		final byte[] message;
++		int at;
++
++		Reader(byte[] message) {
++			this.message = message;
++		}
++
++		int u8() {
++			return message[at++] & 0xff;
++		}
++
++		int u16() {
++			return u8() << 8 | u8();
++		}
++
++		Name name() {
++			List<String> labels = new ArrayList<>();
++			int back = -1;
++			for (int jumps = 0; jumps < 32 && labels.size() < 128;) {
++				int length = u8();
++				if (length == 0) {
++					if (back >= 0)
++						at = back;
++					return new Name(labels.toArray(new String[0]));
++				} else if (length >= 0xc0) {
++					int target = (length & 0x3f) << 8 | u8();
++					if (back < 0)
++						back = at;
++					at = target;
++					jumps++;
++				} else {
++					labels.add(new String(message, at, length, StandardCharsets.UTF_8));
++					at += length;
++				}
++			}
++			throw new IllegalArgumentException("endless name");
++		}
++	}
++
++	private static final class Question {
++		Name name;
++		int type;
++		boolean unicast;
++	}
++
++	private void read(byte[] message, InetSocketAddress from) {
++		Reader in = new Reader(message);
++		int id = in.u16(), flags = in.u16(), questions = in.u16(), records = in.u16() + in.u16() + in.u16();
++		List<Question> asked = new ArrayList<>();
++		for (int i = 0; i < questions; i++) {
++			Question question = new Question();
++			question.name = in.name();
++			question.type = in.u16();
++			question.unicast = (in.u16() & TOP_BIT) != 0;
++			asked.add(question);
++		}
++		if ((flags & 0x8000) == 0) {
++			answer(id, asked, from);
++			return;
++		}
++		if (from.getPort() != PORT)
++			return; // RFC 6762, 6: not a multicast DNS responder
++		boolean changed = false;
++		for (int i = 0; i < records; i++) {
++			Name name = in.name();
++			int type = in.u16(), recordClass = in.u16();
++			int ttl = (int)Math.min((long)in.u16() << 16 | in.u16(), 24 * 3600);
++			int length = in.u16(), end = in.at + length;
++			Record record = new Record(name, type, ttl);
++			record.shared = (recordClass & TOP_BIT) == 0;
++			if (type == PTR) {
++				record.target = in.name();
++			} else if (type == SRV) {
++				in.at += 4;
++				record.port = in.u16();
++				record.target = in.name();
++			} else if (type == TXT || type == A && length == 4 || type == AAAA && length == 16) {
++				record.data = Arrays.copyOfRange(message, in.at, end);
++			}
++			in.at = end;
++			if (record.target != null || record.data != null)
++				changed |= learn(record);
++		}
++		if (changed)
++			tell();
++	}
++
++	/* RFC 6762, 10: a unique record replaces the older ones of its name and type, one with a time to live of 0 is gone
++	 * in a second */
++	private boolean learn(Record record) {
++		List<Record> records = known.get(record.name);
++		if (records == null) {
++			if (record.ttl == 0 || known.size() > 5000)
++				return false;
++			known.put(record.name, records = new ArrayList<>());
++		}
++		long now = SystemClock.elapsedRealtime();
++		boolean changed = true;
++		for (Iterator<Record> i = records.iterator(); i.hasNext();) {
++			Record old = i.next();
++			if (old.type != record.type)
++				continue;
++			if (old.sameData(record)) {
++				if (record.ttl == 0) {
++					old.expires = Math.min(old.expires, now + 1000);
++					handler.postDelayed(expire, 1050);
++					return false;
++				}
++				i.remove();
++				changed = false;
++			} else if (!record.shared && record.ttl != 0) {
++				// the addresses of one message belong together, older ones are flushed
++				if (now - (old.expires - old.ttl * 1000L) > 1000)
++					i.remove();
++			}
++		}
++		if (record.ttl == 0)
++			return false;
++		records.add(record);
++		return changed;
++	}
++
++	private void expire() {
++		handler.removeCallbacks(expire);
++		if (socket == null)
++			return;
++		long now = SystemClock.elapsedRealtime();
++		boolean changed = false;
++		for (Iterator<List<Record>> i = known.values().iterator(); i.hasNext();) {
++			List<Record> records = i.next();
++			changed |= records.removeIf(record -> record.expires <= now);
++			if (records.isEmpty())
++				i.remove();
++		}
++		if (changed)
++			tell();
++		handler.postDelayed(expire, 30000);
++	}
++
++	private void tell() {
++		for (Watcher watcher : new ArrayList<>(watchers))
++			if (watchers.contains(watcher))
++				watcher.changed();
++	}
++
++	/* ---- asking ---- */
++
++	void watch(Watcher watcher) throws IOException {
++		open();
++		if (watchers.isEmpty() && offers.isEmpty())
++			handler.postDelayed(expire, 30000);
++		watchers.add(watcher);
++	}
++
++	void unwatch(Watcher watcher) {
++		watchers.remove(watcher);
++		closeIfUnused();
++	}
++
++	/** the known records of a name */
++	List<Record> records(Name name, int type) {
++		List<Record> found = new ArrayList<>();
++		long now = SystemClock.elapsedRealtime();
++		for (Record record : known.getOrDefault(name, Collections.emptyList()))
++			if (record.type == type && record.expires > now)
++				found.add(record);
++		return found;
++	}
++
++	void ask(Name name, int... types) {
++		if (socket == null)
++			return;
++		// what is known is told, so that only the others answer (RFC 6762, 7.1)
++		List<Record> have = types.length == 1 && types[0] == PTR ? records(name, PTR) : Collections.emptyList();
++		have = have.subList(0, Math.min(have.size(), 20));
++		Writer out = new Writer();
++		out.header(0, 0, types.length, have.size());
++		for (int type : types) {
++			out.name(name);
++			out.u16(type);
++			out.u16(CLASS_IN);
++		}
++		long now = SystemClock.elapsedRealtime();
++		for (Record record : have) {
++			Record told = new Record(record.name, PTR, (int)((record.expires - now) / 1000));
++			told.target = record.target;
++			out.record(told, false);
++		}
++		byte[] message = out.out.toByteArray();
++		for (NetworkInterface each : interfaces)
++			send(message, each, group);
++	}
++
++	/* ---- offering ---- */
++
++	interface Offered {
++		void offered(String name);
++		void failed();
++	}
++
++	/** RFC 6762, 8: asks three times whether the name is taken, then tells the network */
++	void offer(Offer offer, Offered listener) {
++		try {
++			open();
++		} catch (IOException e) {
++			Log.w(TAG, "no multicast DNS", e);
++			listener.failed();
++			return;
++		}
++		offers.add(offer);
++		probe(offer, 0, 1, offer.name.labels[0], listener);
++	}
++
++	private void probe(Offer offer, int round, int number, String wanted, Offered listener) {
++		if (!offers.contains(offer))
++			return;
++		boolean taken = !records(offer.name, SRV).isEmpty();
++		for (Offer other : offers)
++			taken |= other != offer && other.name.equals(offer.name);
++		if (taken) {
++			offer.name = offer.type.under(wanted + " (" + ++number + ")");
++			round = 0;
++		}
++		if (round == 3) {
++			offer.announced = true;
++			listener.offered(offer.name.labels[0]);
++			announce(offer, false);
++			handler.postDelayed(() -> announce(offer, false), 1000);
++			return;
++		}
++		ask(offer.name, ANY);
++		final int next = round + 1, same = number;
++		handler.postDelayed(() -> probe(offer, next, same, wanted, listener), 250);
++	}
++
++	void withdraw(Offer offer) {
++		if (offer.announced)
++			announce(offer, true);
++		offers.remove(offer);
++		closeIfUnused();
++	}
++
++	private void announce(Offer offer, boolean gone) {
++		if (socket == null || !offers.contains(offer))
++			return;
++		for (NetworkInterface each : interfaces) {
++			List<Record> records = recordsOf(offer, gone);
++			if (!gone)
++				records.addAll(addresses(each));
++			send(response(0, Collections.emptyList(), records, false), each, group);
++		}
++	}
++
++	private List<Record> recordsOf(Offer offer, boolean gone) {
++		List<Record> records = new ArrayList<>();
++		for (String subtype : offer.subtypes)
++			records.add(pointer(offer.type.under("_sub").under(subtype), offer.name, gone));
++		records.add(pointer(offer.type, offer.name, gone));
++		if (!gone)
++			records.add(pointer(Name.parse("_services._dns-sd._udp", "local"), offer.type, false));
++		Record service = new Record(offer.name, SRV, gone ? 0 : TTL_HOST);
++		service.port = offer.port;
++		service.target = host;
++		records.add(service);
++		Record txt = new Record(offer.name, TXT, gone ? 0 : TTL_OTHER);
++		txt.data = offer.txt;
++		records.add(txt);
++		return records;
++	}
++
++	private static Record pointer(Name name, Name target, boolean gone) {
++		Record record = new Record(name, PTR, gone ? 0 : TTL_OTHER);
++		record.target = target;
++		return record;
++	}
++
++	private List<Record> addresses(NetworkInterface each) {
++		List<Record> records = new ArrayList<>();
++		for (InetAddress address : Collections.list(each.getInetAddresses())) {
++			Record record = new Record(host, address instanceof Inet4Address ? A : AAAA, TTL_HOST);
++			record.data = address.getAddress();
++			records.add(record);
++		}
++		return records;
++	}
++
++	private static byte[] response(int id, List<Question> questions, List<Record> records, boolean legacy) {
++		Writer out = new Writer();
++		out.header(id, 0x8400, questions.size(), records.size());
++		for (Question question : questions) {
++			out.name(question.name);
++			out.u16(question.type);
++			out.u16(CLASS_IN);
++		}
++		for (Record record : records)
++			out.record(record, legacy);
++		return out.out.toByteArray();
++	}
++
++	private void answer(int id, List<Question> questions, InetSocketAddress from) {
++		boolean legacy = from.getPort() != PORT; // a simple resolver, which wants the answer for itself (RFC 6762, 6.7)
++		if (offers.isEmpty())
++			return;
++		NetworkInterface only = legacy ? interfaceTo(from.getAddress()) : null;
++		for (NetworkInterface each : interfaces) {
++			if (legacy && each != (only != null ? only : interfaces.get(0)))
++				continue;
++			List<Record> answers = new ArrayList<>(), more = new ArrayList<>();
++			for (Offer offer : offers) {
++				if (!offer.announced)
++					continue;
++				boolean used = false;
++				for (Record record : recordsOf(offer, false)) {
++					boolean wanted = false;
++					for (Question question : questions)
++						wanted |= question.name.equals(record.name) && (question.type == record.type || question.type == ANY);
++					(wanted ? answers : more).add(record);
++					used |= wanted;
++				}
++				if (!used)
++					more.clear();
++			}
++			List<Record> addresses = addresses(each);
++			for (Question question : questions)
++				if (question.name.equals(host))
++					for (Record record : addresses)
++						if ((question.type == record.type || question.type == ANY) && !answers.contains(record))
++							answers.add(record);
++			if (answers.isEmpty())
++				return;
++			for (Record record : more)
++				if (record.type != PTR)
++					answers.add(record);
++			for (Record record : addresses)
++				if (!answers.contains(record))
++					answers.add(record);
++			send(response(legacy ? id : 0, legacy ? questions : Collections.emptyList(), answers, legacy), each, legacy ? from : group);
++		}
++	}
++
++	private NetworkInterface interfaceTo(InetAddress address) {
++		for (NetworkInterface each : interfaces) {
++			for (java.net.InterfaceAddress own : each.getInterfaceAddresses()) {
++				byte[] a = own.getAddress().getAddress(), b = address.getAddress();
++				if (a.length != b.length)
++					continue;
++				boolean same = true;
++				for (int bit = 0; bit < own.getNetworkPrefixLength(); bit++)
++					same &= ((a[bit / 8] ^ b[bit / 8]) & 0x80 >> bit % 8) == 0;
++				if (same)
++					return each;
++			}
++		}
++		return null;
++	}
++
++	/** the addresses of a host, IPv4 first; a link-local IPv6 address needs its interface */
++	List<InetAddress> addressesOf(Name host) {
++		List<InetAddress> found = new ArrayList<>();
++		try {
++			for (Record record : records(host, A))
++				found.add(InetAddress.getByAddress(record.data));
++			for (Record record : records(host, AAAA)) {
++				InetAddress address = InetAddress.getByAddress(record.data);
++				if (!address.isLinkLocalAddress())
++					found.add(address);
++				else if (!interfaces.isEmpty())
++					found.add(Inet6Address.getByAddress(null, record.data, interfaces.get(0)));
++			}
++		} catch (IOException e) {
++			Log.w(TAG, "address of " + host, e);
++		}
++		return found;
++	}
++}
+diff --git a/src/api-impl/android/net/nsd/NsdManager.java b/src/api-impl/android/net/nsd/NsdManager.java
+index 7545f5f..b15e268 100644
+--- a/src/api-impl/android/net/nsd/NsdManager.java
++++ b/src/api-impl/android/net/nsd/NsdManager.java
+@@ -22,13 +22,21 @@ import android.net.NetworkRequest;
+ import android.os.Handler;
+ import android.os.Looper;
+ import android.text.TextUtils;
++import android.util.Log;
++import java.io.IOException;
++import java.net.InetAddress;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
+ import java.util.Objects;
++import java.util.Set;
+ import java.util.concurrent.Executor;
+ 
+ /**
+- * The public API of AOSP 14 NsdManager (packages/modules/Connectivity). ATL has no mDNS service yet:
+- * every request is answered through its listener with FAILURE_INTERNAL_ERROR, as on a device whose
+- * mdnsd is not available.
++ * The public API of AOSP 14 NsdManager (packages/modules/Connectivity), on ATL's own {@link MulticastDns}.
+  */
+ public final class NsdManager {
+ 	public static final String ACTION_NSD_STATE_CHANGED = "android.net.nsd.STATE_CHANGED";
+@@ -101,28 +109,187 @@ public final class NsdManager {
+ 		registerService(serviceInfo, protocolType, DIRECT, listener);
+ 	}
+ 
++	/* the requests by their listeners (NsdManager.mListenerMap): one per listener */
++	private static final Map<Object, Request> requests = new HashMap<>();
++
++	private abstract class Request implements MulticastDns.Watcher {
++		final MulticastDns dns = MulticastDns.get();
++		final Object listener;
++		final Executor executor;
++		private boolean over;
++		private int asked;
++		private final Runnable askAgain = this::askAgain;
++
++		Request(Object listener, Executor executor) {
++			this.listener = Objects.requireNonNull(listener, "listener cannot be null");
++			this.executor = Objects.requireNonNull(executor, "Executor cannot be null");
++			synchronized (requests) {
++				if (requests.containsKey(listener))
++					throw new IllegalArgumentException("listener already in use");
++				requests.put(listener, this);
++			}
++		}
++
++		final void later(Runnable r) {
++			dns.handler.post(() -> {
++				if (!over)
++					r.run();
++			});
++		}
++
++		/* on the thread of MulticastDns: false if there is no network for it */
++		final boolean watch() {
++			try {
++				dns.watch(this);
++				askAgain();
++				return true;
++			} catch (IOException e) {
++				Log.w("NsdManager", "no multicast DNS", e);
++				return false;
++			}
++		}
++
++		/* RFC 6762, 5.2: with growing pauses */
++		private void askAgain() {
++			if (over)
++				return;
++			ask();
++			changed();
++			if (!over)
++				dns.handler.postDelayed(askAgain, Math.min(1000L << 2 * asked++, 600000));
++		}
++
++		void ask() {}
++
++		@Override
++		public void changed() {}
++
++		final void end() {
++			over = true;
++			dns.handler.removeCallbacks(askAgain);
++			dns.unwatch(this);
++			synchronized (requests) {
++				requests.remove(listener);
++			}
++		}
++	}
++
++	private static <T extends Request> T request(Object listener, Class<T> type) {
++		Objects.requireNonNull(listener, "listener cannot be null");
++		synchronized (requests) {
++			Request request = requests.get(listener);
++			if (!type.isInstance(request))
++				throw new IllegalArgumentException("listener not registered");
++			return type.cast(request);
++		}
++	}
++
++	/* "_http._tcp", "_http._tcp.", "._http._tcp" or "_http._tcp,_sub1,_sub2" */
++	private static MulticastDns.Name typeName(String serviceType) {
++		return MulticastDns.Name.parse(serviceType.split(",")[0], "local");
++	}
++
++	private final class Registration extends Request {
++		final NsdServiceInfo info;
++		MulticastDns.Offer offer;
++
++		Registration(NsdServiceInfo serviceInfo, Executor executor, RegistrationListener listener) {
++			super(listener, executor);
++			info = new NsdServiceInfo(serviceInfo);
++			later(() -> {
++				Set<String> subtypes = new HashSet<>(info.getSubtypes());
++				String[] type = info.getServiceType().split(",");
++				subtypes.addAll(Arrays.asList(type).subList(1, type.length));
++				offer = new MulticastDns.Offer(typeName(type[0]), subtypes, info.getServiceName(), info.getPort(), info.getTxtRecord());
++				dns.offer(offer, new MulticastDns.Offered() {
++					@Override
++					public void offered(String name) {
++						NsdServiceInfo registered = new NsdServiceInfo();
++						registered.setServiceName(name);
++						answer(executor, () -> listener.onServiceRegistered(registered));
++					}
++
++					@Override
++					public void failed() {
++						end();
++						answer(executor, () -> listener.onRegistrationFailed(info, FAILURE_INTERNAL_ERROR));
++					}
++				});
++			});
++		}
++	}
++
+ 	public void registerService(final NsdServiceInfo serviceInfo, int protocolType, Executor executor, final RegistrationListener listener) {
+ 		Objects.requireNonNull(serviceInfo, "NsdServiceInfo cannot be null");
+ 		Objects.requireNonNull(listener, "listener cannot be null");
+ 		checkProtocol(protocolType);
+-		answer(executor, new Runnable() {
+-			@Override
+-			public void run() {
+-				listener.onRegistrationFailed(serviceInfo, FAILURE_INTERNAL_ERROR);
+-			}
+-		});
++		/* AOSP checkServiceInfo() */
++		if (TextUtils.isEmpty(serviceInfo.getServiceName()) || TextUtils.isEmpty(serviceInfo.getServiceType()))
++			throw new IllegalArgumentException("Service name or service type cannot be empty");
++		if (serviceInfo.getPort() < 0 || serviceInfo.getPort() == 0 && TextUtils.isEmpty(serviceInfo.getHostname()))
++			throw new IllegalArgumentException("Invalid port");
++		new Registration(serviceInfo, executor, listener);
+ 	}
+ 
+-	/* nothing was registered: like AOSP for an unknown listener */
+-	/* AOSP NsdManager.registerService(AdvertisingRequest, Executor, RegistrationListener): the same checks, then the
+-	 * request goes to the service, which ATL does not have */
++	/* AOSP NsdManager.registerService(AdvertisingRequest, Executor, RegistrationListener) */
+ 	public void registerService(AdvertisingRequest advertisingRequest, Executor executor, RegistrationListener listener) {
+ 		registerService(advertisingRequest.getServiceInfo(), advertisingRequest.getProtocolType(), executor, listener);
+ 	}
+ 
+ 	public void unregisterService(RegistrationListener listener) {
+-		Objects.requireNonNull(listener, "listener cannot be null");
+-		throw new IllegalArgumentException("listener not registered");
++		Registration registration = request(listener, Registration.class);
++		registration.later(() -> {
++			registration.end();
++			if (registration.offer != null)
++				registration.dns.withdraw(registration.offer);
++			answer(registration.executor, () -> listener.onServiceUnregistered(registration.info));
++		});
++	}
++
++	private final class Discovery extends Request {
++		final String serviceType;
++		private final MulticastDns.Name name;
++		private final Set<MulticastDns.Name> found = new HashSet<>();
++
++		Discovery(String serviceType, Executor executor, DiscoveryListener listener) {
++			super(listener, executor);
++			this.serviceType = serviceType;
++			String[] type = serviceType.split(",");
++			name = type.length < 2 ? typeName(serviceType) : typeName(type[0]).under("_sub").under(type[1]);
++			later(() -> {
++				answer(executor, () -> listener.onDiscoveryStarted(serviceType));
++				// without a network Android finds nothing, but does not fail
++				watch();
++			});
++		}
++
++		@Override
++		void ask() {
++			dns.ask(name, MulticastDns.PTR);
++		}
++
++		@Override
++		public void changed() {
++			Set<MulticastDns.Name> now = new HashSet<>();
++			for (MulticastDns.Record record : dns.records(name, MulticastDns.PTR))
++				if (record.target.labels.length > 2)
++					now.add(record.target);
++			DiscoveryListener listener = (DiscoveryListener)this.listener;
++			for (MulticastDns.Name each : new ArrayList<>(found)) {
++				if (!now.contains(each)) {
++					found.remove(each);
++					answer(executor, () -> listener.onServiceLost(service(each)));
++				}
++			}
++			for (MulticastDns.Name each : now)
++				if (found.add(each))
++					answer(executor, () -> listener.onServiceFound(service(each)));
++		}
++
++		/* NsdService.buildNsdServiceInfoFromMdnsEvent(): discovered types end with a dot */
++		private NsdServiceInfo service(MulticastDns.Name each) {
++			return new NsdServiceInfo(each.labels[0], String.join(".", Arrays.copyOfRange(each.labels, 1, each.labels.length - 1)) + ".");
++		}
+ 	}
+ 
+ 	public void discoverServices(String serviceType, int protocolType, DiscoveryListener listener) {
+@@ -131,13 +298,10 @@ public final class NsdManager {
+ 
+ 	public void discoverServices(final String serviceType, int protocolType, Network network, Executor executor, final DiscoveryListener listener) {
+ 		Objects.requireNonNull(listener, "listener cannot be null");
++		if (TextUtils.isEmpty(serviceType))
++			throw new IllegalArgumentException("Service type cannot be empty");
+ 		checkProtocol(protocolType);
+-		answer(executor, new Runnable() {
+-			@Override
+-			public void run() {
+-				listener.onStartDiscoveryFailed(serviceType, FAILURE_INTERNAL_ERROR);
+-			}
+-		});
++		new Discovery(serviceType, executor, listener);
+ 	}
+ 
+ 	/* AOSP NsdManager.discoverServices(DiscoveryRequest, Executor, DiscoveryListener) */
+@@ -146,53 +310,164 @@ public final class NsdManager {
+ 		discoverServices(discoveryRequest.getServiceType(), discoveryRequest.getProtocolType(), discoveryRequest.getNetwork(), executor, listener);
+ 	}
+ 
+-	/* AOSP NsdManager.discoverServices(String, int, NetworkRequest, Executor, DiscoveryListener): an empty service type
+-	 * and a null NetworkRequest are refused; the discovery itself needs the service ATL does not have */
++	/* AOSP NsdManager.discoverServices(String, int, NetworkRequest, Executor, DiscoveryListener) */
+ 	public void discoverServices(String serviceType, int protocolType, NetworkRequest networkRequest, Executor executor, DiscoveryListener listener) {
+-		if (TextUtils.isEmpty(serviceType)) {
+-			throw new IllegalArgumentException("Service type cannot be empty");
+-		}
+ 		Objects.requireNonNull(networkRequest, "NetworkRequest cannot be null");
+ 		discoverServices(serviceType, protocolType, (Network)null, executor, listener);
+ 	}
+ 
+ 	public void stopServiceDiscovery(DiscoveryListener listener) {
+-		Objects.requireNonNull(listener, "listener cannot be null");
+-		throw new IllegalArgumentException("listener not registered");
++		Discovery discovery = request(listener, Discovery.class);
++		discovery.later(() -> {
++			discovery.end();
++			answer(discovery.executor, () -> listener.onDiscoveryStopped(discovery.serviceType));
++		});
++	}
++
++	/* the address, port and TXT record of one service */
++	private abstract class Lookup extends Request {
++		final NsdServiceInfo wanted;
++		final MulticastDns.Name name;
++
++		Lookup(NsdServiceInfo serviceInfo, Executor executor, Object listener) {
++			super(listener, executor);
++			wanted = new NsdServiceInfo(serviceInfo);
++			name = typeName(wanted.getServiceType()).under(wanted.getServiceName());
++		}
++
++		@Override
++		void ask() {
++			dns.ask(name, MulticastDns.SRV, MulticastDns.TXT);
++			for (MulticastDns.Record service : dns.records(name, MulticastDns.SRV))
++				dns.ask(service.target, MulticastDns.A, MulticastDns.AAAA);
++		}
++
++		private MulticastDns.Name askedFor;
++
++		/* null if something is missing; the TXT record may be */
++		final NsdServiceInfo result(boolean withoutText) {
++			List<MulticastDns.Record> services = dns.records(name, MulticastDns.SRV);
++			if (services.isEmpty())
++				return null;
++			MulticastDns.Record service = services.get(services.size() - 1);
++			List<InetAddress> addresses = dns.addressesOf(service.target);
++			if (addresses.isEmpty()) {
++				if (!service.target.equals(askedFor)) {
++					askedFor = service.target;
++					dns.ask(service.target, MulticastDns.A, MulticastDns.AAAA);
++				}
++				return null;
++			}
++			List<MulticastDns.Record> texts = dns.records(name, MulticastDns.TXT);
++			if (texts.isEmpty() && !withoutText)
++				return null;
++			NsdServiceInfo result = new NsdServiceInfo();
++			result.setServiceName(name.labels[0]);
++			// buildNsdServiceInfoFromMdnsEvent(): resolved types begin with a dot
++			result.setServiceType("." + String.join(".", Arrays.copyOfRange(name.labels, 1, name.labels.length - 1)));
++			result.setPort(service.port);
++			result.setHostAddresses(addresses);
++			result.setHostname(service.target.labels[0]);
++			if (!texts.isEmpty())
++				result.setTxtRecords(texts.get(texts.size() - 1).data);
++			return result;
++		}
++	}
++
++	private final class Resolution extends Lookup {
++		Resolution(NsdServiceInfo serviceInfo, Executor executor, ResolveListener listener) {
++			super(serviceInfo, executor, listener);
++			later(() -> {
++				if (!watch())
++					give(null);
++				dns.handler.postDelayed(() -> finish(true, false), 2000);
++				dns.handler.postDelayed(() -> finish(true, true), 10000);
++			});
++		}
++
++		private boolean done;
++
++		@Override
++		public void changed() {
++			finish(false, false);
++		}
++
++		private void finish(boolean withoutText, boolean giveUp) {
++			NsdServiceInfo result = done ? null : result(withoutText);
++			if (!done && (result != null || giveUp))
++				give(result);
++		}
++
++		private void give(NsdServiceInfo result) {
++			done = true;
++			ResolveListener listener = (ResolveListener)this.listener;
++			later(() -> {
++				end();
++				answer(executor, () -> {
++					if (result != null)
++						listener.onServiceResolved(result);
++					else
++						listener.onResolveFailed(wanted, FAILURE_INTERNAL_ERROR);
++				});
++			});
++		}
+ 	}
+ 
+ 	public void resolveService(NsdServiceInfo serviceInfo, ResolveListener listener) {
+ 		resolveService(serviceInfo, DIRECT, listener);
+ 	}
+ 
+-	public void resolveService(final NsdServiceInfo serviceInfo, Executor executor, final ResolveListener listener) {
++	private static void checkLookup(NsdServiceInfo serviceInfo) {
+ 		Objects.requireNonNull(serviceInfo, "NsdServiceInfo cannot be null");
+-		Objects.requireNonNull(listener, "listener cannot be null");
+-		answer(executor, new Runnable() {
+-			@Override
+-			public void run() {
+-				listener.onResolveFailed(serviceInfo, FAILURE_INTERNAL_ERROR);
+-			}
+-		});
++		if (TextUtils.isEmpty(serviceInfo.getServiceName()) || TextUtils.isEmpty(serviceInfo.getServiceType()))
++			throw new IllegalArgumentException("Service name or service type cannot be empty");
++	}
++
++	public void resolveService(final NsdServiceInfo serviceInfo, Executor executor, final ResolveListener listener) {
++		checkLookup(serviceInfo);
++		new Resolution(serviceInfo, executor, listener);
+ 	}
+ 
+ 	public void stopServiceResolution(ResolveListener listener) {
+-		Objects.requireNonNull(listener, "listener cannot be null");
+-		throw new IllegalArgumentException("listener not registered");
++		Resolution resolution = request(listener, Resolution.class);
++		resolution.later(() -> {
++			resolution.end();
++			answer(resolution.executor, () -> listener.onResolutionStopped(resolution.wanted));
++		});
+ 	}
+ 
+-	public void registerServiceInfoCallback(NsdServiceInfo serviceInfo, Executor executor, final ServiceInfoCallback listener) {
+-		Objects.requireNonNull(listener, "listener cannot be null");
+-		answer(executor, new Runnable() {
+-			@Override
+-			public void run() {
+-				listener.onServiceInfoCallbackRegistrationFailed(FAILURE_INTERNAL_ERROR);
++	private final class Following extends Lookup {
++		private NsdServiceInfo last;
++
++		Following(NsdServiceInfo serviceInfo, Executor executor, ServiceInfoCallback listener) {
++			super(serviceInfo, executor, listener);
++			later(this::watch);
++		}
++
++		@Override
++		public void changed() {
++			ServiceInfoCallback listener = (ServiceInfoCallback)this.listener;
++			NsdServiceInfo now = result(false);
++			if (now != null && (last == null || !now.toString().equals(last.toString()))) {
++				last = now;
++				answer(executor, () -> listener.onServiceUpdated(now));
++			} else if (last != null && dns.records(name, MulticastDns.SRV).isEmpty()) {
++				last = null;
++				answer(executor, () -> listener.onServiceLost());
+ 			}
+-		});
++		}
++	}
++
++	public void registerServiceInfoCallback(NsdServiceInfo serviceInfo, Executor executor, final ServiceInfoCallback listener) {
++		checkLookup(serviceInfo);
++		new Following(serviceInfo, executor, listener);
+ 	}
+ 
+ 	public void unregisterServiceInfoCallback(ServiceInfoCallback listener) {
+-		Objects.requireNonNull(listener, "listener cannot be null");
+-		throw new IllegalArgumentException("listener not registered");
++		Following following = request(listener, Following.class);
++		following.later(() -> {
++			following.end();
++			answer(following.executor, () -> listener.onServiceInfoCallbackUnregistered());
++		});
+ 	}
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index fcf9b32..09c177a 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -342,6 +342,7 @@ srcs = [
+ 	'android/app/ActivityGroup.java',
+ 	'android/app/ActivityManager.java',
+ 	'android/app/ActivityOptions.java',
++	'android/app/ATLAppSettings.java',
+ 	'android/app/ActivityThread.java',
+ 	'android/app/AlarmManager.java',
+ 	'android/app/AlertDialog.java',
+@@ -1418,6 +1419,7 @@ srcs = [
+ 	'android/net/http/X509TrustManagerExtensions.java',
+ 	'android/net/nsd/AdvertisingRequest.java',
+ 	'android/net/nsd/DiscoveryRequest.java',
++	'android/net/nsd/MulticastDns.java',
+ 	'android/net/nsd/NsdManager.java',
+ 	'android/net/nsd/NsdServiceInfo.java',
+ 	'android/net/rtp/AudioCodec.java',

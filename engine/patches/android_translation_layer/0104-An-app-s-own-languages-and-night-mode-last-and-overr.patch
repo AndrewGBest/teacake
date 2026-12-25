@@ -1,0 +1,371 @@
+From 8dc36ffeca32a644ebd3eb8db8b548877fb4cb1a Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 17:52:43 +0000
+Subject: [PATCH] An app's own languages and night mode last, and override
+ configurations count
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Activity.c   |   5 +
+ .../generated_headers/android_app_Activity.h  |   8 ++
+ src/api-impl/android/app/ATLAppSettings.java  | 122 ++++++++++++++++++
+ src/api-impl/android/app/Activity.java        |   5 +-
+ src/api-impl/android/app/ActivityThread.java  |   2 +-
+ src/api-impl/android/app/LocaleManager.java   |  25 +++-
+ src/api-impl/android/app/UiModeManager.java   |  11 +-
+ src/api-impl/android/content/Context.java     |   3 +
+ .../android/content/res/Configuration.java    |  12 +-
+ .../android/content/res/Resources.java        |   1 +
+ 10 files changed, 176 insertions(+), 18 deletions(-)
+ create mode 100644 src/api-impl/android/app/ATLAppSettings.java
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index 01dfc17..bf63478 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -1139,6 +1139,11 @@ void activity_ensure_configuration(void)
+ 	}
+ }
+ 
++JNIEXPORT void JNICALL Java_android_app_Activity_nativeEnsureConfiguration(JNIEnv *env, jclass class)
++{
++	activity_ensure_configuration();
++}
++
+ /* What Back does once the activity let it go back (Activity.onKeyUp()): the callbacks of the
+  * OnBackInvokedDispatcher first, then onBackPressed() (on the root activity Activity's own moves the task
+  * to the back, as on Android 12+) */
+diff --git a/src/api-impl-jni/generated_headers/android_app_Activity.h b/src/api-impl-jni/generated_headers/android_app_Activity.h
+index 04d5343..d2af0a9 100644
+--- a/src/api-impl-jni/generated_headers/android_app_Activity.h
++++ b/src/api-impl-jni/generated_headers/android_app_Activity.h
+@@ -237,6 +237,14 @@ JNIEXPORT void JNICALL Java_android_app_Activity_nativeMoveTaskToBack
+ JNIEXPORT void JNICALL Java_android_app_Activity_nativeBackInvoked
+   (JNIEnv *, jobject);
+ 
++/*
++ * Class:     android_app_Activity
++ * Method:    nativeEnsureConfiguration
++ * Signature: ()V
++ */
++JNIEXPORT void JNICALL Java_android_app_Activity_nativeEnsureConfiguration
++  (JNIEnv *, jclass);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/api-impl/android/app/ATLAppSettings.java b/src/api-impl/android/app/ATLAppSettings.java
+new file mode 100644
+index 0000000..853521c
+--- /dev/null
++++ b/src/api-impl/android/app/ATLAppSettings.java
+@@ -0,0 +1,122 @@
++package android.app;
++
++import android.content.Context;
++import android.content.res.Configuration;
++import android.os.Handler;
++import android.os.LocaleList;
++import android.os.Looper;
++import android.util.Log;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.util.Locale;
++import java.util.Properties;
++
++/**
++ * What an app sets for itself in the system's settings and what lasts until it sets something else: its languages
++ * (LocaleManager.setApplicationLocales()) and its night mode (UiModeManager.setApplicationNightMode()). Android's
++ * services keep them per package, ATL in a file of the app's data folder. Both change the global configuration, as
++ * the app is alone in it.
++ * @hide
++ */
++public final class ATLAppSettings {
++	private static final String LOCALES = "locales", NIGHT_MODE = "night-mode";
++
++	private static final Properties settings = new Properties();
++	private static File file;
++	private static int desktopNight; // the night bits of the desktop's appearance
++
++	private ATLAppSettings() {}
++
++	/** once, before the app's code: the global configuration as the app left it */
++	public static void load(File dataDir) {
++		file = new File(dataDir, "atl_app_settings");
++		desktopNight = Context.sys_config.uiMode & Configuration.UI_MODE_NIGHT_MASK;
++		if (!file.exists())
++			return;
++		try (FileInputStream in = new FileInputStream(file)) {
++			settings.load(in);
++		} catch (IOException | IllegalArgumentException e) {
++			Log.w("ATLAppSettings", "cannot read " + file, e);
++		}
++		Configuration config = new Configuration(Context.sys_config);
++		config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK) | night();
++		LocaleList locales = locales();
++		if (!locales.isEmpty()) {
++			LocaleManager.restore(locales);
++			Locale.setDefault(locales.get(0));
++			config.setLocale(locales.get(0));
++		}
++		ActivityThread.handleConfigurationChanged(config);
++	}
++
++	private static synchronized void set(String key, String value) {
++		if (value == null)
++			settings.remove(key);
++		else
++			settings.setProperty(key, value);
++		File next = new File(file.getPath() + ".new");
++		try (FileOutputStream out = new FileOutputStream(next)) {
++			settings.store(out, null);
++		} catch (IOException e) {
++			Log.w("ATLAppSettings", "cannot write " + file, e);
++			return;
++		}
++		next.renameTo(file);
++	}
++
++	private static synchronized LocaleList locales() {
++		return LocaleList.forLanguageTags(settings.getProperty(LOCALES, ""));
++	}
++
++	static void setLocales(LocaleList locales) {
++		set(LOCALES, locales.isEmpty() ? null : locales.toLanguageTags());
++	}
++
++	/** the night bits for the configuration: the app's own choice, else the desktop's */
++	private static synchronized int night() {
++		switch (settings.getProperty(NIGHT_MODE, "")) {
++			case "yes":
++				return Configuration.UI_MODE_NIGHT_YES;
++			case "no":
++				return Configuration.UI_MODE_NIGHT_NO;
++			default:
++				return desktopNight;
++		}
++	}
++
++	/** the desktop's night bits */
++	static int desktopNight() {
++		return desktopNight;
++	}
++
++	/** the desktop's night bits changed: returns the ones for the app */
++	static int setDesktopNight(int bits) {
++		desktopNight = bits;
++		return night();
++	}
++
++	/* UiModeManagerService.setApplicationNightMode(): MODE_NIGHT_AUTO and the custom times follow the system */
++	static void setNightMode(int mode) {
++		String value = mode == UiModeManager.MODE_NIGHT_YES ? "yes" : mode == UiModeManager.MODE_NIGHT_NO ? "no" : null;
++		synchronized (ATLAppSettings.class) {
++			if (java.util.Objects.equals(value, settings.getProperty(NIGHT_MODE)))
++				return;
++			set(NIGHT_MODE, value);
++		}
++		changeConfiguration(() -> {
++			Configuration config = new Configuration(Context.sys_config);
++			config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK) | night();
++			return config;
++		});
++	}
++
++	/* the change comes from the system on Android: after the call returned, on the main thread */
++	static void changeConfiguration(java.util.function.Supplier<Configuration> config) {
++		new Handler(Looper.getMainLooper()).post(() -> {
++			ActivityThread.handleConfigurationChanged(config.get());
++			Activity.nativeEnsureConfiguration();
++		});
++	}
++}
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 6aa4b1e..272e784 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -1508,6 +1508,9 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	/* Activity.mCurrentConfig: the configuration the activity was created with or last told about */
+ 	private Configuration mCurrentConfig;
+ 
++	/* for the shown activity */
++	static native void nativeEnsureConfiguration();
++
+ 	/* ActivityRecord.ensureActivityConfiguration() with shouldRelaunchLocked(), after a change of the global
+ 	 * configuration (ActivityThread.handleConfigurationChanged()): for the shown activity right away, for
+ 	 * the others when they come back. The activity is relaunched if its configChanges do not handle the
+@@ -3623,8 +3626,6 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		this.title = title;
+ 	}
+ 
+-	public void applyOverrideConfiguration(Configuration overrideConfiguration) {}
+-
+ 	public ComponentName getCallingActivity() {
+ 		return resultActivity == null ? null : resultActivity.getComponentName();
+ 	}
+diff --git a/src/api-impl/android/app/ActivityThread.java b/src/api-impl/android/app/ActivityThread.java
+index cd9e85c..c0c9995 100644
+--- a/src/api-impl/android/app/ActivityThread.java
++++ b/src/api-impl/android/app/ActivityThread.java
+@@ -43,7 +43,7 @@ public class ActivityThread {
+ 	static void setNightMode(int uiModeNight, float contrast) {
+ 		UiModeManager.notifyContrastChanged(contrast);
+ 		Configuration config = new Configuration(Context.sys_config);
+-		config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK) | uiModeNight;
++		config.uiMode = (config.uiMode & ~Configuration.UI_MODE_NIGHT_MASK) | ATLAppSettings.setDesktopNight(uiModeNight);
+ 		handleConfigurationChanged(config);
+ 	}
+ 
+diff --git a/src/api-impl/android/app/LocaleManager.java b/src/api-impl/android/app/LocaleManager.java
+index 53655f1..d015414 100644
+--- a/src/api-impl/android/app/LocaleManager.java
++++ b/src/api-impl/android/app/LocaleManager.java
+@@ -28,8 +28,8 @@ import java.util.Objects;
+  * control granular locale settings (such as per-app locales).
+  *
+  * ATL: AOSP keeps the locales per package in the system's locale service and the system applies them as
+- * a configuration change of the app. ATL runs one app: its application locales are held in the process (they
+- * are not kept for the next start of the app) and applied the way ATL applies a change of the dark mode: the
++ * a configuration change of the app. ATL runs one app: its application locales are kept in a file of its data
++ * folder (ATLAppSettings) and applied the way ATL applies a change of the dark mode: the
+  * default Locale and the configuration change, with ActivityThread.handleConfigurationChanged(). The override
+  * LocaleConfig is kept in the process as well.
+  */
+@@ -65,7 +65,7 @@ public class LocaleManager {
+ 		if (!appPackageName.equals(mContext.getPackageName())) {
+ 			return;
+ 		}
+-		Locale target;
++		final Locale target;
+ 		synchronized (LocaleManager.class) {
+ 			if (locales.equals(sApplicationLocales)) {
+ 				return;
+@@ -73,10 +73,21 @@ public class LocaleManager {
+ 			sApplicationLocales = locales;
+ 			target = locales.isEmpty() ? sSystemLocales.get(0) : locales.get(0);
+ 		}
+-		Locale.setDefault(target);
+-		Configuration config = new Configuration(Context.sys_config);
+-		config.setLocale(target);
+-		ActivityThread.handleConfigurationChanged(config);
++		ATLAppSettings.setLocales(locales);
++		ATLAppSettings.changeConfiguration(() -> {
++			Locale.setDefault(target);
++			Configuration config = new Configuration(Context.sys_config);
++			config.setLocale(target);
++			return config;
++		});
++	}
++
++	/** the app's choice from its last start, before the default locale changes to it */
++	static void restore(LocaleList locales) {
++		synchronized (LocaleManager.class) {
++			sSystemLocales = LocaleList.getDefault();
++			sApplicationLocales = locales;
++		}
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/app/UiModeManager.java b/src/api-impl/android/app/UiModeManager.java
+index 13af72a..444d406 100644
+--- a/src/api-impl/android/app/UiModeManager.java
++++ b/src/api-impl/android/app/UiModeManager.java
+@@ -22,7 +22,7 @@ public class UiModeManager {
+ 	}
+ 
+ 	public int getNightMode() {
+-		return Context.sys_config.uiMode & Configuration.UI_MODE_NIGHT_MASK;
++		return ATLAppSettings.desktopNight() == Configuration.UI_MODE_NIGHT_YES ? MODE_NIGHT_YES : MODE_NIGHT_NO;
+ 	}
+ 
+ 	public static final int MODE_NIGHT_AUTO = 0;
+@@ -44,9 +44,12 @@ public class UiModeManager {
+ 	 * the night mode of the desktop and has nothing to change */
+ 	public void setNightMode(int mode) {}
+ 
+-	/* AOSP stores a night mode for this app only and restarts its activities with it; ATL keeps following
+-	 * the desktop (the app's own theme switch then has no effect, but it does not crash) */
+-	public void setApplicationNightMode(int mode) {}
++	/* AOSP stores a night mode for this app only and restarts its activities with it */
++	public void setApplicationNightMode(int mode) {
++		if (mode < MODE_NIGHT_AUTO || mode > MODE_NIGHT_CUSTOM)
++			throw new IllegalArgumentException("Unknown mode: " + mode);
++		ATLAppSettings.setNightMode(mode);
++	}
+ 
+ 	/* the contrast of the desktop (the contrast setting of the XDG settings portal): 0 for the
+ 	 * default, 1 for high contrast, which on Android is the highest level of the contrast setting */
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 6f85b8d..6e8832e 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -235,6 +235,8 @@ public abstract class Context {
+ 
+ 	static {
+ 		sys_config = new Configuration();
++		sys_config.setToDefaults();
++		sys_config.locale = java.util.Locale.getDefault();
+ 		native_updateConfig(sys_config);
+ 		/* GTK draws the logical pixels at the monitor's scale: resources are chosen for the density
+ 		 * of the device pixels (see Resources.updateConfiguration), the app works at DENSITY_DEVICE */
+@@ -246,6 +248,7 @@ public abstract class Context {
+ 		ApplicationInfo application_info = primary_application.pkg.applicationInfo;
+ 		application_info.dataDir = Environment.getAppInternalDirectory(primary_application.pkg.packageName).getPath();
+ 		application_info.deviceProtectedDataDir = application_info.dataDir + "/user_de";
++		android.app.ATLAppSettings.load(new File(application_info.dataDir));
+ 		application_info.nativeLibraryDir = android.atl.ATLPaths.app_lib_dir.getPath();
+ 		// like ActivityThread.handleBindApplication
+ 		if ((application_info.flags & ApplicationInfo.FLAG_LARGE_HEAP) != 0)
+diff --git a/src/api-impl/android/content/res/Configuration.java b/src/api-impl/android/content/res/Configuration.java
+index f4020b2..8f4cb8c 100644
+--- a/src/api-impl/android/content/res/Configuration.java
++++ b/src/api-impl/android/content/res/Configuration.java
+@@ -835,7 +835,13 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+ 	 * for this object to be valid.  {@more}
+ 	 */
+ 	public Configuration() {
++		unset();
++	}
++
++	/** @hide nothing is set, which updateFrom() leaves as it is: what an override consists of */
++	public void unset() {
+ 		setToDefaults();
++		fontScale = 0;
+ 	}
+ 
+ 	/**
+@@ -849,9 +855,7 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+ 		fontScale = o.fontScale;
+ 		mcc = o.mcc;
+ 		mnc = o.mnc;
+-		if (o.locale != null) {
+-			locale = (Locale)o.locale.clone();
+-		}
++		locale = o.locale == null ? null : (Locale)o.locale.clone();
+ 		userSetLocale = o.userSetLocale;
+ 		touchscreen = o.touchscreen;
+ 		keyboard = o.keyboard;
+@@ -1148,7 +1152,7 @@ public final class Configuration implements Parcelable, Comparable<Configuration
+ 	public void setToDefaults() {
+ 		fontScale = 1;
+ 		mcc = mnc = 0;
+-		locale = Locale.getDefault();
++		locale = null;
+ 		userSetLocale = false;
+ 		touchscreen = TOUCHSCREEN_UNDEFINED;
+ 		keyboard = KEYBOARD_UNDEFINED;
+diff --git a/src/api-impl/android/content/res/Resources.java b/src/api-impl/android/content/res/Resources.java
+index 33b04f0..7284359 100644
+--- a/src/api-impl/android/content/res/Resources.java
++++ b/src/api-impl/android/content/res/Resources.java
+@@ -248,6 +248,7 @@ public class Resources {
+ 		mClassLoader = classLoader == null ? ClassLoader.getSystemClassLoader() : classLoader;
+ 		mAssets = assets;
+ 		mMetrics.setToDefaults();
++		mConfiguration.setToDefaults();
+ 		if (compatInfo != null) {
+ 			mCompatibilityInfo = compatInfo;
+ 		}

@@ -72,7 +72,7 @@ an X11 display, as of December 2026:
 
 | | |
 |---|---|
-| 136 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 135 pass on x86-64 and 132 of 133 on ARM. [APPS.md](APPS.md) has the list and why the other one fails |
+| 142 apps in APK Starter with Teacake's fixes | Each is installed, opened and used by a script that taps, types and looks at the screen. 141 pass on x86-64 and 138 of 139 on ARM. [APPS.md](APPS.md) has the list and why the other one fails |
 | Apps with code for 64-bit ARM only, on x86-64 | Work through APK Starter's translator, for example the game osu! |
 | A double-click in Thunar (Xfce), Nautilus (GNOME) and Dolphin (KDE) | Opens the test app |
 | Speed on a machine with 4 processor cores and no graphics card: Fossify Calendar, AntennaPod and Tasks | A new app shows its first picture after 2 to 3 seconds (the published APK Starter 0.9.6: 12 to 15), later starts take 0.8 to 0.9 seconds (1.3 to 1.7). Games with large files of their own take longer |
@@ -113,6 +113,8 @@ Known not to work:
   your desktop also starts that process when you log in (seen in its settings,
   where you can turn it off). Desktops without that service, such as plain
   window managers, start it once you have opened the app again.
+- In APK Starter, apps find printers, players and other devices in your network by
+  themselves. A firewall that blocks multicast DNS (UDP port 5353) hides them.
 - Teacake does not check apps for bad intentions. The next section says what
   they can and cannot reach.
 

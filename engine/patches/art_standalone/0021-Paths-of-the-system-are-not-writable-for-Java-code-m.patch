@@ -1,0 +1,103 @@
+From 175655d21ec55431b42529dcc3e3466c382d273e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 17:52:44 +0000
+Subject: [PATCH] Paths of the system are not writable for Java code; multicast
+ options without IPv6
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../src/main/java/libcore/io/IoBridge.java    | 22 ++++++++++++++-----
+ .../ojluni/src/main/java/java/io/File.java    | 14 ++++++++++++
+ 2 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/libcore/luni/src/main/java/libcore/io/IoBridge.java b/libcore/luni/src/main/java/libcore/io/IoBridge.java
+index 3b0513d4..b28c2bc5 100644
+--- a/libcore/luni/src/main/java/libcore/io/IoBridge.java
++++ b/libcore/luni/src/main/java/libcore/io/IoBridge.java
+@@ -367,6 +367,16 @@ public final class IoBridge {
+         }
+     }
+ 
++    /** On a kernel without IPv6 the sockets are IPv4 ones and only have the IPv4 option set before. */
++    private static void setIPv6Option(FileDescriptor fd, int option, int value) throws ErrnoException {
++        try {
++            Libcore.os.setsockoptInt(fd, IPPROTO_IPV6, option, value);
++        } catch (ErrnoException e) {
++            if (e.errno != ENOPROTOOPT)
++                throw e;
++        }
++    }
++
+     private static void setSocketOptionErrno(FileDescriptor fd, int option, Object value) throws ErrnoException, SocketException {
+         switch (option) {
+         case SocketOptions.IP_MULTICAST_IF:
+@@ -377,12 +387,12 @@ public final class IoBridge {
+             }
+             // Although IPv6 was cleaned up to use int, IPv4 uses an ip_mreqn containing an int.
+             Libcore.os.setsockoptIpMreqn(fd, IPPROTO_IP, IP_MULTICAST_IF, nif.getIndex());
+-            Libcore.os.setsockoptInt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, nif.getIndex());
++            setIPv6Option(fd, IPV6_MULTICAST_IF, nif.getIndex());
+             return;
+         case SocketOptions.IP_MULTICAST_IF2:
+             // Although IPv6 was cleaned up to use int, IPv4 uses an ip_mreqn containing an int.
+             Libcore.os.setsockoptIpMreqn(fd, IPPROTO_IP, IP_MULTICAST_IF, (Integer) value);
+-            Libcore.os.setsockoptInt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (Integer) value);
++            setIPv6Option(fd, IPV6_MULTICAST_IF, (Integer) value);
+             return;
+         case SocketOptions.IP_MULTICAST_LOOP:
+             // Although IPv6 was cleaned up to use int, IPv4 multicast loopback uses a byte.
+@@ -390,21 +400,21 @@ public final class IoBridge {
+             // uses a value that means "isDisabled" so we NEGATE the system call value here.
+             int enable = booleanToInt(!((Boolean) value));
+             Libcore.os.setsockoptByte(fd, IPPROTO_IP, IP_MULTICAST_LOOP, enable);
+-            Libcore.os.setsockoptInt(fd, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, enable);
++            setIPv6Option(fd, IPV6_MULTICAST_LOOP, enable);
+             return;
+         case IoBridge.JAVA_IP_MULTICAST_TTL:
+             // Although IPv6 was cleaned up to use int, and IPv4 non-multicast TTL uses int,
+             // IPv4 multicast TTL uses a byte.
+             Libcore.os.setsockoptByte(fd, IPPROTO_IP, IP_MULTICAST_TTL, (Integer) value);
+-            Libcore.os.setsockoptInt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (Integer) value);
++            setIPv6Option(fd, IPV6_MULTICAST_HOPS, (Integer) value);
+             return;
+         case IoBridge.JAVA_IP_TTL:
+             Libcore.os.setsockoptInt(fd, IPPROTO_IP, IP_TTL, (Integer) value);
+-            Libcore.os.setsockoptInt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, (Integer) value);
++            setIPv6Option(fd, IPV6_UNICAST_HOPS, (Integer) value);
+             return;
+         case SocketOptions.IP_TOS:
+             Libcore.os.setsockoptInt(fd, IPPROTO_IP, IP_TOS, (Integer) value);
+-            Libcore.os.setsockoptInt(fd, IPPROTO_IPV6, IPV6_TCLASS, (Integer) value);
++            setIPv6Option(fd, IPV6_TCLASS, (Integer) value);
+             return;
+         case SocketOptions.SO_BROADCAST:
+             Libcore.os.setsockoptInt(fd, SOL_SOCKET, SO_BROADCAST, booleanToInt((Boolean) value));
+diff --git a/libcore/ojluni/src/main/java/java/io/File.java b/libcore/ojluni/src/main/java/java/io/File.java
+index 3779478e..0dfbd001 100644
+--- a/libcore/ojluni/src/main/java/java/io/File.java
++++ b/libcore/ojluni/src/main/java/java/io/File.java
+@@ -782,9 +782,23 @@ public class File
+         if (isInvalid()) {
+             return false;
+         }
++        if (isSystemPath(getAbsolutePath())) {
++            return false;
++        }
+         return fs.checkAccess(this, FileSystem.ACCESS_WRITE);
+     }
+ 
++    /* ATL: / and /etc belong to the user in a Flatpak. An app cannot write there (Landlock, which access() does not
++     * know of), and takes a writable system for a rooted device. */
++    private static boolean isSystemPath(String path) {
++        for (String system : new String[] {"/system", "/etc", "/vendor", "/sys", "/apex"}) {
++            if (path.startsWith(system) && (path.length() == system.length() || path.charAt(system.length()) == '/')) {
++                return true;
++            }
++        }
++        return path.equals("/");
++    }
++
+     /* ATL hack: File.exists() always returns true for these files */
+     private static final Collection<String> spoof_files = Arrays.asList(
+         "/system/lib/libdl.so",

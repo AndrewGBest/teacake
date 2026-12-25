@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 135 of 136 on x86 and 132 of 133 on ARM.
+Working now: 141 of 142 on x86 and 138 of 139 on ARM.
 
 ## Tools
 
@@ -58,13 +58,13 @@ Working now: 135 of 136 on x86 and 132 of 133 on ARM.
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
-| Openreads |  | not tested | not tested |
-| Passwords to remember |  | not tested | not tested |
-| Persian Calendar |  | not tested | not tested |
+| Openreads | 2.13.0 | works | works |
+| Passwords to remember | 1.0.7 | works | works |
+| Persian Calendar | 10.2.0 | works | works |
 | Phocid | 20261214 | works | works |
 | Reverb | 0.1.3 | works | works |
 | Spartathlon | 0.8.2 | works | works |
-| Super Productivity |  | not tested | not tested |
+| Super Productivity | 20.4.0 | works | works |
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
 | usageDirect Plus | 0.9.3 | works | works |
@@ -169,7 +169,7 @@ Working now: 135 of 136 on x86 and 132 of 133 on ARM.
 | Antimine | 17.6.3 F | works | works |
 | Baby Dots | 1.10.0 | works | works |
 | Chess | v2.7.0 | works | works |
-| Destination Sol |  | not tested | not tested |
+| Destination Sol | 2.1.0 | works | works |
 | Dolphin | 2603a | works | works |
 | DroidFish | 1.90 | works | works |
 | FreeCell | 2.2 | works | works |
@@ -192,7 +192,7 @@ Working now: 135 of 136 on x86 and 132 of 133 on ARM.
 | PySolFC | 3.7.0 | works | works |
 | RetroArch | 1.22.2 | works | works |
 | Shattered Pixel Dungeon | 4.0.4 | works | works |
-| Space Trader Classic |  | not tested | not tested |
+| Space Trader Classic | 0.9.5 | works | works |
 | SuperTuxKart | 1.4 | works | works |
 | Unciv | 5.0.8 | works | works |
 | Unciv (in parts) | 5.0.8 | works | not tested |

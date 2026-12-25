@@ -1,0 +1,92 @@
+From 50ef814b2f6afd96aa7adc0d75fa08669181b374 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 17:52:43 +0000
+Subject: [PATCH] Names for screen readers: content descriptions of buttons and
+ pictures
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../generated_headers/android_view_View.h          |  8 ++++++++
+ src/api-impl-jni/views/android_view_View.c         | 11 +++++++++++
+ src/api-impl/android/view/View.java                | 14 +++++++++++++-
+ 3 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/generated_headers/android_view_View.h b/src/api-impl-jni/generated_headers/android_view_View.h
+index c42d693..3c283e3 100644
+--- a/src/api-impl-jni/generated_headers/android_view_View.h
++++ b/src/api-impl-jni/generated_headers/android_view_View.h
+@@ -739,6 +739,14 @@ JNIEXPORT jboolean JNICALL Java_android_view_View_native_1getGlobalVisibleRect
+ JNIEXPORT void JNICALL Java_android_view_View_native_1getWindowVisibleDisplayFrame
+   (JNIEnv *, jobject, jobject);
+ 
++/*
++ * Class:     android_view_View
++ * Method:    native_setAccessibleName
++ * Signature: (JLjava/lang/String;ZZ)V
++ */
++JNIEXPORT void JNICALL Java_android_view_View_native_1setAccessibleName
++  (JNIEnv *, jobject, jlong, jstring, jboolean, jboolean);
++
+ /*
+  * Class:     android_view_View
+  * Method:    native_setTooltipText
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 33ae97c..113dac9 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1519,6 +1519,17 @@ JNIEXPORT void JNICALL Java_android_view_View_nativeSetFullscreen(JNIEnv *env, j
+ 	}
+ }
+ 
++JNIEXPORT void JNICALL Java_android_view_View_native_1setAccessibleName(JNIEnv *env, jobject this, jlong widget_ptr, jstring name_jstr, jboolean button, jboolean picture)
++{
++	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
++	/* the role can only be chosen before GTK makes the object that the screen reader sees; GTK's own widgets have theirs */
++	if ((button || picture) && !gtk_widget_get_realized(widget) && gtk_accessible_get_accessible_role(GTK_ACCESSIBLE(widget)) == GTK_ACCESSIBLE_ROLE_GENERIC)
++		g_object_set(widget, "accessible-role", button ? GTK_ACCESSIBLE_ROLE_BUTTON : GTK_ACCESSIBLE_ROLE_IMG, NULL);
++	const char *name = (*env)->GetStringUTFChars(env, name_jstr, NULL);
++	gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
++	(*env)->ReleaseStringUTFChars(env, name_jstr, name);
++}
++
+ JNIEXPORT void JNICALL Java_android_view_View_native_1setTooltipText(JNIEnv *env, jobject this, jlong widget_ptr, jstring tooltip_jstr)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index ee66907..18f0e4b 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -2277,12 +2277,22 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	// --- stubs
+ 
+-	/* kept for getContentDescription() (e.g. Toolbar and tooltips); there are no accessibility services */
+ 	private CharSequence contentDescription;
+ 
+ 	public void setContentDescription(CharSequence contentDescription) {
+ 		this.contentDescription = contentDescription;
++		if (attachedToWindow)
++			describeToScreenReader();
++	}
++
++	/* a screen reader of the desktop reads GTK's accessible objects: texts, buttons and fields are known to it as
++	 * GTK's widgets, a picture has only what the app says about it */
++	private void describeToScreenReader() {
++		CharSequence description = contentDescription;
++		boolean button = isClickable(), picture = !button && this instanceof android.widget.ImageView;
++		gtk(() -> native_setAccessibleName(widget, description == null ? "" : description.toString(), button, picture));
+ 	}
++	private native void native_setAccessibleName(long widget, String name, boolean button, boolean picture);
+ 
+ 	public void setId(int id) {
+ 		this.id = id;
+@@ -4953,6 +4963,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		/* AOSP resolves the RTL properties when the view is measured after it was attached (the
+ 		 * window's root view before); Compose initialises its layout direction there */
+ 		resolveRtlPropertiesIfNeeded();
++		if (contentDescription != null && contentDescription.length() != 0)
++			describeToScreenReader();
+ 		onAttachedToWindow();
+ 		/* AOSP View.dispatchAttachedToWindow(): the window the view joined is visible; the view hears it, and that it
+ 		 * is visible itself if it and its ancestors are */

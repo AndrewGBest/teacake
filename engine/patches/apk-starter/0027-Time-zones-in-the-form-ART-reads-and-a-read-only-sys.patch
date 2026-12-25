@@ -1,0 +1,83 @@
+From fbb2643321c903ee1f3a76d7d3f50342f28b6a4b Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 17:52:44 +0000
+Subject: [PATCH] Time zones in the form ART reads, and a read-only /system
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/androidroot.py | 30 ++++++++++++++++++++++--------
+ 1 file changed, 22 insertions(+), 8 deletions(-)
+
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+index 6395cbe..e0a130e 100644
+--- a/src/apk_starter/androidroot.py
++++ b/src/apk_starter/androidroot.py
+@@ -84,24 +84,28 @@ def _link(link: Path, target: Path | str) -> None:
+ 
+ def _time_zones(zoneinfo: Path, root: Path) -> None:
+     """The system's time zones, in the one file that Android's C library has them in (bionic/libc/tzcode/bionic.cpp):
+-    a header, an index of names, places and lengths, then the TZif files."""
++    a header, an index of names, places and lengths, then the TZif files. ART reads it as well (ZoneInfoDB.java): only
++    with the names in order and something behind the zones, where Android 13 and older have a list of countries."""
+     file = root / TZDATA[0]
+     if file.exists():
+         return
+-    index, data = b"", b""
++    zones: dict[bytes, bytes] = {}
+     for folder, folders, files in os.walk(zoneinfo):
+-        folders[:] = sorted({*folders} - {"posix", "right"})
++        folders[:] = {*folders} - {"posix", "right"}
+         for file_name in files:
+             path = Path(folder, file_name)
+             name = path.relative_to(zoneinfo).as_posix().encode()
+             zone = path.read_bytes() if len(name) < 40 else b""
+             if zone.startswith(b"TZif"):
+-                index += struct.pack(">40s3I", name, len(data), len(zone), 0)
+-                data += zone
++                zones[name] = zone
++    index, data = b"", b""
++    for name, zone in sorted(zones.items()):
++        index += struct.pack(">40s3I", name, len(data), len(zone), 0)
++        data += zone
+     start = 24
+     header = struct.pack(">12s3I", b"tzdata2025a", start, start + len(index), start + len(index) + len(data))
+     file.parent.mkdir(parents=True, exist_ok=True)
+-    file.write_bytes(header + index + data)
++    file.write_bytes(header + index + data + b"#\n")
+     _link(root / TZDATA[1], os.path.relpath(file, (root / TZDATA[1]).parent))
+ 
+ 
+@@ -230,20 +234,30 @@ def _android(paths: Paths, sdk: int) -> Path:
+     folder.mkdir(parents=True, exist_ok=True)
+     for old in folder.iterdir():
+         if time.time() - old.stat().st_mtime > KEEP_S:
+-            shutil.rmtree(old, ignore_errors=True)
++            _remove(old)
+     tmp = Path(tempfile.mkdtemp(dir=folder))
+     tmp.chmod(0o755)
+     _time_zones(Path("/usr/share/zoneinfo"), tmp)
+     _certificates(Path("/etc/ssl/certs/ca-certificates.crt"), tmp)
+     _fonts(paths, tmp / "system")
+     _programs(paths, sdk, tmp / "system/bin")
++    # Not writable, as on Android: apps take a writable /system for a rooted device and warn or refuse
++    for part, _folders, _files in os.walk(tmp):
++        os.chmod(part, 0o555)
+     try:
+         tmp.rename(made)
+     except OSError:                                       # another app was faster
+-        shutil.rmtree(tmp, ignore_errors=True)
++        _remove(tmp)
+     return made
+ 
+ 
++def _remove(folder: Path) -> None:
++    for part, _folders, _files in os.walk(folder):
++        with contextlib.suppress(OSError):
++            os.chmod(part, 0o755)                         # from the top, os.walk() opens the next ones after it
++    shutil.rmtree(folder, ignore_errors=True)
++
++
+ def shared(paths: Paths) -> Path:
+     return paths.cache_home / "apk-starter" / "android"
+ 
