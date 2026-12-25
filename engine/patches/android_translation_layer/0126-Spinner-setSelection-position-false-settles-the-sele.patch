@@ -1,0 +1,30 @@
+From bb05497818d5cb0350a5d04f5aad01d8a1b7ab82 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 23:32:28 +0000
+Subject: [PATCH] Spinner: setSelection(position, false) settles the selection
+ at once, so a listener set after it hears of the user's choices only
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/widget/Spinner.java | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/api-impl/android/widget/Spinner.java b/src/api-impl/android/widget/Spinner.java
+index 2f18d2c..678acf4 100644
+--- a/src/api-impl/android/widget/Spinner.java
++++ b/src/api-impl/android/widget/Spinner.java
+@@ -123,6 +123,13 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 		super.setSelectionInt(position, animate);
+ 		setSelectedPositionInt(position);
+ 		updateSelection();
++		/* AOSP lays the item out right here, which settles the selection: apps call setSelection(position, false)
++		 * before they set their listener so that it hears of the user's choices only */
++		if (getCount() > 0) {
++			mBlockLayoutRequests = true; // a listener that is set already is told later
++			checkSelectionChanged();
++			mBlockLayoutRequests = false;
++		}
+ 	}
+ 
+ 	/* gives the drop-down the items of the adapter, and the selection again, which GTK loses with the old items */
