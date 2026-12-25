@@ -37,6 +37,8 @@ jobs:
             tesseract-ocr ffmpeg pulseaudio xdg-user-dirs xdg-utils
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user --noninteractive --bundle engine.flatpak
+          # these machines have no graphics card, for which the engine draws with cairo; on x86 it draws as with a card
+          [ "$RUNNER_ARCH" = ARM64 ] || flatpak override --user --env=GSK_RENDERER=gl io.github.Jimbambuli.ApkStarter
           tests/apps/media.sh
       - name: Use the apps
         env:

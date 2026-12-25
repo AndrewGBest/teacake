@@ -1,0 +1,100 @@
+From 34c328cc222a04a0757b0973e0d5e08f75fa58b7 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 22:06:22 +0000
+Subject: [PATCH] Without a graphics card GTK draws with cairo: a third of the
+ processor time at the start, less memory
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/launch.py | 28 ++++++++++++++++------------
+ tests/test_launch.py      | 20 +++++++-------------
+ 2 files changed, 23 insertions(+), 25 deletions(-)
+
+diff --git a/src/apk_starter/launch.py b/src/apk_starter/launch.py
+index 6744388..822b3e7 100644
+--- a/src/apk_starter/launch.py
++++ b/src/apk_starter/launch.py
+@@ -95,23 +95,27 @@ def build_command(paths: Paths, apk_path: Path, *, size: tuple[int, int], sdk: i
+ 
+ 
+ def software_graphics(dev: Path = Path("/dev")) -> bool:
+-    """No graphics card that programs can compute with. GTK then draws with Mesa's Vulkan for the processor, which
+-    takes a third more time than its OpenGL and 45 MB more memory for a small app."""
++    """No graphics card that programs can compute with: the processor draws everything."""
+     return not any(dev.glob("dri/renderD*")) and not (dev / "nvidiactl").exists()
+ 
+ 
+-def opengl_is_better(dev: Path = Path("/dev")) -> bool:
+-    """GTK draws with Vulkan where it can. NVIDIA's driver asks the kernel for each picture's memory there:
+-    Telegram's first page with its small animation takes 37% of a processor core, with OpenGL 25% (RTX 2080 Ti)."""
+-    return software_graphics(dev) or (dev / "nvidiactl").exists()
+-
+-
+ def choose_graphics(env: MutableMapping[str, str], dev: Path = Path("/dev")) -> None:
+-    """For GTK in the Starter's windows and in the apps. Without its Vulkan, which GTK otherwise starts beside OpenGL,
+-    a small app takes 210 MB instead of 240 to 300 and half the processor time to start (RTX 2080 Ti)."""
+-    if "GSK_RENDERER" not in env and opengl_is_better(dev):
++    """For GTK in the Starter's windows and in the apps, which draws with Vulkan where it can.
++    Without a graphics card Mesa imitates one: cairo starts an app with a third of the processor time and 50 to 100 MB
++    less (Breezy Weather 0.7 s instead of 2.4 s), and a moving full window takes 20% of a core instead of 240%. What
++    apps draw with OpenGL themselves costs the same either way.
++    NVIDIA's Vulkan driver asks the kernel for each picture's memory: Telegram's first page with its small animation
++    takes 37% of a processor core, with OpenGL 25% (RTX 2080 Ti). Without Vulkan, which GTK otherwise starts beside
++    OpenGL, a small app takes 210 MB instead of 240 to 300 and half the processor time to start."""
++    if "GSK_RENDERER" in env:
++        return
++    if software_graphics(dev):
++        env["GSK_RENDERER"] = "cairo"
++    elif (dev / "nvidiactl").exists():
+         env["GSK_RENDERER"] = "gl"
+-        env.setdefault("GDK_DISABLE", "vulkan")
++    else:
++        return
++    env.setdefault("GDK_DISABLE", "vulkan")
+ 
+ 
+ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]:
+diff --git a/tests/test_launch.py b/tests/test_launch.py
+index b9484cc..d19852f 100644
+--- a/tests/test_launch.py
++++ b/tests/test_launch.py
+@@ -5,7 +5,7 @@ import pytest
+ from apk_starter.apkinfo import ApkInfo
+ from apk_starter.errors import UsageError
+ from apk_starter.settings import Settings, save_settings
+-from apk_starter.launch import (build_command, build_env, choose_graphics, opengl_is_better, parse_size, prepare_apk,
++from apk_starter.launch import (build_command, build_env, choose_graphics, parse_size, prepare_apk,
+                                 remember_size, remembered_size, sdk_for)
+ from apk_starter.paths import Paths
+ 
+@@ -98,19 +98,10 @@ def test_mouse_as_touch_of_the_app_reaches_atl(tmp_path):
+     assert "ATL_MOUSE_AS_TOUCH" not in build_env(p, "org.b", {"ATL_MOUSE_AS_TOUCH": "1"})
+ 
+ 
+-def test_opengl_without_a_card_and_on_nvidia(tmp_path):
+-    assert opengl_is_better(tmp_path)                       # no render node: drawn by the processor
+-    (tmp_path / "dri").mkdir()
+-    (tmp_path / "dri/renderD128").touch()
+-    assert not opengl_is_better(tmp_path)
+-    (tmp_path / "nvidiactl").touch()
+-    assert opengl_is_better(tmp_path)
+-
+-
+-def test_no_vulkan_for_gtk_where_opengl_is_better(tmp_path):
++def test_what_gtk_draws_with(tmp_path):
+     env = {}
+-    choose_graphics(env, tmp_path)
+-    assert env == {"GSK_RENDERER": "gl", "GDK_DISABLE": "vulkan"}
++    choose_graphics(env, tmp_path)                          # no render node: drawn by the processor
++    assert env == {"GSK_RENDERER": "cairo", "GDK_DISABLE": "vulkan"}
+     env = {"GSK_RENDERER": "vulkan"}                        # chosen by the user
+     choose_graphics(env, tmp_path)
+     assert env == {"GSK_RENDERER": "vulkan"}
+@@ -119,3 +110,6 @@ def test_no_vulkan_for_gtk_where_opengl_is_better(tmp_path):
+     env = {}
+     choose_graphics(env, tmp_path)
+     assert env == {}
++    (tmp_path / "nvidiactl").touch()
++    choose_graphics(env, tmp_path)
++    assert env == {"GSK_RENDERER": "gl", "GDK_DISABLE": "vulkan"}

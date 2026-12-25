@@ -1,0 +1,49 @@
+From f269db2e5b3b9d36b63247c764d2369588470627 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 21:44:32 +0000
+Subject: [PATCH] Background compiles of big apps keep their tables in a file,
+ so that a small computer can write them out
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/dexopt.py | 8 +++++---
+ tests/test_dexopt.py      | 1 +
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/apk_starter/dexopt.py b/src/apk_starter/dexopt.py
+index c89af19..c4cd858 100644
+--- a/src/apk_starter/dexopt.py
++++ b/src/apk_starter/dexopt.py
+@@ -250,14 +250,16 @@ def _dex2oat(paths: Paths, env: Mapping[str, str], location: str, context: str,
+     if idle:                                        # next to a running app: half of the processor, less memory
+         jobs = max(1, jobs // 2)
+     try:
+-        with_profile = []
++        more = []
++        if idle:                                    # as installd does: big apps' tables in a file the kernel can write out
++            more.append(f"--swap-file={tmp / 'swap'}")
+         if profile is not None:
+             (tmp / "profile").write_bytes(profile)
+-            with_profile = [f"--profile-file={tmp / 'profile'}"]
++            more.append(f"--profile-file={tmp / 'profile'}")
+         proc = _run(["dex2oat", f"--dex-file={location}", f"--oat-file={tmp / out.name}",
+                      f"--instruction-set={isa}", f"--instruction-set-features={features}", "--host",
+                      f"--boot-image={boot_image(paths)}", f"--class-loader-context={context}",
+-                     f"--compiler-filter={flt}", f"-j{jobs}", *with_profile],
++                     f"--compiler-filter={flt}", f"-j{jobs}", *more],
+                     env, idle, (lambda: urgent_active(paths, own=location)) if pausable else None)
+         if proc.returncode != 0 or not (tmp / out.name).is_file():
+             raise DexoptError(_failure(proc))
+diff --git a/tests/test_dexopt.py b/tests/test_dexopt.py
+index f725810..1081a7b 100644
+--- a/tests/test_dexopt.py
++++ b/tests/test_dexopt.py
+@@ -209,6 +209,7 @@ def test_background_compile_runs_idle(art, tmp_path):
+     loc = str(make_apk(tmp_path / "demo.apk", manifest=axml_manifest()))
+     dexopt.compile_app(art.paths, art.env, loc, "speed", idle=True)
+     assert art.calls()[-1]["sched_idle"]
++    assert arg(art.calls()[-1], "--swap-file=")                     # big apps: memory the kernel can write out
+ 
+ 
+ def test_native_libraries_are_extracted_where_atl_looks(art, tmp_path):

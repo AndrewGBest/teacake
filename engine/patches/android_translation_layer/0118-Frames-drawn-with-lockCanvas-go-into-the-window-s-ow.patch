@@ -1,0 +1,359 @@
+From 110cabbfba8eefd96bf7544632343e3037238a96 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 22:09:52 +0000
+Subject: [PATCH] Frames drawn with lockCanvas() go into the window's own
+ frame, custom title bars, a MIDI service
+
+Each such frame got a renderer and GL context of its own; games ran at a few frames a second or stayed black.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_view_SurfaceView.c        | 110 ++++++++++--------
+ .../widgets/android_view_SurfaceView.h        |   3 +
+ .../android/app/SystemServiceRegistry.java    |   7 ++
+ .../android/content/pm/PackageManager.java    |   2 +-
+ .../android/media/midi/MidiManager.java       |   2 +-
+ src/api-impl/android/view/Surface.java        |  25 ++++
+ src/api-impl/android/view/SurfaceView.java    |   1 +
+ src/api-impl/android/view/Window.java         |  31 ++++-
+ 8 files changed, 130 insertions(+), 51 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 926847f..3820f5f 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -97,7 +97,7 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ 	}
+ #if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
+ 	/* with direct EGL, only punch a hole when nothing (e.g. MediaCodec) gave us a texture to draw */
+-	if (getenv("ATL_DIRECT_EGL") && !surface_view_widget->texture && !surface_view_widget->layers) {
++	if (getenv("ATL_DIRECT_EGL") && !surface_view_widget->texture && !surface_view_widget->layers && !surface_view_widget->node) {
+ 		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
+ 		/* the exact color doesn't really matter with GSK_PORTER_DUFF_CLEAR */
+ 		GskRenderNode *hole = gsk_color_node_new(&(GdkRGBA){0, 0, 0, 0}, &bounds);
+@@ -107,6 +107,22 @@ static void surface_view_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapsho
+ 		return;
+ 	}
+ #endif
++	if (surface_view_widget->node) {
++		/* the surface's own pixels, whatever is behind them: what the app clears must not clear the window */
++		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget)));
++#if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
++		gtk_snapshot_push_isolation(snapshot, GSK_ISOLATION_ALL);
++#endif
++		gtk_snapshot_save(snapshot);
++		if (surface_view_widget->width > 0 && surface_view_widget->height > 0)
++			gtk_snapshot_scale(snapshot, (float)gtk_widget_get_width(widget) / surface_view_widget->width, (float)gtk_widget_get_height(widget) / surface_view_widget->height);
++		gtk_snapshot_append_node(snapshot, surface_view_widget->node);
++		gtk_snapshot_restore(snapshot);
++#if (GTK_MAJOR_VERSION >= 4 && GTK_MINOR_VERSION >= 22)
++		gtk_snapshot_pop(snapshot);
++#endif
++		gtk_snapshot_pop(snapshot);
++	}
+ 	if (surface_view_widget->texture) {
+ 		graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, gtk_widget_get_width(widget), gtk_widget_get_height(widget));
+ 		if (surface_view_widget->needs_flip) {
+@@ -142,6 +158,8 @@ static void surface_view_widget_dispose(GObject *object)
+ 		surface_view_widget->texture = NULL;
+ 	}
+ 	g_clear_pointer(&surface_view_widget->layers, g_array_unref);
++	g_clear_pointer(&surface_view_widget->posted, gsk_render_node_unref);
++	g_clear_pointer(&surface_view_widget->node, gsk_render_node_unref);
+ 	G_OBJECT_CLASS(surface_view_widget_parent_class)->dispose(object);
+ }
+ 
+@@ -186,12 +204,8 @@ void surface_view_widget_set_layers(SurfaceViewWidget *surface_view_widget, GArr
+ 	gtk_widget_queue_draw(GTK_WIDGET(surface_view_widget));
+ }
+ 
+-void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, GdkTexture *texture, gboolean needs_flip)
++static void content_changed(SurfaceViewWidget *surface_view_widget)
+ {
+-	if (surface_view_widget->texture)
+-		g_object_unref(surface_view_widget->texture);
+-	surface_view_widget->texture = texture;
+-	surface_view_widget->needs_flip = needs_flip;
+ 	gtk_widget_queue_draw(GTK_WIDGET(surface_view_widget));
+ 	/* A parent drawn from Java (Compose's AndroidViewHolder) keeps what it recorded of this widget until
+ 	 * the view tree tells it otherwise; on Android the surface is composited on its own instead */
+@@ -206,6 +220,26 @@ void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, Gdk
+ 	}
+ }
+ 
++void surface_view_widget_set_texture(SurfaceViewWidget *surface_view_widget, GdkTexture *texture, gboolean needs_flip)
++{
++	if (surface_view_widget->texture)
++		g_object_unref(surface_view_widget->texture);
++	g_clear_pointer(&surface_view_widget->node, gsk_render_node_unref);
++	surface_view_widget->texture = texture;
++	surface_view_widget->needs_flip = needs_flip;
++	content_changed(surface_view_widget);
++}
++
++/* a frame drawn with lockCanvas(): drawn with the window's own frame, so once and only when there is one. A texture
++ * of it would need a renderer of its own and a wait for the graphics card each time. */
++static void surface_view_widget_set_node(SurfaceViewWidget *surface_view_widget, GskRenderNode *node)
++{
++	g_clear_object(&surface_view_widget->texture);
++	g_clear_pointer(&surface_view_widget->node, gsk_render_node_unref);
++	surface_view_widget->node = node;
++	content_changed(surface_view_widget);
++}
++
+ // ---
+ 
+ /* The callbacks reach the SurfaceView through the weak reference of its wrapper: a global reference
+@@ -313,59 +347,41 @@ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1createSnapshot(JNI
+ 
+ extern GThread *main_thread_id;
+ 
+-/* the main thread's half of unlockCanvasAndPost(): renders what the canvas recorded and shows it */
+-static void post_node(GtkWidget *view, GskRenderNode *node)
+-{
+-	SurfaceViewWidget *surface_view_widget = SURFACE_VIEW_WIDGET(gtk_widget_get_first_child(view));
+-	static GType renderer_type = 0;
+-	if (!renderer_type) {
+-		// Use same renderer type as for onscreen rendering.
+-		GdkSurface *surface = gdk_surface_new_toplevel(gdk_display_get_default());
+-		GskRenderer *renderer = gsk_renderer_new_for_surface(surface);
+-		renderer_type = G_OBJECT_TYPE(renderer);
+-		gsk_renderer_unrealize(renderer);
+-		g_object_unref(renderer);
+-		gdk_surface_destroy(surface);
+-	}
+-	GskRenderer *renderer = g_object_new(renderer_type, NULL);
+-	gsk_renderer_realize(renderer, NULL, NULL);
+-	graphene_rect_t bounds = GRAPHENE_RECT_INIT(0, 0, surface_view_widget->width, surface_view_widget->height);
+-	GdkTexture *texture = gsk_renderer_render_texture(renderer, node, &bounds);
+-	gsk_render_node_unref(node);
+-	gsk_renderer_unrealize(renderer);
+-	g_object_unref(renderer);
+-
+-	surface_view_widget_set_texture(surface_view_widget, texture, FALSE);
+-}
+-
+-struct posted_node {
+-	GtkWidget *view;
+-	GskRenderNode *node;
+-};
++static GMutex posted_lock;
+ 
+ static gboolean post_node_idle(gpointer data)
+ {
+-	struct posted_node *p = data;
+-	post_node(p->view, p->node);
+-	g_object_unref(p->view);
+-	g_free(p);
++	GtkWidget *view = data;
++	SurfaceViewWidget *surface_view_widget = surface_view_widget_of(view);
++	g_mutex_lock(&posted_lock);
++	GskRenderNode *node = g_steal_pointer(&surface_view_widget->posted);
++	g_mutex_unlock(&posted_lock);
++	if (node)
++		surface_view_widget_set_node(surface_view_widget, node);
+ 	return G_SOURCE_REMOVE;
+ }
+ 
+ /* AOSP: lockCanvas()/unlockCanvasAndPost() may be called from any thread (a render thread of the app, Facebook's
+  * AsyncView). The GtkSnapshot is a builder, used by the thread that drew into it; the render node it makes is
+- * immutable. Rendering it and showing the texture uses GDK/GSK and the widget, so that runs on the main thread
+- * (doc/threading.md). */
++ * immutable. Showing it uses the widget, so that runs on the main thread (doc/threading.md). */
+ JNIEXPORT void JNICALL Java_android_view_SurfaceView_native_1postSnapshot(JNIEnv *env, jclass class, jlong surface_view, jlong snapshot_ptr)
+ {
+ 	GtkWidget *view = GTK_WIDGET(_PTR(surface_view));
++	SurfaceViewWidget *surface_view_widget = surface_view_widget_of(view);
+ 	GskRenderNode *node = gtk_snapshot_free_to_node(GTK_SNAPSHOT(_PTR(snapshot_ptr)));
++	if (!node) // the app drew nothing
++		return;
+ 	if (!main_thread_id || g_thread_self() == main_thread_id) {
+-		post_node(view, node);
+-	} else {
+-		struct posted_node *p = g_new(struct posted_node, 1);
+-		p->view = g_object_ref(view);
+-		p->node = node;
+-		g_idle_add(post_node_idle, p);
++		surface_view_widget_set_node(surface_view_widget, node);
++		return;
+ 	}
++	/* a frame that the main thread has not got to yet makes way for the newer one */
++	g_mutex_lock(&posted_lock);
++	GskRenderNode *old = surface_view_widget->posted;
++	surface_view_widget->posted = node;
++	g_mutex_unlock(&posted_lock);
++	if (old)
++		gsk_render_node_unref(old);
++	else
++		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, post_node_idle, g_object_ref(view), g_object_unref);
+ }
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.h b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+index 0c11638..7127420 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.h
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.h
+@@ -37,6 +37,9 @@ struct _SurfaceViewWidget {
+ 	GArray *layers;
+ 	int frame_width;
+ 	int frame_height;
++	/* the last frame a thread of the app drew with lockCanvas() that is not on its way to the screen yet */
++	GskRenderNode *posted;
++	GskRenderNode *node; /* the one shown, instead of texture */
+ };
+ 
+ struct surface_view_layer {
+diff --git a/src/api-impl/android/app/SystemServiceRegistry.java b/src/api-impl/android/app/SystemServiceRegistry.java
+index 5fb6ff6..9d3bb81 100644
+--- a/src/api-impl/android/app/SystemServiceRegistry.java
++++ b/src/api-impl/android/app/SystemServiceRegistry.java
+@@ -275,6 +275,13 @@ public final class SystemServiceRegistry {
+                 return new UsbManager();
+             }});
+ 
++        registerService(Context.MIDI_SERVICE, android.media.midi.MidiManager.class,
++                new CachedServiceFetcher<android.media.midi.MidiManager>() {
++            @Override
++            public android.media.midi.MidiManager createService(ContextImpl ctx) {
++                return new android.media.midi.MidiManager();
++            }});
++
+         registerService(Context.VIBRATOR_SERVICE, Vibrator.class,
+                 new CachedServiceFetcher<Vibrator>() {
+             @Override
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 670ca5e..c6f1648 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -3018,7 +3018,7 @@ public class PackageManager {
+ 	 *
+ 	 */
+ 	public String[] getSystemSharedLibraryNames() {
+-		return null;
++		return new String[] {"org.apache.http.legacy"};
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/media/midi/MidiManager.java b/src/api-impl/android/media/midi/MidiManager.java
+index 599cd2c..8b66438 100644
+--- a/src/api-impl/android/media/midi/MidiManager.java
++++ b/src/api-impl/android/media/midi/MidiManager.java
+@@ -40,7 +40,7 @@ public final class MidiManager {
+ 		abstract public void onDeviceOpened(MidiDevice device);
+ 	}
+ 
+-	MidiManager() {
++	public MidiManager() { // hidden in AOSP
+ 	}
+ 
+ 	@Deprecated
+diff --git a/src/api-impl/android/view/Surface.java b/src/api-impl/android/view/Surface.java
+index fe5cab5..781d1e4 100644
+--- a/src/api-impl/android/view/Surface.java
++++ b/src/api-impl/android/view/Surface.java
+@@ -188,6 +188,7 @@ public class Surface implements android.os.Parcelable {
+ 			lockedBitmap = android.graphics.Bitmap.createBitmap(surfaceTexture.getDefaultBufferWidth(), surfaceTexture.getDefaultBufferHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+ 			return new android.graphics.Canvas(lockedBitmap);
+ 		}
++		atl_awaitFrame();
+ 		android.atl.GskCanvas canvas = new android.atl.GskCanvas(SurfaceView.native_createSnapshot());
+ 		canvas.width = atl_width;
+ 		canvas.height = atl_height;
+@@ -195,6 +196,30 @@ public class Surface implements android.os.Parcelable {
+ 		return canvas;
+ 	}
+ 
++	private long nextFrame; // System.nanoTime()
++
++	/* AOSP: lockCanvas() waits for a free buffer, so a game's thread that draws in a loop without a pause gets as many
++	 * frames as the display shows. The main thread is not kept waiting: the frames there come from the Choreographer. */
++	void atl_awaitFrame() {
++		if (android.os.Looper.getMainLooper().isCurrentThread())
++			return;
++		final long interval = 1000000000L / 60; // Display.getRefreshRate()
++		long wait;
++		synchronized (this) {
++			final long now = System.nanoTime();
++			nextFrame = Math.max(nextFrame, now - interval);
++			wait = nextFrame - now;
++			nextFrame += interval;
++		}
++		if (wait > 0) {
++			try {
++				Thread.sleep(wait / 1000000, (int)(wait % 1000000));
++			} catch (InterruptedException e) {
++				Thread.currentThread().interrupt();
++			}
++		}
++	}
++
+ 	/* the size of the SurfaceView's surface, for the canvas of lockCanvas() */
+ 	volatile int atl_width;
+ 	volatile int atl_height;
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index ddd2bec..0071024 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -301,6 +301,7 @@ public class SurfaceView extends View {
+ 			if (getWidth() == 0 || getHeight() == 0)
+ 				return null;
+ 
++			mSurface.atl_awaitFrame();
+ 			GskCanvas canvas = new GskCanvas(native_createSnapshot());
+ 			canvas.width = surfaceWidth();
+ 			canvas.height = surfaceHeight();
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 0dd54e0..aad28c2 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -979,6 +979,8 @@ public class Window {
+ 				if (mTitleView != null)
+ 					mTitleView.setText(mTitle);
+ 			}
++		} else if (!floating && (mFeatures & (1 << FEATURE_CUSTOM_TITLE)) != 0) {
++			installCustomTitle();
+ 		}
+ 		a.recycle();
+ 		if (decorView.getBackground() == null) {
+@@ -989,6 +991,25 @@ public class Window {
+ 		}
+ 	}
+ 
++	/* AOSP screen_custom_title.xml: a bar for the app's own title views (setFeatureInt()) above the content */
++	private void installCustomTitle() {
++		final android.widget.LinearLayout root = new android.widget.LinearLayout(context);
++		root.setOrientation(android.widget.LinearLayout.VERTICAL);
++		root.setFitsSystemWindows(true);
++		final FrameLayout title = new FrameLayout(context, null, com.android.internal.R.attr.windowTitleBackgroundStyle);
++		title.setId(com.android.internal.R.id.title_container);
++		final TypedValue size = new TypedValue();
++		int height = ViewGroup.LayoutParams.WRAP_CONTENT;
++		if (context.getTheme().resolveAttribute(com.android.internal.R.attr.windowTitleSize, size, true) && size.type == TypedValue.TYPE_DIMENSION)
++			height = TypedValue.complexToDimensionPixelSize(size.data, context.getResources().getDisplayMetrics());
++		root.addView(title, new android.widget.LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height));
++		mContentParent = new FrameLayout(context);
++		decorView.setId(View.NO_ID);
++		mContentParent.setId(android.R.id.content);
++		root.addView(mContentParent, new android.widget.LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
++		decorView.addView(root, 0, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++	}
++
+ 	/* AOSP PhoneWindow.installDecor(): the decor layout's action bar gets the window's callback, title, features
+ 	 * and icons; the options menu is made after the activity's onCreate() (invalidatePanelMenu()) */
+ 	private void installDecorContentParent() {
+@@ -1426,8 +1447,14 @@ public class Window {
+ 
+ 	/* AOSP PhoneWindow.setFeatureInt() -> onIntChanged() and setFeatureDrawableResource() -> onDrawableChanged()
+ 	 * change the progress bars, custom title container and icons of the title bar layout (screen_title*.xml);
+-	 * ATL's decor has no such title bar, so there is no view to update */
+-	public void setFeatureInt(int featureId, int value) {}
++	 * ATL's decor has the custom title container only */
++	public void setFeatureInt(int featureId, int value) {
++		if (featureId != FEATURE_CUSTOM_TITLE)
++			return;
++		final FrameLayout container = decorView.findViewById(com.android.internal.R.id.title_container);
++		if (container != null)
++			LayoutInflater.from(context).inflate(value, container);
++	}
+ 
+ 	public void setFeatureDrawableResource(int featureId, int resId) {}
+ 

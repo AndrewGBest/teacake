@@ -881,3 +881,15 @@ name = "Super Productivity"
 package = "com.superproductivity.superproductivity"
 kind = "tool"
 steps = ["see Today", "see Inbox"]
+
+[[app]]
+name = "mobapp-game"
+package = "io.github.vipaol.mobapp.game"
+kind = "game"
+steps = ["wait 5", "changes 50 71"]
+
+[[app]]
+name = "Midistrum"
+package = "com.gnethomelinux.midistrum"
+kind = "tool"
+steps = ["wait 20", "changes 69.5 11.3"]

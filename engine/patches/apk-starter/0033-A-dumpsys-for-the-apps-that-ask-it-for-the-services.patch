@@ -1,0 +1,41 @@
+From 74aa2352ee9f9dbf84af12e435464f491586bc7f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Fri, 25 Dec 2026 22:09:53 +0000
+Subject: [PATCH] A dumpsys for the apps that ask it for the services
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/androidroot.py | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+index e0a130e..94123fc 100644
+--- a/src/apk_starter/androidroot.py
++++ b/src/apk_starter/androidroot.py
+@@ -36,6 +36,16 @@ case $1 in
+ esac
+ """
+ 
++# Android's dumpsys: an app may list the services and is refused what they report
++DUMPSYS = """#!/bin/sh
++if [ "$1" = -l ]; then
++	echo "Currently running services:"
++	for name in activity alarm audio batterystats connectivity display input_method notification package power window; do echo "  $name"; done
++	exit
++fi
++echo "Permission Denial: can't dump $1 due to missing android.permission.DUMP permission"
++"""
++
+ 
+ # The fonts that apps know by name, fontconfig's pattern for what this system has in their place, and their
+ # language and script in Android's list of fonts, where they stand in for signs that the font of a text lacks
+@@ -203,6 +213,8 @@ def _programs(paths: Paths, sdk: int, programs: Path) -> None:
+     release = sdk - 20 if sdk >= 33 else 12 if sdk >= 31 else sdk - 19 if sdk >= 28 else 8
+     getprop.write_text(GETPROP.replace("{sdk}", str(sdk)).replace("{release}", str(release)), encoding="utf-8")
+     getprop.chmod(0o755)
++    (programs / "dumpsys").write_text(DUMPSYS, encoding="utf-8")
++    (programs / "dumpsys").chmod(0o755)
+ 
+ 
+ FONT_FOLDERS = ("/usr/share/fonts", "/usr/local/share/fonts", "/run/host/fonts", "/run/host/local-fonts",

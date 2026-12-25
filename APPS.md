@@ -55,6 +55,7 @@ Working now: 141 of 142 on x86 and 138 of 139 on ARM.
 | Material Files | 1.7.5 | works | works |
 | Meditate | 26.11.1 | works | works |
 | MetaJammer | 0.6.2 | works | works |
+| Midistrum |  | not tested | not tested |
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
@@ -182,6 +183,7 @@ Working now: 141 of 142 on x86 and 138 of 139 on ARM.
 | Lichess | 0.32.4 | works | works |
 | Luanti | 5.18.1 | works | works |
 | Mindustry | 8-fdroid-160.8 | works | works |
+| mobapp-game |  | not tested | not tested |
 | Moonlight | 12.2 | works | works |
 | Open Surge | 6.1.3.0-fdroid | works | works |
 | OpenTTD | 14.1.rev128 | works | works |
