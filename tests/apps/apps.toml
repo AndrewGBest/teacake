@@ -463,7 +463,7 @@ steps = ["tap Skip", "wait 2", "see Zoom|imagery|Vespucci"]
 name = "Fossify Calendar"
 package = "org.fossify.calendar"
 kind = "tool"
-steps = ["see December|January|Sun", "tap 95.5 92", "see Event|Task|Title"]
+steps = ["see December|January|Sun", "tap 50 16.9", "see Cancel", "tap 53.5 57", "wait 1", "tap OK", "see 2025|2026|2027|2028|2029|2030", "tap 95.5 92", "see Event|Task|Title"]
 
 [[app]]
 name = "Aurora Store"
@@ -1191,3 +1191,9 @@ name = "Odeon"
 package = "fr.nihilus.music"
 kind = "media"
 steps = ["see No songs|unknown"]
+
+[[app]]
+name = "Automation"
+package = "com.jens.automation2"
+kind = "tool"
+steps = ["see Active location", "tap 62.2 10", "see Rule List", "tap 4.3 17.9", "see Rule name", "key Escape", "see Rule List"]

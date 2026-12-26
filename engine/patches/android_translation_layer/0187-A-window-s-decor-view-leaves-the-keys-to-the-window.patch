@@ -1,0 +1,48 @@
+From 8397bbdfa5a2109ebbf383763a4a84a0e94ca609 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 18:31:28 +0000
+Subject: [PATCH] A window's decor view leaves the keys to the window
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/android_view_Window.c   | 7 +++++--
+ src/api-impl-jni/widgets/WrapperWidget.c | 5 +++++
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/android_view_Window.c b/src/api-impl-jni/android_view_Window.c
+index 8198904..894ef6e 100644
+--- a/src/api-impl-jni/android_view_Window.c
++++ b/src/api-impl-jni/android_view_Window.c
+@@ -48,10 +48,13 @@ JNIEXPORT void JNICALL Java_android_view_Window_set_1jobject(JNIEnv *env, jclass
+ 	g_object_set_data(G_OBJECT(window), "jobject", _WEAK_REF(window_jobj));
+ }
+ 
+-/* the decor view of a window in another window (LocalActivityManager): that one's decor view takes the touches */
++/* the decor view of a window in another window (LocalActivityManager): that one's decor view takes the touches;
++ * the keys that this one's views leave go to its Window.Callback first */
+ JNIEXPORT void JNICALL Java_android_view_Window_native_1set_1embedded(JNIEnv *env, jclass this, jlong decor_widget)
+ {
+-	WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(decor_widget))))->touch_root = FALSE;
++	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(decor_widget))));
++	wrapper->touch_root = FALSE;
++	wrapper_widget_add_key_controller(wrapper, FALSE);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_Window_remove_1gtk_1background(JNIEnv *env, jobject this, jlong window)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index c79ce1a..6a2251f 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -1437,6 +1437,11 @@ static int find_view_traits(JNIEnv *env, jobject jobj)
+ 	if (_METHOD(class, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z") != _CACHED_METHOD(View__dispatchKeyEvent)
+ 	    || _METHOD(class, "onKeyDown", "(ILandroid/view/KeyEvent;)Z") != _CACHED_METHOD(View__onKeyDown))
+ 		traits |= VIEW_TAKES_KEYS;
++	/* the window gets the keys after its views, see Window.dispatchKeyEventFromNative() */
++	jclass decor_class = (*env)->FindClass(env, "android/view/Window$DecorView");
++	if ((*env)->IsAssignableFrom(env, class, decor_class))
++		traits &= ~VIEW_TAKES_KEYS;
++	(*env)->DeleteLocalRef(env, decor_class);
+ 	if (_METHOD(class, "onGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(View__onGenericMotionEvent)
+ 	    || _METHOD(class, "dispatchGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(View__dispatchGenericMotionEvent))
+ 		traits |= VIEW_TAKES_GENERIC_MOTION;

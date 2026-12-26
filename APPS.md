@@ -22,6 +22,7 @@ Working now: 193 of 193 on x86 and 190 of 190 on ARM.
 | ArrowLoop | 3.3.8 | works | works |
 | Aurora Store | 4.8.6 | works | works |
 | AusweisApp | 2.5.5 | works | works |
+| Automation |  | not tested | not tested |
 | Backlog Tracker | 1.2.8 | works | works |
 | Breathly | 2.2.0 | works | works |
 | Breezy Weather | 6.2.3_freenet | works | works |

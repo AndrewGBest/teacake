@@ -1,0 +1,213 @@
+From 5bd96f6c51b018c4c934bdb88b7e01b063277ac4 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 18:25:50 +0000
+Subject: [PATCH] Text views and layouts take the look of any span from its
+ updateDrawState()
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/text/android_text_Layout.c | 22 +++++++
+ src/api-impl/android/graphics/Typeface.java |  5 ++
+ src/api-impl/android/text/Layout.java       | 21 +++++++
+ src/api-impl/android/widget/TextView.java   | 64 ++++++++++++++++++++-
+ 4 files changed, 110 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/text/android_text_Layout.c b/src/api-impl-jni/text/android_text_Layout.c
+index 1bd88fe..2a44051 100644
+--- a/src/api-impl-jni/text/android_text_Layout.c
++++ b/src/api-impl-jni/text/android_text_Layout.c
+@@ -89,6 +89,12 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1add_1attribute(JNIEnv *e
+ 		case 8: // StaticLayout.Builder.setHyphenationFrequency(): a hyphen where a word is broken
+ 			attr = pango_attr_insert_hyphens_new(value != 0);
+ 			break;
++		case 9: // the weight of a typeface
++			attr = pango_attr_weight_new(CLAMP((int)value, 100, 1000));
++			break;
++		case 10: // TextPaint.baselineShift
++			attr = pango_attr_rise_new(value * PANGO_SCALE);
++			break;
+ 	}
+ 	guint start_index = utf16_to_byte_offset(text, start);
+ 	guint end_index = start_index + utf16_to_byte_offset(text + start_index, end - start);
+@@ -101,6 +107,22 @@ JNIEXPORT void JNICALL Java_android_text_Layout_native_1add_1attribute(JNIEnv *e
+ 	pango_attr_list_unref(attrs);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_text_Layout_native_1add_1family(JNIEnv *env, jclass class, jlong layout, jint start, jint end, jstring family_jstr)
++{
++	PangoLayout *pango_layout = PANGO_LAYOUT(_PTR(layout));
++	const char *text = pango_layout_get_text(pango_layout);
++	PangoAttrList *attrs = pango_layout_get_attributes(pango_layout);
++	attrs = attrs ? pango_attr_list_ref(attrs) : pango_attr_list_new();
++	const char *family = (*env)->GetStringUTFChars(env, family_jstr, NULL);
++	PangoAttribute *attr = pango_attr_family_new(family);
++	(*env)->ReleaseStringUTFChars(env, family_jstr, family);
++	attr->start_index = utf16_to_byte_offset(text, start);
++	attr->end_index = attr->start_index + utf16_to_byte_offset(text + attr->start_index, end - start);
++	pango_attr_list_insert(attrs, attr);
++	pango_layout_set_attributes(pango_layout, attrs);
++	pango_attr_list_unref(attrs);
++}
++
+ /* the placeholder of a ReplacementSpan at offset (its U+FFFC): Pango leaves a gap of width and of the span's
+  * ascent and descent for it (PangoAttrShape), Layout.draw() has the span draw there */
+ JNIEXPORT void JNICALL Java_android_text_Layout_native_1add_1placeholder(JNIEnv *env, jclass class, jlong layout, jint offset, jint width, jint ascent, jint descent)
+diff --git a/src/api-impl/android/graphics/Typeface.java b/src/api-impl/android/graphics/Typeface.java
+index ee0449b..9d90a09 100644
+--- a/src/api-impl/android/graphics/Typeface.java
++++ b/src/api-impl/android/graphics/Typeface.java
+@@ -188,6 +188,11 @@ public class Typeface {
+ 	private int baseWeight = 400;
+ 	private int style = NORMAL;
+ 
++	/** @hide ATL: the name Pango knows it by, null for its default font */
++	public String atlFamily() {
++		return family;
++	}
++
+ 	private static native String native_register_font(String path, int[] style);
+ 
+ 	/* makes a font file known to Pango; returns null when it cannot be read as a font */
+diff --git a/src/api-impl/android/text/Layout.java b/src/api-impl/android/text/Layout.java
+index b440fe3..c94dfce 100644
+--- a/src/api-impl/android/text/Layout.java
++++ b/src/api-impl/android/text/Layout.java
+@@ -283,6 +283,24 @@ public class Layout {
+ 					native_add_attribute(pango, ATTR_UNDERLINE, start, end, 0, 0);
+ 				if (wp.isStrikeThruText() && !paint.isStrikeThruText())
+ 					native_add_attribute(pango, ATTR_STRIKETHROUGH, start, end, 0, 0);
++				if (wp.getTextSize() != paint.getTextSize() && paint.getTextSize() > 0)
++					native_add_attribute(pango, ATTR_SCALE, start, end, 0, wp.getTextSize() / paint.getTextSize());
++				if (wp.baselineShift != paint.baselineShift)
++					native_add_attribute(pango, ATTR_RISE, start, end, 0, paint.baselineShift - wp.baselineShift);
++				final Typeface typeface = wp.getTypeface();
++				if (typeface != null && !typeface.equals(paint.getTypeface())) {
++					final Typeface before = paint.getTypeface() != null ? paint.getTypeface() : Typeface.DEFAULT;
++					if (typeface.atlFamily() != null && !typeface.atlFamily().equals(before.atlFamily()))
++						native_add_family(pango, start, end, typeface.atlFamily());
++					if (typeface.getWeight() != before.getWeight())
++						native_add_attribute(pango, ATTR_WEIGHT, start, end, 0, typeface.getWeight());
++					if (typeface.isItalic() && !before.isItalic())
++						native_add_attribute(pango, ATTR_ITALIC, start, end, 0, 0);
++				}
++				if (wp.isFakeBoldText() && !paint.isFakeBoldText())
++					native_add_attribute(pango, ATTR_BOLD, start, end, 0, 0);
++				if (wp.getTextSkewX() < 0 && paint.getTextSkewX() == 0)
++					native_add_attribute(pango, ATTR_ITALIC, start, end, 0, 0);
+ 			}
+ 		}
+ 		applyReplacements(pango, base, from, to);
+@@ -297,6 +315,8 @@ public class Layout {
+ 	private static final int ATTR_UNDERLINE = 6;
+ 	private static final int ATTR_STRIKETHROUGH = 7;
+ 	private static final int ATTR_HYPHENS = 8;
++	private static final int ATTR_WEIGHT = 9;
++	private static final int ATTR_RISE = 10;
+ 
+ 	/* --- paragraph mode ---
+ 	 * AOSP StaticLayout lays out each paragraph on its own: its LeadingMarginSpans narrow it and Layout.drawText()
+@@ -1478,6 +1498,7 @@ public class Layout {
+ 	protected static native long native_constructor(String text, long paint, int width);
+ 	/* start and end in UTF-16 units of the text; color as ARGB, size in pixels, scale as factor */
+ 	private static native void native_add_attribute(long layout, int type, int start, int end, int color, float value);
++	private static native void native_add_family(long layout, int start, int end, String family);
+ 	private static native void native_add_placeholder(long layout, int offset, int width, int ascent, int descent);
+ 	private static native boolean native_get_placeholder(long layout, int offset, float[] place);
+ 	private static native void native_get_line_metrics(long layout, int line, int[] metrics);
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 933db8a..dc25fd6 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -644,7 +644,6 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 			bounds.add(Math.max(0, Math.min(text.getSpanStart(span), text.length())));
+ 			bounds.add(Math.max(0, Math.min(text.getSpanEnd(span), text.length())));
+ 		}
+-		int linkColor = getLinkTextColors().getColorForState(getDrawableState(), getLinkTextColors().getDefaultColor());
+ 		StringBuilder markup = new StringBuilder();
+ 		int replacedUntil = 0;
+ 		Integer start = bounds.first();
+@@ -658,7 +657,13 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 				String attrs = null;
+ 				if (span instanceof ClickableSpan) {
+ 					tag = "a";
+-					attrs = String.format("href=\"%d\"><span %s underline=\"single\"", Arrays.asList(linkSpans).indexOf(span), pangoColor(linkColor));
++					TextPaint wp = spanPaint();
++					span.updateDrawState(wp);
++					attrs = String.format("href=\"%d\"><span %s underline=\"%s\"%s", Arrays.asList(linkSpans).indexOf(span), pangoColor(wp.getColor()),
++					                      wp.isUnderlineText() ? "single" : "none", paintChanges(wp, false));
++				} else if (span instanceof StyleSpan && ((StyleSpan)span).getStyle() == Typeface.BOLD_ITALIC) {
++					tag = "span";
++					attrs = "font_weight=\"bold\" font_style=\"italic\"";
+ 				} else if (span instanceof StyleSpan && (((StyleSpan)span).getStyle() & Typeface.BOLD) != 0) {
+ 					tag = "b";
+ 				} else if (span instanceof StyleSpan && (((StyleSpan)span).getStyle() & Typeface.ITALIC) != 0) {
+@@ -707,6 +712,15 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 				} else if (span instanceof TypefaceSpan && ((TypefaceSpan)span).getFamily() != null) {
+ 					tag = "span";
+ 					attrs = "font_family=\"" + ((TypefaceSpan)span).getFamily().replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;") + "\"";
++				} else if (!(span instanceof ReplacementSpan)) {
++					/* any other span, often one of the app, draws through updateDrawState() as in AOSP's TextLine */
++					TextPaint wp = spanPaint();
++					span.updateDrawState(wp);
++					String changes = paintChanges(wp, true);
++					if (!changes.isEmpty()) {
++						tag = "span";
++						attrs = changes.trim();
++					}
+ 				}
+ 				if (tag == null)
+ 					continue;
+@@ -748,6 +762,52 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		return markup.toString();
+ 	}
+ 
++	/* the paint that a span changes */
++	private TextPaint spanPaint() {
++		TextPaint wp = new TextPaint();
++		wp.set(getPaint());
++		wp.setColor(getCurrentTextColor());
++		wp.linkColor = getLinkTextColors().getColorForState(getDrawableState(), getLinkTextColors().getDefaultColor());
++		wp.drawableState = getDrawableState();
++		wp.bgColor = 0;
++		wp.baselineShift = 0;
++		return wp;
++	}
++
++	/* what a span has changed of spanPaint(), as attributes of Pango's markup, each after a space */
++	private String paintChanges(TextPaint wp, boolean colorAndUnderline) {
++		final TextPaint base = getPaint();
++		StringBuilder sb = new StringBuilder();
++		if (colorAndUnderline && wp.getColor() != getCurrentTextColor())
++			sb.append(' ').append(pangoColor(wp.getColor()));
++		if (colorAndUnderline && wp.isUnderlineText() && !base.isUnderlineText())
++			sb.append(" underline=\"single\"");
++		if (wp.isStrikeThruText() && !base.isStrikeThruText())
++			sb.append(" strikethrough=\"true\"");
++		if (wp.bgColor != 0)
++			sb.append(String.format(" background=\"#%06x\" bgalpha=\"%d\"", wp.bgColor & 0xffffff, Math.max(1, (wp.bgColor >>> 24) * 65535 / 255)));
++		if (wp.getTextSize() != base.getTextSize() && base.getTextSize() > 0)
++			sb.append(String.format(Locale.ROOT, " size=\"%d%%\"", Math.max(1, Math.round(wp.getTextSize() * 100 / base.getTextSize()))));
++		if (wp.baselineShift != 0)
++			sb.append(" rise=\"").append(-wp.baselineShift * 1024 /* PANGO_SCALE */).append('"');
++		final Typeface typeface = wp.getTypeface();
++		if (typeface != null && !typeface.equals(base.getTypeface())) {
++			final Typeface before = base.getTypeface() != null ? base.getTypeface() : Typeface.DEFAULT;
++			final String family = typeface.atlFamily();
++			if (family != null && !family.equals(before.atlFamily()))
++				sb.append(" font_family=\"").append(family.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")).append('"');
++			if (typeface.getWeight() != before.getWeight())
++				sb.append(" font_weight=\"").append(Math.max(100, Math.min(1000, typeface.getWeight()))).append('"');
++			if (typeface.isItalic() != before.isItalic())
++				sb.append(" font_style=\"").append(typeface.isItalic() ? "italic" : "normal").append('"');
++		}
++		if (wp.isFakeBoldText() && !base.isFakeBoldText() && sb.indexOf("font_weight") < 0)
++			sb.append(" font_weight=\"bold\"");
++		if (wp.getTextSkewX() < 0 && base.getTextSkewX() == 0 && sb.indexOf("font_style") < 0)
++			sb.append(" font_style=\"italic\"");
++		return sb.toString();
++	}
++
+ 	/* with its own alpha, otherwise GTK draws the span with the alpha of the text color */
+ 	private static String pangoColor(int color) {
+ 		return String.format("foreground=\"#%06x\" fgalpha=\"%d\"", color & 0xffffff, Math.max(1, (color >>> 24) * 65535 / 255));

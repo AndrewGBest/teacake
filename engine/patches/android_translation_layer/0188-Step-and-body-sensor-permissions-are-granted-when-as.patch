@@ -1,0 +1,26 @@
+From 2b14de95ab24775bb98f47c0772c7b73b6fb898b Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 18:40:24 +0000
+Subject: [PATCH] Step and body sensor permissions are granted when asked for
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/content/pm/PackageManager.java | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 559abbd..2bc0bfa 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2675,6 +2675,10 @@ public class PackageManager {
+ 			case "android.permission.READ_CONTACTS":
+ 			case "android.permission.WRITE_CONTACTS":
+ 				return requestedPermissions(pkgName).contains(permName) ? PERMISSION_GRANTED : PERMISSION_DENIED;
++			/* there are no sensors for steps or the heart to keep from the app (hasSystemFeature()), and some close without it */
++			case "android.permission.ACTIVITY_RECOGNITION":
++			case "android.permission.BODY_SENSORS":
++				return requestedPermissions(pkgName).contains(permName) ? PERMISSION_GRANTED : PERMISSION_DENIED;
+ 			/* calls go to the desktop's dialer (tel: link), which asks the user itself */
+ 			case "android.permission.CALL_PHONE":
+ 				return ATLLoadedApp.getPrimaryApplication().pkg.requestedPermissions.contains(permName) ? PERMISSION_GRANTED : PERMISSION_DENIED;

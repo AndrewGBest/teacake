@@ -1,0 +1,2158 @@
+From 0c297c9fcfd9c6c2c8335cc23588ff38b4f808f5 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 18:14:13 +0000
+Subject: [PATCH] DatePicker's wheels, activities inside tabs, scrolling from
+ computeScroll()
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/android_view_Window.c        |   8 +
+ src/api-impl-jni/widgets/WrapperWidget.c      |  17 +-
+ src/api-impl-jni/widgets/WrapperWidget.h      |   2 +
+ .../widgets/android_widget_DatePicker.c       |  16 +-
+ src/api-impl/android/app/Activity.java        |  73 ++-
+ src/api-impl/android/app/ActivityGroup.java   |  77 ++-
+ .../android/app/LocalActivityManager.java     | 252 +++++--
+ src/api-impl/android/app/TabActivity.java     |  18 +-
+ src/api-impl/android/view/Window.java         |  18 +-
+ src/api-impl/android/widget/CalendarView.java |   4 +-
+ src/api-impl/android/widget/DatePicker.java   | 268 +++++---
+ .../widget/DatePickerCalendarDelegate.java    | 178 +++++
+ .../widget/DatePickerSpinnerDelegate.java     | 619 ++++++++++++++++++
+ src/api-impl/meson.build                      |   2 +
+ 14 files changed, 1348 insertions(+), 204 deletions(-)
+ create mode 100644 src/api-impl/android/widget/DatePickerCalendarDelegate.java
+ create mode 100644 src/api-impl/android/widget/DatePickerSpinnerDelegate.java
+
+diff --git a/src/api-impl-jni/android_view_Window.c b/src/api-impl-jni/android_view_Window.c
+index abfe76b..8198904 100644
+--- a/src/api-impl-jni/android_view_Window.c
++++ b/src/api-impl-jni/android_view_Window.c
+@@ -3,6 +3,8 @@
+ #include "defines.h"
+ #include "util.h"
+ 
++#include "widgets/WrapperWidget.h"
++
+ #include "generated_headers/android_view_Window.h"
+ 
+ JNIEXPORT void JNICALL Java_android_view_Window_set_1title(JNIEnv *env, jobject this, jlong window, jstring title_jstr)
+@@ -46,6 +48,12 @@ JNIEXPORT void JNICALL Java_android_view_Window_set_1jobject(JNIEnv *env, jclass
+ 	g_object_set_data(G_OBJECT(window), "jobject", _WEAK_REF(window_jobj));
+ }
+ 
++/* the decor view of a window in another window (LocalActivityManager): that one's decor view takes the touches */
++JNIEXPORT void JNICALL Java_android_view_Window_native_1set_1embedded(JNIEnv *env, jclass this, jlong decor_widget)
++{
++	WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(decor_widget))))->touch_root = FALSE;
++}
++
+ JNIEXPORT void JNICALL Java_android_view_Window_remove_1gtk_1background(JNIEnv *env, jobject this, jlong window)
+ {
+ 	if (GTK_IS_WINDOW(_PTR(window)))
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 0e33401..c79ce1a 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -187,7 +187,9 @@ void wrapper_widget_allocate(GtkWidget *widget, int width, int height, int basel
+ 
+ 		JNIEnv *env;
+ 		(*wrapper->jvm)->GetEnv(wrapper->jvm, (void **)&env, JNI_VERSION_1_6);
++		wrapper->computing_scroll = true;
+ 		J__View__computeScroll(env, wrapper->jobj);
++		wrapper->computing_scroll = false;
+ 		if ((*env)->ExceptionCheck(env)) {
+ 			(*env)->ExceptionDescribe(env);
+ 			(*env)->ExceptionClear(env);
+@@ -783,6 +785,13 @@ void wrapper_widget_set_animating(WrapperWidget *wrapper, gboolean animating)
+ 	}
+ }
+ 
++static gboolean scroll_on(GtkWidget *widget, GdkFrameClock *frame_clock, gpointer user_data)
++{
++	WRAPPER_WIDGET(widget)->scroll_goes_on = false;
++	gtk_widget_queue_allocate(widget);
++	return G_SOURCE_REMOVE;
++}
++
+ void wrapper_widget_queue_draw(WrapperWidget *wrapper)
+ {
+ 	wrapper->view_changed = TRUE;
+@@ -795,7 +804,13 @@ void wrapper_widget_queue_draw(WrapperWidget *wrapper)
+ 	if (wrapper->child)
+ 		gtk_widget_queue_draw(wrapper->child);
+ 	if (wrapper->have_custom_computeScroll) {
+-		atl_safe_gtk_widget_queue_allocate(GTK_WIDGET(wrapper));
++		if (!wrapper->computing_scroll) {
++			atl_safe_gtk_widget_queue_allocate(GTK_WIDGET(wrapper));
++		} else if (!wrapper->scroll_goes_on) {
++			/* GTK takes no request for an allocation from within the allocation */
++			wrapper->scroll_goes_on = true;
++			gtk_widget_add_tick_callback(GTK_WIDGET(wrapper), scroll_on, NULL, NULL);
++		}
+ 	}
+ }
+ 
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index fb2427f..d53eb54 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -40,6 +40,8 @@ struct _WrapperWidget {
+ 	int view_node_width, view_node_height;
+ 	GskRenderNode *view_node;
+ 	bool have_custom_computeScroll;
++	bool computing_scroll;
++	bool scroll_goes_on; // computeScroll() invalidated the view: it comes again with the next frame
+ 	/* elevation shadow around the view's outline, drawn when shadow_z > 0 */
+ 	graphene_rect_t shadow_rect;
+ 	float shadow_radius;
+diff --git a/src/api-impl-jni/widgets/android_widget_DatePicker.c b/src/api-impl-jni/widgets/android_widget_DatePicker.c
+index 9a8486c..14b180a 100644
+--- a/src/api-impl-jni/widgets/android_widget_DatePicker.c
++++ b/src/api-impl-jni/widgets/android_widget_DatePicker.c
+@@ -7,7 +7,7 @@
+ 
+ #include "../generated_headers/android_widget_Button.h"
+ 
+-JNIEXPORT jlong JNICALL Java_android_widget_DatePicker_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
++JNIEXPORT jlong JNICALL Java_android_widget_DatePickerCalendarDelegate_native_1constructor(JNIEnv *env, jobject this, jobject context, jobject attrs)
+ {
+ 	GtkWidget *wrapper = g_object_ref_sink(wrapper_widget_new());
+ 	GtkWidget *calendar = gtk_calendar_new();
+@@ -23,7 +23,7 @@ static void day_selected_cb(GtkWidget *calendar, gpointer user_data)
+ 	JNIEnv *env = get_jni_env();
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(calendar));
+ 
+-	J__DatePicker__onDateChange(env, wrapper->jobj);
++	J__DatePickerCalendarDelegate__onDateChange(env, wrapper->jobj);
+ 
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+@@ -31,7 +31,7 @@ static void day_selected_cb(GtkWidget *calendar, gpointer user_data)
+ 	}
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_DatePicker_nativeSetOnDateChangedListener(JNIEnv *env, jobject this, jlong widget_ptr)
++JNIEXPORT void JNICALL Java_android_widget_DatePickerCalendarDelegate_nativeSetOnDateChangedListener(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+ 	GtkWidget *calendar = GTK_WIDGET(_PTR(widget_ptr));
+ 	g_signal_handlers_disconnect_matched(calendar, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, day_selected_cb, NULL);
+@@ -39,25 +39,25 @@ JNIEXPORT void JNICALL Java_android_widget_DatePicker_nativeSetOnDateChangedList
+ 	g_signal_connect(calendar, "day-selected", G_CALLBACK(day_selected_cb), NULL);
+ }
+ 
+-JNIEXPORT jint JNICALL Java_android_widget_DatePicker_nativeGetYear(JNIEnv *env, jobject this, jlong widget_ptr)
++JNIEXPORT jint JNICALL Java_android_widget_DatePickerCalendarDelegate_nativeGetYear(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+ 	GtkCalendar *calendar = _PTR(widget_ptr);
+ 	return gtk_calendar_get_year(calendar);
+ }
+ 
+-JNIEXPORT jint JNICALL Java_android_widget_DatePicker_nativeGetMonth(JNIEnv *env, jobject this, jlong widget_ptr)
++JNIEXPORT jint JNICALL Java_android_widget_DatePickerCalendarDelegate_nativeGetMonth(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+ 	GtkCalendar *calendar = _PTR(widget_ptr);
+ 	return gtk_calendar_get_month(calendar);
+ }
+ 
+-JNIEXPORT jint JNICALL Java_android_widget_DatePicker_nativeGetDay(JNIEnv *env, jobject this, jlong widget_ptr)
++JNIEXPORT jint JNICALL Java_android_widget_DatePickerCalendarDelegate_nativeGetDay(JNIEnv *env, jobject this, jlong widget_ptr)
+ {
+ 	GtkCalendar *calendar = _PTR(widget_ptr);
+ 	return gtk_calendar_get_day(calendar);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_DatePicker_nativeUpdateDate(JNIEnv *env, jobject this, jlong widget_ptr, jint year, jint month, jint day)
++JNIEXPORT void JNICALL Java_android_widget_DatePickerCalendarDelegate_nativeUpdateDate(JNIEnv *env, jobject this, jlong widget_ptr, jint year, jint month, jint day)
+ {
+ 	GtkCalendar *calendar = _PTR(widget_ptr);
+ 	gtk_calendar_set_year(calendar, year);
+@@ -65,7 +65,7 @@ JNIEXPORT void JNICALL Java_android_widget_DatePicker_nativeUpdateDate(JNIEnv *e
+ 	gtk_calendar_set_day(calendar, day);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_widget_DatePicker_nativeSetDark(JNIEnv *env, jobject this, jlong widget_ptr, jboolean dark)
++JNIEXPORT void JNICALL Java_android_widget_DatePickerCalendarDelegate_nativeSetDark(JNIEnv *env, jobject this, jlong widget_ptr, jboolean dark)
+ {
+ 	static GtkCssProvider *css = NULL;
+ 	GtkWidget *calendar = GTK_WIDGET(_PTR(widget_ptr));
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 5902c01..f014d53 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -99,11 +99,32 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	 * (AOSP: ActivityResultItem, ActivityThread.handleSendResult()) */
+ 	private ArrayList<ResultInfo> mPendingResults;
+ 
++	/* AOSP: the activity whose window holds this one (LocalActivityManager), null for one with a window of its own */
++	private Activity mParent;
++
++	/** AOSP ActivityThread.startActivityNow(), Activity.attach(): an activity in a window of its parent */
++	static Activity createChild(Activity parent, Intent intent) throws ReflectiveOperationException {
++		Activity activity = ATLLoadedApp.getPrimaryApplication().createActivity(intent.getComponent().getClassName(), intent);
++		activity.mParent = parent;
++		activity.window.setContainer(parent.window);
++		return activity;
++	}
++
++	/* the activity with the window that this one is in */
++	private Activity topLevel() {
++		Activity activity = this;
++		while (activity.mParent != null)
++			activity = activity.mParent;
++		return activity;
++	}
++
+ 	private static final class ResultInfo {
++		final Activity target; // the one that asked, or a child of the one that gets the results
+ 		final int requestCode;
+ 		final int resultCode;
+ 		final Intent data;
+-		ResultInfo(int requestCode, int resultCode, Intent data) {
++		ResultInfo(Activity target, int requestCode, int resultCode, Intent data) {
++			this.target = target;
+ 			this.requestCode = requestCode;
+ 			this.resultCode = resultCode;
+ 			this.data = data;
+@@ -511,7 +532,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	}
+ 
+ 	protected void onResume() {
+-		android.atl.ATLViewDump.resumed(this); // debugging aid (atl-doctor)
++		android.atl.ATLViewDump.resumed(topLevel()); // debugging aid (atl-doctor)
+ 		Slog.i(TAG, "- onResume - yay!");
+ 
+ 		dispatchActivityResumed();
+@@ -672,10 +693,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	/* what finish() of the started activity does in ActivityRecord.finishIfPossible(): queue the result for
+ 	 * the activity that started it */
+ 	private void addPendingResult(int requestCode, int resultCode, Intent data) {
+-		synchronized (this) {
+-			if (mPendingResults == null)
+-				mPendingResults = new ArrayList<ResultInfo>();
+-			mPendingResults.add(new ResultInfo(requestCode, resultCode, data));
++		Activity receiver = topLevel();
++		synchronized (receiver) {
++			if (receiver.mPendingResults == null)
++				receiver.mPendingResults = new ArrayList<ResultInfo>();
++			receiver.mPendingResults.add(new ResultInfo(this, requestCode, resultCode, data));
+ 		}
+ 	}
+ 
+@@ -692,7 +714,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 			return;
+ 		for (ResultInfo ri : results) {
+ 			try {
+-				dispatchActivityResult(null, ri.requestCode, ri.resultCode, ri.data, "ACTIVITY_RESULT");
++				ri.target.dispatchActivityResult(null, ri.requestCode, ri.resultCode, ri.data, "ACTIVITY_RESULT");
+ 			} catch (Exception e) {
+ 				throw new RuntimeException("Failure delivering result " + ri.resultCode + " (request " + ri.requestCode
+ 				                           + ") to activity " + getComponentName().toShortString() + ": " + e.toString(), e);
+@@ -806,7 +828,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 					nativePauseCurrentActivity(intent);
+ 					final Activity activity;
+ 					try {
+-						activity = internalCreateActivity(intent.getComponent().getClassName(), getWindow().native_window, intent);
++						activity = internalCreateActivity(intent.getComponent().getClassName(), topLevel().getWindow().native_window, intent);
+ 					} catch (ReflectiveOperationException e) {
+ 						nativeResumeCurrentActivity();
+ 						deliverActivityResult(requestCode, 0 /*RESULT_CANCELED*/, new Intent());
+@@ -1024,6 +1046,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	 * nothing */
+ 	@Export
+ 	public void finish() {
++		if (mParent != null) {
++			mParent.finishFromChild(this);
++			return;
++		}
+ 		int resultCode;
+ 		Intent resultData;
+ 		synchronized (this) {
+@@ -1095,6 +1121,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		return null;
+ 	}
+ 
++	void setLastNonConfigurationInstance(Object instance) {
++		if (instance == null)
++			return;
++		mLastNonConfigurationInstances = new NonConfigurationInstances();
++		mLastNonConfigurationInstances.activity = instance;
++	}
++
+ 	HashMap<String, Object> getLastNonConfigurationChildInstances() {
+ 		return mLastNonConfigurationInstances != null
+ 		    ? mLastNonConfigurationInstances.children : null;
+@@ -1396,6 +1429,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 				win.setTitle(title);
+ 			if (mActionBar != null)
+ 				mActionBar.setWindowTitle(title);
++			if (mParent != null)
++				mParent.onChildTitleChanged(this, title);
+ 		}
+ 	}
+ 
+@@ -1517,6 +1552,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	/* the relaunch of the activity for a configuration change (ActivityThread.handleRelaunchActivity()
+ 	 * with configChanges) */
+ 	private void recreate(int configChanges) {
++		if (mParent != null)
++			throw new IllegalStateException("Can only be called on top-level activity");
+ 		mConfigChangeFlags |= configChanges;
+ 		mChangingConfigurations = true;
+ 		new Handler(Looper.getMainLooper()).post(new Runnable() {
+@@ -1592,6 +1629,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	 * change, otherwise ActivityThread.shouldReportChange() decides on onConfigurationChanged(). */
+ 	@Export
+ 	void ensureActivityConfiguration() {
++		if (mParent != null)
++			return; // the activity with the window follows it
+ 		followOrientation(isPortraitOnly());
+ 		ensureActivityConfiguration(getResources().getConfiguration());
+ 	}
+@@ -1652,7 +1691,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		return (~handledConfigChanges & diff) == 0;
+ 	}
+ 
+-	private Bundle performSaveInstanceState() {
++	Bundle performSaveInstanceState() {
+ 		Bundle outState = new Bundle();
+ 		dispatchActivityPreSaveInstanceState(outState);
+ 		onSaveInstanceState(outState);
+@@ -1699,7 +1738,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	}
+ 
+ 	public final Activity getParent() {
+-		return null;
++		return mParent;
+ 	}
+ 
+ 	public boolean hasWindowFocus() {
+@@ -2415,7 +2454,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 
+ 	/* called from native code instead of onCreate() etc., with the pre and post callbacks around them */
+ 	@Export
+-	private void performCreate(Bundle savedInstanceState) {
++	void performCreate(Bundle savedInstanceState) {
+ 		mFragments.attachHost(null /*parent*/);
+ 		mCanEnterPictureInPicture = true;
+ 		mCurrentConfig = new Configuration(getResources().getConfiguration());
+@@ -2457,7 +2496,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	}
+ 
+ 	@Export
+-	private void performStart() {
++	void performStart() {
+ 		dispatchActivityPreStarted();
+ 		mFragments.noteStateNotSaved();
+ 		mFragments.execPendingActions();
+@@ -2527,7 +2566,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 
+ 	/* like AOSP: a stopped activity that comes back gets onRestart() before onStart() */
+ 	@Export
+-	private void performRestart() {
++	void performRestart() {
+ 		mCanEnterPictureInPicture = true;
+ 		/* AOSP performRestart(): the cursors that were deactivated when the activity stopped, or that changed,
+ 		 * are requeried; one that cannot be requeried fails an app targeting API 14 and later */
+@@ -2551,7 +2590,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	}
+ 
+ 	@Export
+-	private void performResume() {
++	void performResume() {
+ 		android.app.usage.UsageStatsManager.reportEvent(this, android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED);
+ 		/* the activities of an app share one GtkWindow, which knows only the Window of the activity that
+ 		 * registered last (weakly, and that one is gone once its activity has finished): the lookup of a
+@@ -2572,7 +2611,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	}
+ 
+ 	@Export
+-	private void performPause() {
++	void performPause() {
+ 		dispatchActivityPrePaused();
+ 		mFragments.dispatchPause();
+ 		onPause();
+@@ -2584,7 +2623,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	/* like AOSP's callActivityOnStop(): unless it is finishing, the activity saves its state when it is
+ 	 * stopped, after onStop() for apps targeting API 28 and later, before it for older ones */
+ 	@Export
+-	private void performStop(boolean saveState) {
++	void performStop(boolean saveState) {
+ 		// Disallow entering picture-in-picture after the activity has been stopped
+ 		mCanEnterPictureInPicture = false;
+ 		saveState = saveState && !finishing;
+@@ -2633,7 +2672,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	}
+ 
+ 	@Export
+-	private void performDestroy() {
++	void performDestroy() {
+ 		/* destroyed without finish() (its window closed): the starter in another process gets RESULT_CANCELED */
+ 		if (remoteCaller != null && !finishing)
+ 			remoteCaller.finished(RESULT_CANCELED, null);
+diff --git a/src/api-impl/android/app/ActivityGroup.java b/src/api-impl/android/app/ActivityGroup.java
+index 191353f..e9b1e90 100644
+--- a/src/api-impl/android/app/ActivityGroup.java
++++ b/src/api-impl/android/app/ActivityGroup.java
+@@ -1,11 +1,82 @@
+ package android.app;
+ 
++import android.os.Bundle;
++import java.util.HashMap;
++
++/** AOSP ActivityGroup: a screen that contains and runs other activities, see {@link LocalActivityManager} */
++@Deprecated
+ public class ActivityGroup extends Activity {
+-	public ActivityGroup() {}
++	private static final String STATES_KEY = "android:states";
++
++	protected LocalActivityManager mLocalActivityManager;
++
++	public ActivityGroup() {
++		this(true);
++	}
++
++	public ActivityGroup(boolean singleActivityMode) {
++		mLocalActivityManager = new LocalActivityManager(this, singleActivityMode);
++	}
+ 
+-	public ActivityGroup(boolean singleActivityMode) {}
++	@Override
++	protected void onCreate(Bundle savedInstanceState) {
++		super.onCreate(savedInstanceState);
++		mLocalActivityManager.dispatchCreate(savedInstanceState != null ? savedInstanceState.getBundle(STATES_KEY) : null);
++	}
++
++	@Override
++	protected void onResume() {
++		super.onResume();
++		mLocalActivityManager.dispatchResume();
++	}
++
++	@Override
++	protected void onSaveInstanceState(Bundle outState) {
++		super.onSaveInstanceState(outState);
++		Bundle state = mLocalActivityManager.saveInstanceState();
++		if (state != null)
++			outState.putBundle(STATES_KEY, state);
++	}
++
++	@Override
++	protected void onPause() {
++		super.onPause();
++		mLocalActivityManager.dispatchPause(isFinishing());
++	}
++
++	@Override
++	protected void onStop() {
++		super.onStop();
++		mLocalActivityManager.dispatchStop();
++	}
++
++	@Override
++	protected void onDestroy() {
++		super.onDestroy();
++		mLocalActivityManager.dispatchDestroy(isFinishing());
++	}
++
++	@Override
++	HashMap<String, Object> onRetainNonConfigurationChildInstances() {
++		return mLocalActivityManager.dispatchRetainNonConfigurationInstance();
++	}
++
++	/* AOSP: the Back key goes to the focused view and so to the activity it is in; here Back comes to the activity with
++	 * the window */
++	@Override
++	public void onBackPressed() {
++		Activity child = getCurrentActivity();
++		if (child != null)
++			child.onBackPressed();
++		else
++			super.onBackPressed();
++	}
+ 
+ 	public Activity getCurrentActivity() {
+-		return this;
++		return mLocalActivityManager.getCurrentActivity();
++	}
++
++	public final LocalActivityManager getLocalActivityManager() {
++		return mLocalActivityManager;
+ 	}
+ }
+diff --git a/src/api-impl/android/app/LocalActivityManager.java b/src/api-impl/android/app/LocalActivityManager.java
+index 7370d7d..372a5c3 100644
+--- a/src/api-impl/android/app/LocalActivityManager.java
++++ b/src/api-impl/android/app/LocalActivityManager.java
+@@ -1,24 +1,29 @@
+ package android.app;
+ 
++import android.content.ActivityNotFoundException;
+ import android.content.Intent;
++import android.content.pm.ActivityInfo;
+ import android.os.Bundle;
++import android.util.Log;
+ import android.view.Window;
+ import java.util.ArrayList;
+ import java.util.HashMap;
+ import java.util.Map;
+ 
+-/* AOSP frameworks/base/core/java/android/app/LocalActivityManager.java. ATL cannot run an Activity inside a
+- * parent's window (no ActivityThread, no Window per child), so the manager keeps AOSP's records, state machine
+- * and id bookkeeping, but an activity is never instantiated: startActivity() throws
+- * ActivityNotFoundException, so getActivity() and getCurrentActivity() find no activity, as in AOSP for an unknown id. */
++/**
++ * AOSP LocalActivityManager: activities that run inside the window of another one, usually in its tabs. Each has a Window
++ * without a GtkWindow (its container is the parent's), whose decor view the parent puts among its own views.
++ */
+ @Deprecated
+ public class LocalActivityManager {
+-	static final int RESTORED = 0;
+-	static final int INITIALIZING = 1;
+-	static final int CREATED = 2;
+-	static final int STARTED = 3;
+-	static final int RESUMED = 4;
+-	static final int DESTROYED = 5;
++	private static final String TAG = "LocalActivityManager";
++
++	static final int RESTORED = 0;     // State restored, but no startActivity().
++	static final int INITIALIZING = 1; // Ready to launch (after startActivity()).
++	static final int CREATED = 2;      // Created, not started or resumed.
++	static final int STARTED = 3;      // Created and started, not resumed.
++	static final int RESUMED = 4;      // Created started and resumed.
++	static final int DESTROYED = 5;    // No longer with us.
+ 
+ 	private static class LocalActivityRecord {
+ 		LocalActivityRecord(String _id, Intent _intent) {
+@@ -28,6 +33,9 @@ public class LocalActivityManager {
+ 
+ 		final String id;
+ 		Intent intent;
++		ActivityInfo activityInfo;
++		Activity activity;
++		Window window;
+ 		Bundle instanceState;
+ 		int curState = RESTORED;
+ 	}
+@@ -37,60 +45,176 @@ public class LocalActivityManager {
+ 	private final Map<String, LocalActivityRecord> mActivities = new HashMap<String, LocalActivityRecord>();
+ 	private final ArrayList<LocalActivityRecord> mActivityArray = new ArrayList<LocalActivityRecord>();
+ 	private boolean mSingleMode;
+-	private boolean mFinishing;
+ 	private int mCurState = INITIALIZING;
+ 
++	/**
++	 * @param parent the activity that holds the others
++	 * @param singleMode whether at most one of them is resumed at a time
++	 */
+ 	public LocalActivityManager(Activity parent, boolean singleMode) {
+ 		mParent = parent;
+ 		mSingleMode = singleMode;
+ 	}
+ 
++	private ActivityInfo resolveActivityInfo(Intent intent) {
++		ActivityInfo info = intent.resolveActivityInfo(mParent.getPackageManager(), 0);
++		if (info == null)
++			throw new ActivityNotFoundException("Unable to find activity for " + intent);
++		return info;
++	}
++
++	private void launch(LocalActivityRecord r) {
++		if (r.activityInfo == null)
++			r.activityInfo = resolveActivityInfo(r.intent);
++		Intent intent = new Intent(r.intent);
++		intent.setClassName(r.activityInfo.packageName, r.activityInfo.name);
++		try {
++			r.activity = Activity.createChild(mParent, intent);
++		} catch (ReflectiveOperationException e) {
++			throw new RuntimeException("Unable to instantiate activity " + intent.getComponent(), e);
++		}
++		HashMap<String, Object> retained = mParent.getLastNonConfigurationChildInstances();
++		if (retained != null)
++			r.activity.setLastNonConfigurationInstance(retained.get(r.id));
++		r.window = r.activity.getWindow();
++		Bundle state = r.instanceState;
++		r.instanceState = null;
++		r.activity.performCreate(state);
++		r.activity.performStart();
++		r.curState = STARTED;
++	}
++
+ 	private void moveToState(LocalActivityRecord r, int desiredState) {
+-		if (r.curState == RESTORED || r.curState == DESTROYED) {
++		if (r.curState == RESTORED || r.curState == DESTROYED)
++			return; // startActivity() has not yet been called, so nothing to do.
++
++		if (r.curState == INITIALIZING) {
++			launch(r);
++			if (desiredState == RESUMED) {
++				r.activity.performResume();
++				r.curState = RESUMED;
++			}
++			// Don't do anything more here: if this is being done as part of onCreate() of the group, the activity
++			// gets its state a little ahead of the group's, which catches up.
+ 			return;
+ 		}
+-		r.curState = desiredState;
++
++		if (r.curState == CREATED && desiredState > CREATED) {
++			r.activity.performRestart();
++			r.curState = STARTED;
++		}
++		if (r.curState == STARTED && desiredState == RESUMED) {
++			r.activity.performResume();
++			r.instanceState = null;
++			r.curState = RESUMED;
++		}
++		if (r.curState == RESUMED && desiredState < RESUMED) {
++			performPause(r);
++			r.curState = STARTED;
++		}
++		if (r.curState == STARTED && desiredState == CREATED) {
++			r.activity.performStop(false);
++			r.curState = CREATED;
++		}
++	}
++
++	private void performPause(LocalActivityRecord r) {
++		if (r.instanceState == null)
++			r.instanceState = r.activity.performSaveInstanceState();
++		r.activity.performPause();
+ 	}
+ 
++	/**
++	 * Starts an activity in the group, or gives a running one of the same id the new intent.
++	 *
++	 * @return the window of the activity, whose decor view the caller shows
++	 */
+ 	public Window startActivity(String id, Intent intent) {
+-		if (mCurState == INITIALIZING) {
++		if (mCurState == INITIALIZING)
+ 			throw new IllegalStateException("Activities can't be added until the containing group has been created.");
+-		}
++
++		boolean adding = false;
++		boolean sameIntent = false;
++		ActivityInfo aInfo = null;
++
+ 		LocalActivityRecord r = mActivities.get(id);
+ 		if (r == null) {
+ 			r = new LocalActivityRecord(id, intent);
++			adding = true;
++		} else if (r.intent != null) {
++			sameIntent = r.intent.filterEquals(intent);
++			if (sameIntent)
++				aInfo = r.activityInfo;
++		}
++		if (aInfo == null)
++			aInfo = resolveActivityInfo(intent);
++
++		// Pause the currently running activity if only a single activity is allowed to be running at a time.
++		if (mSingleMode && mResumed != null && mResumed != r && mCurState == RESUMED)
++			moveToState(mResumed, STARTED);
++
++		if (adding) {
+ 			mActivities.put(id, r);
+ 			mActivityArray.add(r);
+-		} else if (r.intent != null && r.intent.filterEquals(intent) && mCurState == RESUMED && mResumed == r) {
+-			r.intent = intent;
+-			return null;
++		} else if (r.activityInfo != null) {
++			// If the new activity is the same as the current one, then we may be able to reuse it.
++			if (aInfo == r.activityInfo || (aInfo.name.equals(r.activityInfo.name) && aInfo.packageName.equals(r.activityInfo.packageName))) {
++				boolean newIntent = aInfo.launchMode != ActivityInfo.LAUNCH_MULTIPLE || (intent.getFlags() & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0;
++				if (newIntent || sameIntent && (intent.getFlags() & Intent.FLAG_ACTIVITY_CLEAR_TOP) == 0) {
++					if (newIntent && r.activity != null)
++						r.activity.onNewIntent(intent);
++					r.intent = intent;
++					moveToState(r, mCurState);
++					if (mSingleMode)
++						mResumed = r;
++					return r.window;
++				}
++			}
++			// The new activity is different than the current one, or it is a multiple launch activity
++			performDestroy(r, true);
+ 		}
++
+ 		r.intent = intent;
+-		if (mSingleMode && mResumed != null && mResumed != r && mCurState == RESUMED) {
+-			moveToState(mResumed, STARTED);
+-		}
+ 		r.curState = INITIALIZING;
+-		// ATL cannot instantiate an Activity inside a parent window: like AOSP for an activity it cannot start
+-		// (LocalActivityManager.startActivityNow()), report it instead of returning a window
+-		throw new android.content.ActivityNotFoundException("Unable to start activity " + intent + " in a LocalActivityManager");
++		r.activityInfo = aInfo;
++		moveToState(r, mCurState);
++
++		if (mSingleMode)
++			mResumed = r;
++		return r.window;
++	}
++
++	private Window performDestroy(LocalActivityRecord r, boolean finish) {
++		Window win = r.window;
++		if (r.activity != null) {
++			if (r.curState == RESUMED)
++				performPause(r);
++			if (r.curState == RESUMED || r.curState == STARTED)
++				r.activity.performStop(false);
++			r.activity.performDestroy();
++		}
++		r.activity = null;
++		r.window = null;
++		if (finish)
++			r.instanceState = null;
++		r.curState = DESTROYED;
++		return win;
+ 	}
+ 
+ 	public Window destroyActivity(String id, boolean finish) {
+ 		LocalActivityRecord r = mActivities.get(id);
+-		if (r != null) {
+-			if (mResumed == r) {
+-				mResumed = null;
+-			}
+-			if (finish) {
+-				mActivities.remove(id);
+-				mActivityArray.remove(r);
+-			}
++		if (r == null)
++			return null;
++		Window win = performDestroy(r, finish);
++		if (finish) {
++			mActivities.remove(id);
++			mActivityArray.remove(r);
+ 		}
+-		return null;
++		return win;
+ 	}
+ 
+ 	public Activity getCurrentActivity() {
+-		return null;
++		return mResumed != null ? mResumed.activity : null;
+ 	}
+ 
+ 	public String getCurrentId() {
+@@ -98,7 +222,8 @@ public class LocalActivityManager {
+ 	}
+ 
+ 	public Activity getActivity(String id) {
+-		return null;
++		LocalActivityRecord r = mActivities.get(id);
++		return r != null ? r.activity : null;
+ 	}
+ 
+ 	public void dispatchCreate(Bundle state) {
+@@ -116,7 +241,8 @@ public class LocalActivityManager {
+ 						mActivityArray.add(r);
+ 					}
+ 				} catch (Exception e) {
+-					// Recover from the case where a LocalActivityManager is created without a saved state
++					// Recover from -all- app errors.
++					Log.e(TAG, "Exception thrown when restoring LocalActivityManager state", e);
+ 				}
+ 			}
+ 		}
+@@ -125,15 +251,14 @@ public class LocalActivityManager {
+ 
+ 	public Bundle saveInstanceState() {
+ 		Bundle state = null;
+-		final int N = mActivityArray.size();
+-		for (int i = 0; i < N; i++) {
+-			final LocalActivityRecord r = mActivityArray.get(i);
+-			if (state == null) {
++		for (LocalActivityRecord r : mActivityArray) {
++			if (state == null)
+ 				state = new Bundle();
+-			}
+-			if (r.instanceState != null) {
++			// save the state now, if we don't already have it or the activity is currently resumed
++			if ((r.instanceState != null || r.curState == RESUMED) && r.activity != null)
++				r.instanceState = r.activity.performSaveInstanceState();
++			if (r.instanceState != null)
+ 				state.putBundle(r.id, r.instanceState);
+-			}
+ 		}
+ 		return state;
+ 	}
+@@ -141,43 +266,46 @@ public class LocalActivityManager {
+ 	public void dispatchResume() {
+ 		mCurState = RESUMED;
+ 		if (mSingleMode) {
+-			if (mResumed != null) {
++			if (mResumed != null)
+ 				moveToState(mResumed, RESUMED);
+-			}
+ 		} else {
+-			final int N = mActivityArray.size();
+-			for (int i = 0; i < N; i++) {
++			for (int i = 0; i < mActivityArray.size(); i++)
+ 				moveToState(mActivityArray.get(i), RESUMED);
+-			}
+ 		}
+ 	}
+ 
+ 	public void dispatchPause(boolean finishing) {
+-		if (finishing) {
+-			mFinishing = true;
+-		}
+ 		mCurState = STARTED;
+ 		if (mSingleMode) {
+-			if (mResumed != null) {
++			if (mResumed != null)
+ 				moveToState(mResumed, STARTED);
+-			}
+ 		} else {
+-			final int N = mActivityArray.size();
+-			for (int i = 0; i < N; i++) {
++			for (int i = 0; i < mActivityArray.size(); i++) {
+ 				LocalActivityRecord r = mActivityArray.get(i);
+-				if (r.curState == RESUMED) {
++				if (r.curState == RESUMED)
+ 					moveToState(r, STARTED);
+-				}
+ 			}
+ 		}
+ 	}
+ 
+ 	public void dispatchStop() {
+ 		mCurState = CREATED;
+-		final int N = mActivityArray.size();
+-		for (int i = 0; i < N; i++) {
++		for (int i = 0; i < mActivityArray.size(); i++)
+ 			moveToState(mActivityArray.get(i), CREATED);
++	}
++
++	/** @hide */
++	public HashMap<String, Object> dispatchRetainNonConfigurationInstance() {
++		HashMap<String, Object> instanceMap = null;
++		for (LocalActivityRecord r : mActivityArray) {
++			Object instance = r.activity != null ? r.activity.onRetainNonConfigurationInstance() : null;
++			if (instance != null) {
++				if (instanceMap == null)
++					instanceMap = new HashMap<String, Object>();
++				instanceMap.put(r.id, instance);
++			}
+ 		}
++		return instanceMap;
+ 	}
+ 
+ 	public void removeAllActivities() {
+@@ -185,10 +313,8 @@ public class LocalActivityManager {
+ 	}
+ 
+ 	public void dispatchDestroy(boolean finishing) {
+-		final int N = mActivityArray.size();
+-		for (int i = 0; i < N; i++) {
+-			moveToState(mActivityArray.get(i), DESTROYED);
+-		}
++		for (int i = 0; i < mActivityArray.size(); i++)
++			performDestroy(mActivityArray.get(i), finishing);
+ 		mActivities.clear();
+ 		mActivityArray.clear();
+ 	}
+diff --git a/src/api-impl/android/app/TabActivity.java b/src/api-impl/android/app/TabActivity.java
+index f7e2af0..063d0ce 100644
+--- a/src/api-impl/android/app/TabActivity.java
++++ b/src/api-impl/android/app/TabActivity.java
+@@ -1,17 +1,18 @@
+ package android.app;
+ 
+ import android.os.Bundle;
++import android.view.View;
+ import android.view.ViewGroup;
+ import android.widget.FrameLayout;
+ import android.widget.LinearLayout;
+ import android.widget.TabHost;
+ import android.widget.TabWidget;
++import android.widget.TextView;
+ 
+ /**
+  * AOSP TabActivity (android16 core/java/android/app/TabActivity.java): the content must hold a TabHost with id
+  * android.R.id.tabhost, which is set up in onContentChanged(); without content of its own the activity gets
+- * AOSP's R.layout.tab_content. Not ported: onChildTitleChanged() (needs the LocalActivityManager of ActivityGroup,
+- * which ATL's ActivityGroup does not have).
++ * AOSP's R.layout.tab_content.
+  */
+ public class TabActivity extends ActivityGroup {
+ 	private TabHost mTabHost;
+@@ -94,8 +95,7 @@ public class TabActivity extends ActivityGroup {
+ 			    "Your content must have a TabHost whose id attribute is " +
+ 			    "'android.R.id.tabhost'");
+ 		}
+-		/* AOSP: mTabHost.setup(getLocalActivityManager()); ATL's ActivityGroup has no LocalActivityManager */
+-		mTabHost.setup();
++		mTabHost.setup(getLocalActivityManager());
+ 	}
+ 
+ 	private void ensureTabHost() {
+@@ -126,6 +126,16 @@ public class TabActivity extends ActivityGroup {
+ 		return tabHost;
+ 	}
+ 
++	@Override
++	protected void onChildTitleChanged(Activity childActivity, CharSequence title) {
++		// Dorky implementation until we can have multiple activities running.
++		if (getLocalActivityManager().getCurrentActivity() == childActivity) {
++			View tabView = mTabHost.getCurrentTabView();
++			if (tabView instanceof TextView)
++				((TextView)tabView).setText(title);
++		}
++	}
++
+ 	/**
+ 	 * Returns the {@link TabHost} the activity is using to host its tabs.
+ 	 *
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index e49ba87..5460ac9 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -281,7 +281,7 @@ public class Window {
+ 				/* the listeners of the new layout may already ask how large the display is (JUCE) */
+ 				if (native_window != 0 && callback instanceof android.app.Activity)
+ 					Context.native_updateDisplaySize(native_window);
+-				if ((oldw != 0 || oldh != 0) && callback instanceof android.app.Activity) {
++				if ((oldw != 0 || oldh != 0) && callback instanceof android.app.Activity && mContainer == null) {
+ 					removeCallbacks(configurationFollowsSize);
+ 					postDelayed(configurationFollowsSize, 400);
+ 				}
+@@ -1199,6 +1199,18 @@ public class Window {
+ 			return Window.this;
+ 		}
+ 
++		/* the window of a page in another one's (LocalActivityManager): its callback gets the keys first. A window of
++		 * its own does that before its decor view, in dispatchKeyToWindow() */
++		@Override
++		public boolean dispatchKeyEvent(KeyEvent event) {
++			final Callback cb = getCallback();
++			return mContainer != null && cb != null ? cb.dispatchKeyEvent(event) : super.dispatchKeyEvent(event);
++		}
++
++		boolean superDispatchKeyEvent(KeyEvent event) {
++			return super.dispatchKeyEvent(event);
++		}
++
+ 		boolean superDispatchTouchEvent(MotionEvent event) {
+ 			return super.dispatchTouchEvent(event);
+ 		}
+@@ -1218,7 +1230,7 @@ public class Window {
+ 	}
+ 
+ 	public boolean superDispatchKeyEvent(KeyEvent event) {
+-		return decorView.dispatchKeyEvent(event);
++		return ((DecorView)decorView).superDispatchKeyEvent(event);
+ 	}
+ 
+ 	/* like PhoneWindow.superDispatchKeyShortcutEvent() */
+@@ -1630,6 +1642,7 @@ public class Window {
+ 			// Embedded screens never have a title.
+ 			mFeatures |= 1 << FEATURE_NO_TITLE;
+ 			container.mHasChildren = true;
++			native_set_embedded(decorView.gtkWidget());
+ 		}
+ 	}
+ 
+@@ -2124,6 +2137,7 @@ public class Window {
+ 	private native void set_title(long native_window, String title);
+ 	public native void set_layout(long native_window, int width, int height);
+ 	private static native void set_jobject(long ptr, Window obj);
++	private static native void native_set_embedded(long decor_widget);
+ 	private native void remove_gtk_background(long native_window);
+ 	private native void set_screen_brightness(float brightness);
+ 	private native void native_set_drop_target(long decor_widget);
+diff --git a/src/api-impl/android/widget/CalendarView.java b/src/api-impl/android/widget/CalendarView.java
+index 099f75e..013ece4 100644
+--- a/src/api-impl/android/widget/CalendarView.java
++++ b/src/api-impl/android/widget/CalendarView.java
+@@ -22,7 +22,7 @@ public class CalendarView extends FrameLayout {
+ 	private static final String DATE_FORMAT = "MM/dd/yyyy";
+ 
+ 	private final Calendar mDate = Calendar.getInstance();
+-	private final DatePicker mPicker;
++	private final DatePickerCalendarDelegate mPicker;
+ 	private OnDateChangeListener mOnDateChangeListener;
+ 
+ 	public CalendarView(Context context) {
+@@ -39,7 +39,7 @@ public class CalendarView extends FrameLayout {
+ 
+ 	public CalendarView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+ 		super(context, attrs, defStyleAttr, defStyleRes);
+-		mPicker = new DatePicker(context);
++		mPicker = new DatePickerCalendarDelegate(null, context);
+ 		addView(mPicker, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+ 		mPicker.init(mDate.get(Calendar.YEAR), mDate.get(Calendar.MONTH), mDate.get(Calendar.DAY_OF_MONTH), (view, year, month, day) -> {
+ 			if (mDate.get(Calendar.YEAR) == year && mDate.get(Calendar.MONTH) == month && mDate.get(Calendar.DAY_OF_MONTH) == day)
+diff --git a/src/api-impl/android/widget/DatePicker.java b/src/api-impl/android/widget/DatePicker.java
+index 2e2e887..082d4c3 100644
+--- a/src/api-impl/android/widget/DatePicker.java
++++ b/src/api-impl/android/widget/DatePicker.java
+@@ -1,26 +1,55 @@
+ package android.widget;
+ 
+-import android.atl.annotation.Export;
+ import android.content.Context;
++import android.content.res.Configuration;
++import android.content.res.TypedArray;
++import android.os.Parcel;
++import android.os.Parcelable;
+ import android.util.AttributeSet;
++import android.util.SparseArray;
++import android.view.View;
+ import java.util.Calendar;
+ 
++/**
++ * AOSP DatePicker: a calendar, or three wheels for the day, the month and the year (android:datePickerMode="spinner"),
++ * which may have a calendar beside them.
++ */
+ public class DatePicker extends FrameLayout {
++	/** Presentation mode for the Holo-style date picker that uses a set of {@link NumberPicker}s. */
++	public static final int MODE_SPINNER = 1;
+ 
+-	private OnDateChangedListener on_date_changed_listener = null;
++	/** Presentation mode for the Material-style date picker that uses a calendar. */
++	public static final int MODE_CALENDAR = 2;
+ 
+-	/* AOSP DatePickerCalendarDelegate: DEFAULT_START_YEAR 1900-01-01 .. DEFAULT_END_YEAR 2100-12-31 */
+-	private final Calendar mMinDate = Calendar.getInstance();
+-	private final Calendar mMaxDate = Calendar.getInstance();
+-	{
+-		mMinDate.set(1900, Calendar.JANUARY, 1);
+-		mMaxDate.set(2100, Calendar.DECEMBER, 31);
+-	}
++	private final DatePickerDelegate mDelegate;
++	private final int mMode;
+ 
+ 	public interface OnDateChangedListener {
+ 		void onDateChanged(DatePicker view, int year, int monthOfYear, int dayOfMonth);
+ 	}
+ 
++	interface DatePickerDelegate {
++		void init(int year, int monthOfYear, int dayOfMonth, OnDateChangedListener listener);
++		void setOnDateChangedListener(OnDateChangedListener listener);
++		void updateDate(int year, int month, int dayOfMonth);
++		int getYear();
++		int getMonth();
++		int getDayOfMonth();
++		void setFirstDayOfWeek(int firstDayOfWeek);
++		int getFirstDayOfWeek();
++		void setMinDate(long minDate);
++		long getMinDate();
++		void setMaxDate(long maxDate);
++		long getMaxDate();
++		void setEnabled(boolean enabled);
++		boolean isEnabled();
++		CalendarView getCalendarView();
++		void setCalendarViewShown(boolean shown);
++		boolean getCalendarViewShown();
++		void setSpinnersShown(boolean shown);
++		boolean getSpinnersShown();
++	}
++
+ 	public DatePicker(Context context) {
+ 		this(context, null);
+ 	}
+@@ -35,153 +64,184 @@ public class DatePicker extends FrameLayout {
+ 
+ 	public DatePicker(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+ 		super(context, attrs, defStyleAttr, defStyleRes);
+-		/* the calendar has the colors of the desktop, which can be light where the app is dark */
+-		android.content.res.TypedArray a = context.obtainStyledAttributes(new int[] {android.R.attr.textColorPrimary});
+-		android.content.res.ColorStateList text = a.getColorStateList(0);
++		if (getImportantForAutofill() == IMPORTANT_FOR_AUTOFILL_AUTO)
++			setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_YES);
++
++		final TypedArray a = context.obtainStyledAttributes(attrs, com.android.internal.R.styleable.DatePicker, defStyleAttr, defStyleRes);
++		final boolean isDialogMode = a.getBoolean(com.android.internal.R.styleable.DatePicker_dialogMode, false);
++		final int requestedMode = a.getInt(com.android.internal.R.styleable.DatePicker_datePickerMode, MODE_SPINNER);
+ 		a.recycle();
+-		if (text != null) {
+-			final boolean dark = android.graphics.Color.luminance(text.getDefaultColor()) > 0.5f;
+-			gtk(() -> nativeSetDark(widget, dark));
++
++		if (requestedMode == MODE_CALENDAR && isDialogMode) {
++			// You want MODE_CALENDAR? YOU CAN'T HANDLE MODE_CALENDAR! Well, maybe you can depending on your screen size.
++			mMode = context.getResources().getInteger(com.android.internal.R.integer.date_picker_mode);
++		} else {
++			mMode = requestedMode;
++		}
++
++		if (mMode == MODE_CALENDAR) {
++			final DatePickerCalendarDelegate calendar = new DatePickerCalendarDelegate(this, context);
++			addView(calendar, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
++			mDelegate = calendar;
++		} else {
++			mDelegate = new DatePickerSpinnerDelegate(this, context, attrs, defStyleAttr, defStyleRes);
+ 		}
+ 	}
+ 
+-	private native void nativeSetDark(long widget, boolean dark);
++	/** @hide */
++	public int getMode() {
++		return mMode;
++	}
+ 
+-	/* GTK draws the picker (the native widget of this view), FrameLayout has no children to measure it
+-	 * by: measure the GTK widget as View.onMeasure() does for a native view, or the picker gets size 0 */
+-	@Override
+-	protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+-		if (gtkReady())
+-			native_measure(widget, widthMeasureSpec, heightMeasureSpec);
+-		else // GTK measures on the main thread only
+-			super.onMeasure(widthMeasureSpec, heightMeasureSpec);
++	public void init(int year, int monthOfYear, int dayOfMonth, OnDateChangedListener listener) {
++		mDelegate.init(year, monthOfYear, dayOfMonth, listener);
+ 	}
+ 
+-	private Calendar currentDate() {
+-		Calendar c = Calendar.getInstance();
+-		c.set(getYear(), getMonth(), getDayOfMonth());
+-		return c;
++	public void setOnDateChangedListener(OnDateChangedListener listener) {
++		mDelegate.setOnDateChangedListener(listener);
+ 	}
+ 
+-	private static boolean sameDay(Calendar a, Calendar b) {
+-		return a.get(Calendar.YEAR) == b.get(Calendar.YEAR) && a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR);
++	public void updateDate(int year, int month, int dayOfMonth) {
++		mDelegate.updateDate(year, month, dayOfMonth);
++	}
++
++	public int getYear() {
++		return mDelegate.getYear();
++	}
++
++	public int getMonth() {
++		return mDelegate.getMonth();
++	}
++
++	public int getDayOfMonth() {
++		return mDelegate.getDayOfMonth();
+ 	}
+ 
+-	/* AOSP DatePickerCalendarDelegate.setMinDate(): a current date before the new minimum moves to it
+-	 * (AOSP also tells the listener; here that is left to updateDate() as for any other update); the GTK
+-	 * calendar itself has no range, so earlier days stay selectable */
+ 	public void setMinDate(long minDate) {
+-		Calendar temp = Calendar.getInstance();
+-		temp.setTimeInMillis(minDate);
+-		if (sameDay(temp, mMinDate))
+-			return;
+-		if (currentDate().before(temp)) {
+-			updateDate(temp.get(Calendar.YEAR), temp.get(Calendar.MONTH), temp.get(Calendar.DAY_OF_MONTH));
+-		}
+-		mMinDate.setTimeInMillis(minDate);
++		mDelegate.setMinDate(minDate);
+ 	}
+ 
+ 	public long getMinDate() {
+-		return mMinDate.getTimeInMillis();
++		return mDelegate.getMinDate();
+ 	}
+ 
+-	/* AOSP DatePickerCalendarDelegate.setMaxDate(), as setMinDate() */
+ 	public void setMaxDate(long maxDate) {
+-		Calendar temp = Calendar.getInstance();
+-		temp.setTimeInMillis(maxDate);
+-		if (sameDay(temp, mMaxDate))
+-			return;
+-		if (currentDate().after(temp)) {
+-			updateDate(temp.get(Calendar.YEAR), temp.get(Calendar.MONTH), temp.get(Calendar.DAY_OF_MONTH));
+-		}
+-		mMaxDate.setTimeInMillis(maxDate);
++		mDelegate.setMaxDate(maxDate);
+ 	}
+ 
+ 	public long getMaxDate() {
+-		return mMaxDate.getTimeInMillis();
++		return mDelegate.getMaxDate();
+ 	}
+ 
+-	public void init(int year, int monthOfYear, int dayOfMonth, OnDateChangedListener listener) {
+-		updateDate(year, monthOfYear, dayOfMonth);
+-		setOnDateChangedListener(listener);
++	public void setFirstDayOfWeek(int firstDayOfWeek) {
++		mDelegate.setFirstDayOfWeek(firstDayOfWeek);
+ 	}
+ 
+-	/* AOSP DatePickerCalendarDelegate.setFirstDayOfWeek()/getFirstDayOfWeek(): 0 means the first day of the locale; an invalid day
+-	 * of week is ignored. ATL's calendar does not draw the week header from it. */
+-	private int mFirstDayOfWeek = 0;
++	public int getFirstDayOfWeek() {
++		return mDelegate.getFirstDayOfWeek();
++	}
+ 
+-	public void setFirstDayOfWeek(int firstDayOfWeek) {
+-		if (firstDayOfWeek != 0 && (firstDayOfWeek < Calendar.SUNDAY || firstDayOfWeek > Calendar.SATURDAY)) {
++	@Override
++	public void setEnabled(boolean enabled) {
++		if (mDelegate.isEnabled() == enabled)
+ 			return;
+-		}
+-		mFirstDayOfWeek = firstDayOfWeek;
++		super.setEnabled(enabled);
++		mDelegate.setEnabled(enabled);
+ 	}
+ 
+-	public int getFirstDayOfWeek() {
+-		if (mFirstDayOfWeek != 0) {
+-			return mFirstDayOfWeek;
+-		}
+-		return Calendar.getInstance(java.util.Locale.getDefault()).getFirstDayOfWeek();
++	@Override
++	public boolean isEnabled() {
++		return mDelegate.isEnabled();
+ 	}
+ 
+-	public void setOnDateChangedListener(OnDateChangedListener onDateChangedListener) {
+-		gtk(() -> nativeSetOnDateChangedListener(widget));
+-		on_date_changed_listener = onDateChangedListener;
++	@Deprecated
++	public CalendarView getCalendarView() {
++		return mDelegate.getCalendarView();
+ 	}
+ 
+-	@Export
+-	private void onDateChange() {
+-		if (on_date_changed_listener != null) {
+-			on_date_changed_listener.onDateChanged(this, getYear(), getMonth(), getDayOfMonth());
+-		}
++	@Deprecated
++	public void setCalendarViewShown(boolean shown) {
++		mDelegate.setCalendarViewShown(shown);
+ 	}
+ 
+-	/* the date set last, for the getters off the main thread (the GtkCalendar starts at today) */
+-	private Calendar mDate;
++	@Deprecated
++	public boolean getCalendarViewShown() {
++		return mDelegate.getCalendarViewShown();
++	}
+ 
+-	private Calendar javaDate() {
+-		return mDate != null ? mDate : Calendar.getInstance();
++	@Deprecated
++	public void setSpinnersShown(boolean shown) {
++		mDelegate.setSpinnersShown(shown);
+ 	}
+ 
+-	public int getYear() {
+-		return gtkReady() ? nativeGetYear(widget) : javaDate().get(Calendar.YEAR);
++	@Deprecated
++	public boolean getSpinnersShown() {
++		return mDelegate.getSpinnersShown();
+ 	}
+ 
+-	public int getMonth() {
+-		return gtkReady() ? nativeGetMonth(widget) : javaDate().get(Calendar.MONTH);
++	@Override
++	public CharSequence getAccessibilityClassName() {
++		return DatePicker.class.getName();
+ 	}
+ 
+-	public int getDayOfMonth() {
+-		return gtkReady() ? nativeGetDay(widget) : javaDate().get(Calendar.DAY_OF_MONTH);
++	// Override so we are in complete control of save / restore for this widget.
++	@Override
++	protected void dispatchRestoreInstanceState(SparseArray<Parcelable> container) {
++		dispatchThawSelfOnly(container);
+ 	}
+ 
+-	public void updateDate(int year, int month, int dayOfMonth) {
+-		mDate = Calendar.getInstance();
+-		mDate.set(year, month, dayOfMonth);
+-		gtk(() -> nativeUpdateDate(widget, year, month, dayOfMonth));
++	@Override
++	protected void dispatchSaveInstanceState(SparseArray<Parcelable> container) {
++		dispatchFreezeSelfOnly(container);
+ 	}
+ 
+ 	@Override
+-	protected native long native_constructor(Context context, AttributeSet attrs);
+-	protected native void nativeSetOnDateChangedListener(long widget);
++	protected Parcelable onSaveInstanceState() {
++		return new SavedState(super.onSaveInstanceState(), getYear(), getMonth(), getDayOfMonth());
++	}
+ 
+-	protected native int nativeGetYear(long widget);
+-	protected native int nativeGetMonth(long widget);
+-	protected native int nativeGetDay(long widget);
++	@Override
++	protected void onRestoreInstanceState(Parcelable state) {
++		SavedState ss = (SavedState)state;
++		super.onRestoreInstanceState(ss.getSuperState());
++		mDelegate.updateDate(ss.year, ss.month, ss.day);
++	}
+ 
+-	protected native void nativeUpdateDate(long widget, int year, int month, int dayOfMonth);
++	private static class SavedState extends BaseSavedState {
++		final int year, month, day;
+ 
+-	/* AOSP DatePickerCalendarDelegate (the default mode of DatePicker): the spinners and the calendar view are not shown
+-	 * separately, setCalendarViewShown()/setSpinnersShown() do nothing and the getters return false */
+-	public void setCalendarViewShown(boolean shown) {}
++		SavedState(Parcelable superState, int year, int month, int day) {
++			super(superState);
++			this.year = year;
++			this.month = month;
++			this.day = day;
++		}
+ 
+-	public boolean getCalendarViewShown() {
+-		return false;
+-	}
++		SavedState(Parcel source) {
++			super(source);
++			year = source.readInt();
++			month = source.readInt();
++			day = source.readInt();
++		}
+ 
+-	public void setSpinnersShown(boolean shown) {}
++		@Override
++		public void writeToParcel(Parcel dest, int flags) {
++			super.writeToParcel(dest, flags);
++			dest.writeInt(year);
++			dest.writeInt(month);
++			dest.writeInt(day);
++		}
+ 
+-	public boolean getSpinnersShown() {
+-		return false;
++		public static final Parcelable.Creator<SavedState> CREATOR = new Parcelable.Creator<SavedState>() {
++			@Override
++			public SavedState createFromParcel(Parcel source) {
++				return new SavedState(source);
++			}
++
++			@Override
++			public SavedState[] newArray(int size) {
++				return new SavedState[size];
++			}
++		};
+ 	}
+ }
+diff --git a/src/api-impl/android/widget/DatePickerCalendarDelegate.java b/src/api-impl/android/widget/DatePickerCalendarDelegate.java
+new file mode 100644
+index 0000000..bfbda90
+--- /dev/null
++++ b/src/api-impl/android/widget/DatePickerCalendarDelegate.java
+@@ -0,0 +1,178 @@
++package android.widget;
++
++import android.atl.annotation.Export;
++import android.content.Context;
++import android.util.AttributeSet;
++import android.view.View;
++import java.util.Calendar;
++
++/* the calendar of a DatePicker (AOSP DatePickerCalendarDelegate) and of a CalendarView: GTK's */
++class DatePickerCalendarDelegate extends View implements DatePicker.DatePickerDelegate {
++
++	private final DatePicker mDelegator; // null in a CalendarView
++
++	private DatePicker.OnDateChangedListener on_date_changed_listener = null;
++
++	/* AOSP DatePickerCalendarDelegate: DEFAULT_START_YEAR 1900-01-01 .. DEFAULT_END_YEAR 2100-12-31 */
++	private final Calendar mMinDate = Calendar.getInstance();
++	private final Calendar mMaxDate = Calendar.getInstance();
++	{
++		mMinDate.set(1900, Calendar.JANUARY, 1);
++		mMaxDate.set(2100, Calendar.DECEMBER, 31);
++	}
++
++	DatePickerCalendarDelegate(DatePicker delegator, Context context) {
++		super(context, null);
++		mDelegator = delegator;
++		/* the calendar has the colors of the desktop, which can be light where the app is dark */
++		android.content.res.TypedArray a = context.obtainStyledAttributes(new int[] {android.R.attr.textColorPrimary});
++		android.content.res.ColorStateList text = a.getColorStateList(0);
++		a.recycle();
++		if (text != null) {
++			final boolean dark = android.graphics.Color.luminance(text.getDefaultColor()) > 0.5f;
++			gtk(() -> nativeSetDark(widget, dark));
++		}
++	}
++
++	private native void nativeSetDark(long widget, boolean dark);
++
++	/* GTK draws the picker */
++	@Override
++	protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++		if (gtkReady())
++			native_measure(widget, widthMeasureSpec, heightMeasureSpec);
++		else // GTK measures on the main thread only
++			super.onMeasure(widthMeasureSpec, heightMeasureSpec);
++	}
++
++	private Calendar currentDate() {
++		Calendar c = Calendar.getInstance();
++		c.set(getYear(), getMonth(), getDayOfMonth());
++		return c;
++	}
++
++	private static boolean sameDay(Calendar a, Calendar b) {
++		return a.get(Calendar.YEAR) == b.get(Calendar.YEAR) && a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR);
++	}
++
++	/* AOSP DatePickerCalendarDelegate.setMinDate(): a current date before the new minimum moves to it
++	 * (AOSP also tells the listener; here that is left to updateDate() as for any other update); the GTK
++	 * calendar itself has no range, so earlier days stay selectable */
++	public void setMinDate(long minDate) {
++		Calendar temp = Calendar.getInstance();
++		temp.setTimeInMillis(minDate);
++		if (sameDay(temp, mMinDate))
++			return;
++		if (currentDate().before(temp)) {
++			updateDate(temp.get(Calendar.YEAR), temp.get(Calendar.MONTH), temp.get(Calendar.DAY_OF_MONTH));
++		}
++		mMinDate.setTimeInMillis(minDate);
++	}
++
++	public long getMinDate() {
++		return mMinDate.getTimeInMillis();
++	}
++
++	/* AOSP DatePickerCalendarDelegate.setMaxDate(), as setMinDate() */
++	public void setMaxDate(long maxDate) {
++		Calendar temp = Calendar.getInstance();
++		temp.setTimeInMillis(maxDate);
++		if (sameDay(temp, mMaxDate))
++			return;
++		if (currentDate().after(temp)) {
++			updateDate(temp.get(Calendar.YEAR), temp.get(Calendar.MONTH), temp.get(Calendar.DAY_OF_MONTH));
++		}
++		mMaxDate.setTimeInMillis(maxDate);
++	}
++
++	public long getMaxDate() {
++		return mMaxDate.getTimeInMillis();
++	}
++
++	public void init(int year, int monthOfYear, int dayOfMonth, DatePicker.OnDateChangedListener listener) {
++		updateDate(year, monthOfYear, dayOfMonth);
++		setOnDateChangedListener(listener);
++	}
++
++	/* AOSP DatePickerCalendarDelegate.setFirstDayOfWeek()/getFirstDayOfWeek(): 0 means the first day of the locale; an invalid day
++	 * of week is ignored. ATL's calendar does not draw the week header from it. */
++	private int mFirstDayOfWeek = 0;
++
++	public void setFirstDayOfWeek(int firstDayOfWeek) {
++		if (firstDayOfWeek != 0 && (firstDayOfWeek < Calendar.SUNDAY || firstDayOfWeek > Calendar.SATURDAY)) {
++			return;
++		}
++		mFirstDayOfWeek = firstDayOfWeek;
++	}
++
++	public int getFirstDayOfWeek() {
++		if (mFirstDayOfWeek != 0) {
++			return mFirstDayOfWeek;
++		}
++		return Calendar.getInstance(java.util.Locale.getDefault()).getFirstDayOfWeek();
++	}
++
++	public void setOnDateChangedListener(DatePicker.OnDateChangedListener onDateChangedListener) {
++		gtk(() -> nativeSetOnDateChangedListener(widget));
++		on_date_changed_listener = onDateChangedListener;
++	}
++
++	@Export
++	private void onDateChange() {
++		if (on_date_changed_listener != null) {
++			on_date_changed_listener.onDateChanged(mDelegator, getYear(), getMonth(), getDayOfMonth());
++		}
++	}
++
++	/* the date set last, for the getters off the main thread (the GtkCalendar starts at today) */
++	private Calendar mDate;
++
++	private Calendar javaDate() {
++		return mDate != null ? mDate : Calendar.getInstance();
++	}
++
++	public int getYear() {
++		return gtkReady() ? nativeGetYear(widget) : javaDate().get(Calendar.YEAR);
++	}
++
++	public int getMonth() {
++		return gtkReady() ? nativeGetMonth(widget) : javaDate().get(Calendar.MONTH);
++	}
++
++	public int getDayOfMonth() {
++		return gtkReady() ? nativeGetDay(widget) : javaDate().get(Calendar.DAY_OF_MONTH);
++	}
++
++	public void updateDate(int year, int month, int dayOfMonth) {
++		mDate = Calendar.getInstance();
++		mDate.set(year, month, dayOfMonth);
++		gtk(() -> nativeUpdateDate(widget, year, month, dayOfMonth));
++	}
++
++	@Override
++	protected native long native_constructor(Context context, AttributeSet attrs);
++	protected native void nativeSetOnDateChangedListener(long widget);
++
++	protected native int nativeGetYear(long widget);
++	protected native int nativeGetMonth(long widget);
++	protected native int nativeGetDay(long widget);
++
++	protected native void nativeUpdateDate(long widget, int year, int month, int dayOfMonth);
++
++	/* AOSP: the calendar shows no spinners and no calendar view beside it, so these do nothing */
++	public void setCalendarViewShown(boolean shown) {}
++
++	public boolean getCalendarViewShown() {
++		return false;
++	}
++
++	public void setSpinnersShown(boolean shown) {}
++
++	public boolean getSpinnersShown() {
++		return false;
++	}
++
++	public CalendarView getCalendarView() {
++		throw new UnsupportedOperationException("Not supported by calendar-mode DatePicker");
++	}
++}
+diff --git a/src/api-impl/android/widget/DatePickerSpinnerDelegate.java b/src/api-impl/android/widget/DatePickerSpinnerDelegate.java
+new file mode 100644
+index 0000000..1c2d1a4
+--- /dev/null
++++ b/src/api-impl/android/widget/DatePickerSpinnerDelegate.java
+@@ -0,0 +1,619 @@
++/*
++ * Copyright (C) 2016 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.widget;
++
++import android.content.Context;
++import android.content.res.TypedArray;
++import android.text.InputType;
++import android.text.TextUtils;
++import android.text.format.DateFormat;
++import android.util.AttributeSet;
++import android.view.LayoutInflater;
++import android.view.View;
++import android.view.accessibility.AccessibilityEvent;
++import android.view.inputmethod.EditorInfo;
++import android.view.inputmethod.InputMethodManager;
++import android.widget.NumberPicker.OnValueChangeListener;
++
++import java.text.DateFormatSymbols;
++import java.text.ParseException;
++import java.text.SimpleDateFormat;
++import java.util.Arrays;
++import java.util.Calendar;
++import java.util.Locale;
++import libcore.icu.ICU;
++
++/**
++ * AOSP DatePickerSpinnerDelegate: a delegate implementing the basic DatePicker
++ */
++class DatePickerSpinnerDelegate implements DatePicker.DatePickerDelegate {
++
++    private final DatePicker mDelegator;
++
++    private final Context mContext;
++
++    private Calendar mCurrentDate;
++
++    private DatePicker.OnDateChangedListener mOnDateChangedListener;
++
++
++    private static final String DATE_FORMAT = "MM/dd/yyyy";
++
++    private static final int DEFAULT_START_YEAR = 1900;
++
++    private static final int DEFAULT_END_YEAR = 2100;
++
++    private static final boolean DEFAULT_CALENDAR_VIEW_SHOWN = true;
++
++    private static final boolean DEFAULT_SPINNERS_SHOWN = true;
++
++    private static final boolean DEFAULT_ENABLED_STATE = true;
++
++    private final LinearLayout mSpinners;
++
++    private final NumberPicker mDaySpinner;
++
++    private final NumberPicker mMonthSpinner;
++
++    private final NumberPicker mYearSpinner;
++
++    private final EditText mDaySpinnerInput;
++
++    private final EditText mMonthSpinnerInput;
++
++    private final EditText mYearSpinnerInput;
++
++    private final CalendarView mCalendarView;
++
++    private String[] mShortMonths;
++
++    private final java.text.DateFormat mDateFormat = new SimpleDateFormat(DATE_FORMAT);
++
++    private int mNumberOfMonths;
++
++    private Calendar mTempDate;
++
++    private Calendar mMinDate;
++
++    private Calendar mMaxDate;
++
++    private boolean mIsEnabled = DEFAULT_ENABLED_STATE;
++
++    DatePickerSpinnerDelegate(DatePicker delegator, Context context, AttributeSet attrs,
++            int defStyleAttr, int defStyleRes) {
++        mDelegator = delegator;
++        mContext = context;
++
++        // initialization based on locale
++        setCurrentLocale(Locale.getDefault());
++
++        final TypedArray attributesArray = context.obtainStyledAttributes(attrs,
++                com.android.internal.R.styleable.DatePicker, defStyleAttr, defStyleRes);
++        boolean spinnersShown = attributesArray.getBoolean(com.android.internal.R.styleable.DatePicker_spinnersShown,
++                DEFAULT_SPINNERS_SHOWN);
++        boolean calendarViewShown = attributesArray.getBoolean(
++                com.android.internal.R.styleable.DatePicker_calendarViewShown, DEFAULT_CALENDAR_VIEW_SHOWN);
++        int startYear = attributesArray.getInt(com.android.internal.R.styleable.DatePicker_startYear,
++                DEFAULT_START_YEAR);
++        int endYear = attributesArray.getInt(com.android.internal.R.styleable.DatePicker_endYear, DEFAULT_END_YEAR);
++        String minDate = attributesArray.getString(com.android.internal.R.styleable.DatePicker_minDate);
++        String maxDate = attributesArray.getString(com.android.internal.R.styleable.DatePicker_maxDate);
++        int layoutResourceId = attributesArray.getResourceId(
++                com.android.internal.R.styleable.DatePicker_legacyLayout, com.android.internal.R.layout.date_picker_legacy);
++        attributesArray.recycle();
++
++        LayoutInflater inflater = (LayoutInflater) context
++                .getSystemService(Context.LAYOUT_INFLATER_SERVICE);
++        final View view = inflater.inflate(layoutResourceId, mDelegator, true);
++        view.setSaveFromParentEnabled(false);
++
++        OnValueChangeListener onChangeListener = new OnValueChangeListener() {
++            public void onValueChange(NumberPicker picker, int oldVal, int newVal) {
++                updateInputState();
++                mTempDate.setTimeInMillis(mCurrentDate.getTimeInMillis());
++                // take care of wrapping of days and months to update greater fields
++                if (picker == mDaySpinner) {
++                    int maxDayOfMonth = mTempDate.getActualMaximum(Calendar.DAY_OF_MONTH);
++                    if (oldVal == maxDayOfMonth && newVal == 1) {
++                        mTempDate.add(Calendar.DAY_OF_MONTH, 1);
++                    } else if (oldVal == 1 && newVal == maxDayOfMonth) {
++                        mTempDate.add(Calendar.DAY_OF_MONTH, -1);
++                    } else {
++                        mTempDate.add(Calendar.DAY_OF_MONTH, newVal - oldVal);
++                    }
++                } else if (picker == mMonthSpinner) {
++                    if (oldVal == 11 && newVal == 0) {
++                        mTempDate.add(Calendar.MONTH, 1);
++                    } else if (oldVal == 0 && newVal == 11) {
++                        mTempDate.add(Calendar.MONTH, -1);
++                    } else {
++                        mTempDate.add(Calendar.MONTH, newVal - oldVal);
++                    }
++                } else if (picker == mYearSpinner) {
++                    mTempDate.set(Calendar.YEAR, newVal);
++                } else {
++                    throw new IllegalArgumentException();
++                }
++                // now set the date to the adjusted one
++                setDate(mTempDate.get(Calendar.YEAR), mTempDate.get(Calendar.MONTH),
++                        mTempDate.get(Calendar.DAY_OF_MONTH));
++                updateSpinners();
++                updateCalendarView();
++                notifyDateChanged();
++            }
++        };
++
++        mSpinners = (LinearLayout) mDelegator.findViewById(com.android.internal.R.id.pickers);
++
++        // calendar view day-picker
++        mCalendarView = (CalendarView) mDelegator.findViewById(com.android.internal.R.id.calendar_view);
++        mCalendarView.setOnDateChangeListener(new CalendarView.OnDateChangeListener() {
++            public void onSelectedDayChange(CalendarView view, int year, int month, int monthDay) {
++                setDate(year, month, monthDay);
++                updateSpinners();
++                notifyDateChanged();
++            }
++        });
++
++        // day
++        mDaySpinner = (NumberPicker) mDelegator.findViewById(com.android.internal.R.id.day);
++        mDaySpinner.setFormatter(NumberPicker.getTwoDigitFormatter());
++        mDaySpinner.setOnLongPressUpdateInterval(100);
++        mDaySpinner.setOnValueChangedListener(onChangeListener);
++        mDaySpinnerInput = (EditText) mDaySpinner.findViewById(com.android.internal.R.id.numberpicker_input);
++
++        // month
++        mMonthSpinner = (NumberPicker) mDelegator.findViewById(com.android.internal.R.id.month);
++        mMonthSpinner.setMinValue(0);
++        mMonthSpinner.setMaxValue(mNumberOfMonths - 1);
++        mMonthSpinner.setDisplayedValues(mShortMonths);
++        mMonthSpinner.setOnLongPressUpdateInterval(200);
++        mMonthSpinner.setOnValueChangedListener(onChangeListener);
++        mMonthSpinnerInput = (EditText) mMonthSpinner.findViewById(com.android.internal.R.id.numberpicker_input);
++
++        // year
++        mYearSpinner = (NumberPicker) mDelegator.findViewById(com.android.internal.R.id.year);
++        mYearSpinner.setOnLongPressUpdateInterval(100);
++        mYearSpinner.setOnValueChangedListener(onChangeListener);
++        mYearSpinnerInput = (EditText) mYearSpinner.findViewById(com.android.internal.R.id.numberpicker_input);
++
++        // show only what the user required but make sure we
++        // show something and the spinners have higher priority
++        if (!spinnersShown && !calendarViewShown) {
++            setSpinnersShown(true);
++        } else {
++            setSpinnersShown(spinnersShown);
++            setCalendarViewShown(calendarViewShown);
++        }
++
++        // set the min date giving priority of the minDate over startYear
++        mTempDate.clear();
++        if (!TextUtils.isEmpty(minDate)) {
++            if (!parseDate(minDate, mTempDate)) {
++                mTempDate.set(startYear, 0, 1);
++            }
++        } else {
++            mTempDate.set(startYear, 0, 1);
++        }
++        setMinDate(mTempDate.getTimeInMillis());
++
++        // set the max date giving priority of the maxDate over endYear
++        mTempDate.clear();
++        if (!TextUtils.isEmpty(maxDate)) {
++            if (!parseDate(maxDate, mTempDate)) {
++                mTempDate.set(endYear, 11, 31);
++            }
++        } else {
++            mTempDate.set(endYear, 11, 31);
++        }
++        setMaxDate(mTempDate.getTimeInMillis());
++
++        // initialize to current date
++        mCurrentDate.setTimeInMillis(System.currentTimeMillis());
++        init(mCurrentDate.get(Calendar.YEAR), mCurrentDate.get(Calendar.MONTH), mCurrentDate
++                .get(Calendar.DAY_OF_MONTH), null);
++
++        // re-order the number spinners to match the current date format
++        reorderSpinners();
++
++        // accessibility
++        setContentDescriptions();
++
++        // If not explicitly specified this view is important for accessibility.
++        if (mDelegator.getImportantForAccessibility() == View.IMPORTANT_FOR_ACCESSIBILITY_AUTO) {
++            mDelegator.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
++        }
++    }
++
++    @Override
++    public void init(int year, int monthOfYear, int dayOfMonth,
++                     DatePicker.OnDateChangedListener onDateChangedListener) {
++        setDate(year, monthOfYear, dayOfMonth);
++        updateSpinners();
++        updateCalendarView();
++
++        mOnDateChangedListener = onDateChangedListener;
++    }
++
++    @Override
++    public void updateDate(int year, int month, int dayOfMonth) {
++        if (!isNewDate(year, month, dayOfMonth)) {
++            return;
++        }
++        setDate(year, month, dayOfMonth);
++        updateSpinners();
++        updateCalendarView();
++        notifyDateChanged();
++    }
++
++    @Override
++    public int getYear() {
++        return mCurrentDate.get(Calendar.YEAR);
++    }
++
++    @Override
++    public int getMonth() {
++        return mCurrentDate.get(Calendar.MONTH);
++    }
++
++    @Override
++    public int getDayOfMonth() {
++        return mCurrentDate.get(Calendar.DAY_OF_MONTH);
++    }
++
++    @Override
++    public void setFirstDayOfWeek(int firstDayOfWeek) {
++        mCalendarView.setFirstDayOfWeek(firstDayOfWeek);
++    }
++
++    @Override
++    public int getFirstDayOfWeek() {
++        return mCalendarView.getFirstDayOfWeek();
++    }
++
++    @Override
++    public void setMinDate(long minDate) {
++        mTempDate.setTimeInMillis(minDate);
++        if (mTempDate.get(Calendar.YEAR) == mMinDate.get(Calendar.YEAR)
++                && mTempDate.get(Calendar.DAY_OF_YEAR) == mMinDate.get(Calendar.DAY_OF_YEAR)) {
++            // Same day, no-op.
++            return;
++        }
++        mMinDate.setTimeInMillis(minDate);
++        mCalendarView.setMinDate(minDate);
++        if (mCurrentDate.before(mMinDate)) {
++            mCurrentDate.setTimeInMillis(mMinDate.getTimeInMillis());
++            updateCalendarView();
++        }
++        updateSpinners();
++    }
++
++    @Override
++    public long getMinDate() {
++        return mCalendarView.getMinDate();
++    }
++
++    @Override
++    public void setMaxDate(long maxDate) {
++        mTempDate.setTimeInMillis(maxDate);
++        if (mTempDate.get(Calendar.YEAR) == mMaxDate.get(Calendar.YEAR)
++                && mTempDate.get(Calendar.DAY_OF_YEAR) == mMaxDate.get(Calendar.DAY_OF_YEAR)) {
++            // Same day, no-op.
++            return;
++        }
++        mMaxDate.setTimeInMillis(maxDate);
++        mCalendarView.setMaxDate(maxDate);
++        if (mCurrentDate.after(mMaxDate)) {
++            mCurrentDate.setTimeInMillis(mMaxDate.getTimeInMillis());
++            updateCalendarView();
++        }
++        updateSpinners();
++    }
++
++    @Override
++    public long getMaxDate() {
++        return mCalendarView.getMaxDate();
++    }
++
++    @Override
++    public void setEnabled(boolean enabled) {
++        mDaySpinner.setEnabled(enabled);
++        mMonthSpinner.setEnabled(enabled);
++        mYearSpinner.setEnabled(enabled);
++        mCalendarView.setEnabled(enabled);
++        mIsEnabled = enabled;
++    }
++
++    @Override
++    public boolean isEnabled() {
++        return mIsEnabled;
++    }
++
++    @Override
++    public CalendarView getCalendarView() {
++        return mCalendarView;
++    }
++
++    @Override
++    public void setCalendarViewShown(boolean shown) {
++        mCalendarView.setVisibility(shown ? View.VISIBLE : View.GONE);
++    }
++
++    @Override
++    public boolean getCalendarViewShown() {
++        return (mCalendarView.getVisibility() == View.VISIBLE);
++    }
++
++    @Override
++    public void setSpinnersShown(boolean shown) {
++        mSpinners.setVisibility(shown ? View.VISIBLE : View.GONE);
++    }
++
++    @Override
++    public boolean getSpinnersShown() {
++        return mSpinners.isShown();
++    }
++
++    @Override
++    public void setOnDateChangedListener(DatePicker.OnDateChangedListener listener) {
++        mOnDateChangedListener = listener;
++    }
++
++    /**
++     * Sets the current locale.
++     *
++     * @param locale The current locale.
++     */
++    private void setCurrentLocale(Locale locale) {
++        mTempDate = getCalendarForLocale(mTempDate, locale);
++        mMinDate = getCalendarForLocale(mMinDate, locale);
++        mMaxDate = getCalendarForLocale(mMaxDate, locale);
++        mCurrentDate = getCalendarForLocale(mCurrentDate, locale);
++
++        mNumberOfMonths = mTempDate.getActualMaximum(Calendar.MONTH) + 1;
++        mShortMonths = new DateFormatSymbols().getShortMonths();
++
++        if (usingNumericMonths()) {
++            // We're in a locale where a date should either be all-numeric, or all-text.
++            // All-text would require custom NumberPicker formatters for day and year.
++            mShortMonths = new String[mNumberOfMonths];
++            for (int i = 0; i < mNumberOfMonths; ++i) {
++                mShortMonths[i] = String.format("%d", i + 1);
++            }
++        }
++    }
++
++    /**
++     * Tests whether the current locale is one where there are no real month names,
++     * such as Chinese, Japanese, or Korean locales.
++     */
++    private boolean usingNumericMonths() {
++        return Character.isDigit(mShortMonths[Calendar.JANUARY].charAt(0));
++    }
++
++    /**
++     * Gets a calendar for locale bootstrapped with the value of a given calendar.
++     *
++     * @param oldCalendar The old calendar.
++     * @param locale The locale.
++     */
++    private Calendar getCalendarForLocale(Calendar oldCalendar, Locale locale) {
++        if (oldCalendar == null) {
++            return Calendar.getInstance(locale);
++        } else {
++            final long currentTimeMillis = oldCalendar.getTimeInMillis();
++            Calendar newCalendar = Calendar.getInstance(locale);
++            newCalendar.setTimeInMillis(currentTimeMillis);
++            return newCalendar;
++        }
++    }
++
++    /**
++     * Reorders the spinners according to the date format that is
++     * explicitly set by the user and if no such is set fall back
++     * to the current locale's default format.
++     */
++    private void reorderSpinners() {
++        mSpinners.removeAllViews();
++        // We use numeric spinners for year and day, but textual months. Ask icu4c what
++        // order the user's locale uses for that combination. http://b/7207103.
++        String pattern = DateFormat.getBestDateTimePattern(Locale.getDefault(), "yyyyMMMdd");
++        char[] order = ICU.getDateFormatOrder(pattern);
++        final int spinnerCount = order.length;
++        for (int i = 0; i < spinnerCount; i++) {
++            switch (order[i]) {
++                case 'd':
++                    mSpinners.addView(mDaySpinner);
++                    setImeOptions(mDaySpinner, spinnerCount, i);
++                    break;
++                case 'M':
++                    mSpinners.addView(mMonthSpinner);
++                    setImeOptions(mMonthSpinner, spinnerCount, i);
++                    break;
++                case 'y':
++                    mSpinners.addView(mYearSpinner);
++                    setImeOptions(mYearSpinner, spinnerCount, i);
++                    break;
++                default:
++                    throw new IllegalArgumentException(Arrays.toString(order));
++            }
++        }
++    }
++
++    /**
++     * Parses the given <code>date</code> and in case of success sets the result
++     * to the <code>outDate</code>.
++     *
++     * @return True if the date was parsed.
++     */
++    private boolean parseDate(String date, Calendar outDate) {
++        try {
++            outDate.setTime(mDateFormat.parse(date));
++            return true;
++        } catch (ParseException e) {
++            e.printStackTrace();
++            return false;
++        }
++    }
++
++    private boolean isNewDate(int year, int month, int dayOfMonth) {
++        return (mCurrentDate.get(Calendar.YEAR) != year
++                || mCurrentDate.get(Calendar.MONTH) != month
++                || mCurrentDate.get(Calendar.DAY_OF_MONTH) != dayOfMonth);
++    }
++
++    private void setDate(int year, int month, int dayOfMonth) {
++        mCurrentDate.set(year, month, dayOfMonth);
++        if (mCurrentDate.before(mMinDate)) {
++            mCurrentDate.setTimeInMillis(mMinDate.getTimeInMillis());
++        } else if (mCurrentDate.after(mMaxDate)) {
++            mCurrentDate.setTimeInMillis(mMaxDate.getTimeInMillis());
++        }
++    }
++
++    private void updateSpinners() {
++        // set the spinner ranges respecting the min and max dates
++        if (mCurrentDate.equals(mMinDate)) {
++            mDaySpinner.setMinValue(mCurrentDate.get(Calendar.DAY_OF_MONTH));
++            mDaySpinner.setMaxValue(mCurrentDate.getActualMaximum(Calendar.DAY_OF_MONTH));
++            mDaySpinner.setWrapSelectorWheel(false);
++            mMonthSpinner.setDisplayedValues(null);
++            mMonthSpinner.setMinValue(mCurrentDate.get(Calendar.MONTH));
++            mMonthSpinner.setMaxValue(mCurrentDate.getActualMaximum(Calendar.MONTH));
++            mMonthSpinner.setWrapSelectorWheel(false);
++        } else if (mCurrentDate.equals(mMaxDate)) {
++            mDaySpinner.setMinValue(mCurrentDate.getActualMinimum(Calendar.DAY_OF_MONTH));
++            mDaySpinner.setMaxValue(mCurrentDate.get(Calendar.DAY_OF_MONTH));
++            mDaySpinner.setWrapSelectorWheel(false);
++            mMonthSpinner.setDisplayedValues(null);
++            mMonthSpinner.setMinValue(mCurrentDate.getActualMinimum(Calendar.MONTH));
++            mMonthSpinner.setMaxValue(mCurrentDate.get(Calendar.MONTH));
++            mMonthSpinner.setWrapSelectorWheel(false);
++        } else {
++            mDaySpinner.setMinValue(1);
++            mDaySpinner.setMaxValue(mCurrentDate.getActualMaximum(Calendar.DAY_OF_MONTH));
++            mDaySpinner.setWrapSelectorWheel(true);
++            mMonthSpinner.setDisplayedValues(null);
++            mMonthSpinner.setMinValue(0);
++            mMonthSpinner.setMaxValue(11);
++            mMonthSpinner.setWrapSelectorWheel(true);
++        }
++
++        // make sure the month names are a zero based array
++        // with the months in the month spinner
++        String[] displayedValues = Arrays.copyOfRange(mShortMonths,
++                mMonthSpinner.getMinValue(), mMonthSpinner.getMaxValue() + 1);
++        mMonthSpinner.setDisplayedValues(displayedValues);
++
++        // year spinner range does not change based on the current date
++        mYearSpinner.setMinValue(mMinDate.get(Calendar.YEAR));
++        mYearSpinner.setMaxValue(mMaxDate.get(Calendar.YEAR));
++        mYearSpinner.setWrapSelectorWheel(false);
++
++        // set the spinner values
++        mYearSpinner.setValue(mCurrentDate.get(Calendar.YEAR));
++        mMonthSpinner.setValue(mCurrentDate.get(Calendar.MONTH));
++        mDaySpinner.setValue(mCurrentDate.get(Calendar.DAY_OF_MONTH));
++
++        if (usingNumericMonths()) {
++            mMonthSpinnerInput.setRawInputType(InputType.TYPE_CLASS_NUMBER);
++        }
++    }
++
++    /**
++     * Updates the calendar view with the current date.
++     */
++    private void updateCalendarView() {
++        mCalendarView.setDate(mCurrentDate.getTimeInMillis(), false, false);
++    }
++
++
++    /**
++     * Notifies the listener, if such, for a change in the selected date.
++     */
++    private void notifyDateChanged() {
++        mDelegator.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_SELECTED);
++        if (mOnDateChangedListener != null) {
++            mOnDateChangedListener.onDateChanged(mDelegator, getYear(), getMonth(),
++                    getDayOfMonth());
++        }
++    }
++
++    /**
++     * Sets the IME options for a spinner based on its ordering.
++     *
++     * @param spinner The spinner.
++     * @param spinnerCount The total spinner count.
++     * @param spinnerIndex The index of the given spinner.
++     */
++    private void setImeOptions(NumberPicker spinner, int spinnerCount, int spinnerIndex) {
++        final int imeOptions;
++        if (spinnerIndex < spinnerCount - 1) {
++            imeOptions = EditorInfo.IME_ACTION_NEXT;
++        } else {
++            imeOptions = EditorInfo.IME_ACTION_DONE;
++        }
++        TextView input = (TextView) spinner.findViewById(com.android.internal.R.id.numberpicker_input);
++        input.setImeOptions(imeOptions);
++    }
++
++    private void setContentDescriptions() {
++        // Day
++        trySetContentDescription(mDaySpinner, com.android.internal.R.id.increment,
++                com.android.internal.R.string.date_picker_increment_day_button);
++        trySetContentDescription(mDaySpinner, com.android.internal.R.id.decrement,
++                com.android.internal.R.string.date_picker_decrement_day_button);
++        // Month
++        trySetContentDescription(mMonthSpinner, com.android.internal.R.id.increment,
++                com.android.internal.R.string.date_picker_increment_month_button);
++        trySetContentDescription(mMonthSpinner, com.android.internal.R.id.decrement,
++                com.android.internal.R.string.date_picker_decrement_month_button);
++        // Year
++        trySetContentDescription(mYearSpinner, com.android.internal.R.id.increment,
++                com.android.internal.R.string.date_picker_increment_year_button);
++        trySetContentDescription(mYearSpinner, com.android.internal.R.id.decrement,
++                com.android.internal.R.string.date_picker_decrement_year_button);
++    }
++
++    private void trySetContentDescription(View root, int viewId, int contDescResId) {
++        View target = root.findViewById(viewId);
++        if (target != null) {
++            target.setContentDescription(mContext.getString(contDescResId));
++        }
++    }
++
++    private void updateInputState() {
++        // Make sure that if the user changes the value and the IME is active
++        // for one of the inputs if this widget, the IME is closed. If the user
++        // changed the value via the IME and there is a next input the IME will
++        // be shown, otherwise the user chose another means of changing the
++        // value and having the IME up makes no sense.
++        InputMethodManager inputMethodManager = mContext.getSystemService(InputMethodManager.class);
++        if (inputMethodManager != null) {
++            if (mYearSpinnerInput.hasFocus()) {
++                inputMethodManager.hideSoftInputFromWindow(mYearSpinnerInput.getWindowToken(), 0);
++                mYearSpinnerInput.clearFocus();
++            } else if (mMonthSpinnerInput.hasFocus()) {
++                inputMethodManager.hideSoftInputFromWindow(mMonthSpinnerInput.getWindowToken(), 0);
++                mMonthSpinnerInput.clearFocus();
++            } else if (mDaySpinnerInput.hasFocus()) {
++                inputMethodManager.hideSoftInputFromWindow(mDaySpinnerInput.getWindowToken(), 0);
++                mDaySpinnerInput.clearFocus();
++            }
++        }
++    }
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 1bc8e5f..f9f4a0a 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -2811,6 +2811,8 @@ srcs = [
+ 	'android/widget/CursorFilter.java',
+ 	'android/widget/CursorTreeAdapter.java',
+ 	'android/widget/DatePicker.java',
++	'android/widget/DatePickerCalendarDelegate.java',
++	'android/widget/DatePickerSpinnerDelegate.java',
+ 	'android/widget/EdgeEffect.java',
+ 	'android/widget/EditText.java',
+ 	'android/widget/ErrorPopup.java',
