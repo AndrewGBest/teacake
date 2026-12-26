@@ -4,7 +4,7 @@ arch: ${ARCH}
 version: ${VERSION}
 maintainer: Teacake <teacake@oncrumpet.com>
 description: Open Android apps on Linux with a double-click
-homepage: https://github.com/OnCrumpet/teacake
+homepage: https://github.com/OnCrumpet/Teacake
 license: GPL-3.0-or-later
 contents:
   - {src: "${BINARY}", dst: /usr/bin/teacake, expand: true, file_info: {mode: 0755}}

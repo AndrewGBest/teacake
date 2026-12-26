@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
 description = "Open Android apps on Linux with a double-click"
-repository = "https://github.com/OnCrumpet/teacake"
+repository = "https://github.com/OnCrumpet/Teacake"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
