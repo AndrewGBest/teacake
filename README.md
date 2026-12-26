@@ -35,7 +35,7 @@ moves it to the other. You can also choose for each app.
 ## Install
 
 Teacake is an early version. Take the file for your system from the
-[releases](https://github.com/AndrewGBest/teacake/releases), or make them
+[releases](https://github.com/OnCrumpet/teacake/releases), or make them
 yourself with `packaging/build.sh`:
 
 - Debian, Ubuntu, Mint: `sudo apt install ./teacake_*_amd64.deb`
@@ -168,7 +168,7 @@ Droidloom runs a real Android system with Android's own rules for apps.
 
 Start it from a terminal with `TEACAKE_LOG=log.txt teacake open app.apk`; the
 file then holds what the engine and the app said. Please add it to the
-[issue](https://github.com/AndrewGBest/teacake/issues).
+[issue](https://github.com/OnCrumpet/teacake/issues).
 
 ## Build
 
