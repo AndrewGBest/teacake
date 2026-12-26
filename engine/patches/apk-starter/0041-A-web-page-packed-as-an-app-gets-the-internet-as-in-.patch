@@ -1,0 +1,174 @@
+From 105b30439e81bf248b8a16bb42d54f08a6096a4f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 10:08:36 +0000
+Subject: [PATCH] A web page packed as an app gets the internet, as in the
+ browser that shows it on Android (Darts Trainer)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/apkinfo.py |  2 ++
+ src/apk_starter/axml.py    |  5 +++++
+ src/apk_starter/confine.py | 11 ++++++++---
+ src/apk_starter/launch.py  |  2 +-
+ tests/test_apkinfo.py      |  7 +++++++
+ tests/test_confine.py      |  3 +++
+ 6 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/src/apk_starter/apkinfo.py b/src/apk_starter/apkinfo.py
+index 74ef804..4ff7829 100644
+--- a/src/apk_starter/apkinfo.py
++++ b/src/apk_starter/apkinfo.py
+@@ -36,6 +36,7 @@ class ApkInfo:
+     permissions: tuple[str, ...] = ()               # <uses-permission>, for the switches in the window
+     uses_gms: bool = False                          # built with Google Play Services (microG offered)
+     gecko_gpu: bool = False                         # GeckoView app with a GPU process (Firefox): gecko.py
++    web_page: bool = False                          # a web page packed as an app (trusted web activity)
+ 
+ 
+ def _read(z: zipfile.ZipFile, name: str, limit: int) -> bytes:
+@@ -122,6 +123,7 @@ def read_apk_info(path: Path, lang: str | None = None) -> ApkInfo:
+                 permissions=m.permissions,
+                 uses_gms=m.uses_gms,
+                 gecko_gpu=m.gecko_gpu,
++                web_page=m.web_page,
+             )
+     except zipfile.BadZipFile:
+         raise ApkError(_("not an APK (no AndroidManifest.xml): {file}").format(file=path)) from None
+diff --git a/src/apk_starter/axml.py b/src/apk_starter/axml.py
+index eb910c0..9bd0269 100644
+--- a/src/apk_starter/axml.py
++++ b/src/apk_starter/axml.py
+@@ -32,6 +32,7 @@ BROWSABLE = "android.intent.category.BROWSABLE"
+ DEFAULT = "android.intent.category.DEFAULT"
+ SEND_ACTIONS = ("android.intent.action.SEND", "android.intent.action.SEND_MULTIPLE")
+ GMS_VERSION = "com.google.android.gms.version"     # meta-data of every app built with Google Play Services
++TWA_URL = "android.support.customtabs.trusted.DEFAULT_URL"  # meta-data: the web page that is packed as this app
+ GECKO_GPU = "org.mozilla.gecko.process.GeckoChildProcessServices$gpu"  # <service> of GeckoView's GPU process
+ 
+ 
+@@ -66,6 +67,7 @@ class ManifestInfo:
+     permissions: tuple[str, ...] = ()   # <uses-permission android:name>
+     uses_gms: bool = False              # <meta-data android:name="com.google.android.gms.version">: Play Services
+     gecko_gpu: bool = False             # <service android:name="…GeckoChildProcessServices$gpu">: GeckoView (Firefox)
++    web_page: bool = False              # <meta-data android:name="….trusted.DEFAULT_URL">: a page for the browser
+     required_split_types: tuple[str, ...] = ()  # the split types a base needs (Android: INSTALL_FAILED_MISSING_SPLIT)
+     split_types: tuple[str, ...] = ()           # the split types a part provides
+     split_required: bool = False                # legacy <application android:isSplitRequired="true">
+@@ -92,6 +94,7 @@ def _parse(data: bytes) -> ManifestInfo:
+     permissions: list[str] = []
+     uses_gms = False
+     gecko_gpu = False
++    web_page = False
+     in_activity = False
+     flt: dict | None = None             # the <intent-filter> being read inside an <activity>
+     pos = hsize
+@@ -115,6 +118,7 @@ def _parse(data: bytes) -> ManifestInfo:
+             elif tag == "meta-data":
+                 name_ = _link_attrs(data, pos, astart, asize, acount, strings, resmap).get("name")
+                 uses_gms = uses_gms or name_ == GMS_VERSION
++                web_page = web_page or name_ == TWA_URL
+             elif tag == "service":
+                 name_ = _link_attrs(data, pos, astart, asize, acount, strings, resmap).get("name")
+                 gecko_gpu = gecko_gpu or name_ == GECKO_GPU
+@@ -200,6 +204,7 @@ def _parse(data: bytes) -> ManifestInfo:
+         permissions=tuple(permissions),
+         uses_gms=uses_gms,
+         gecko_gpu=gecko_gpu,
++        web_page=web_page,
+         required_split_types=types("required_split_types"),
+         split_types=types("split_types"),
+         split_required=found.get(("application", "split_required")) is True,
+diff --git a/src/apk_starter/confine.py b/src/apk_starter/confine.py
+index a563035..547dc0a 100644
+--- a/src/apk_starter/confine.py
++++ b/src/apk_starter/confine.py
+@@ -11,7 +11,8 @@ An app can use:
+ - the user's Pictures, Videos, Music and Documents (read only) and Downloads, if its manifest names the permission for
+   them and the user allows it when the app asks. Without it, it gets a folder of its own in Downloads, where also goes
+   what an app saves in Music, Pictures, ... (ATL's saved_files.c);
+-- the internet, if its manifest asks for android.permission.INTERNET.
++- the internet, if its manifest asks for android.permission.INTERNET. A web page packed as an app may leave that out,
++  since on Android a browser shows it: here it is shown in the app, whose web engine then needs the internet.
+ 
+ Install, uninstall and starting another app go over a socket to the Starter, which stays outside (isolation.py).
+ 
+@@ -90,6 +91,10 @@ def has(info: ApkInfo, denied: Iterable[str], names: Iterable[str]) -> bool:
+     return any(P + n in info.permissions and P + n not in off for n in names)
+ 
+ 
++def online(info: ApkInfo) -> bool:
++    return info.web_page or has(info, (), ("INTERNET",))
++
++
+ def _ruleset(rules: list[tuple[Path, int]], sockets: bool = False) -> int:
+     version = landlock_version()
+     handled = (ALL if version >= 3 else ALL & ~TRUNCATE) | (CONNECT if sockets else 0)
+@@ -228,7 +233,7 @@ class Confined(isolation.Sandbox):
+         argv = request["spawn"]
+         if self._proxy is None or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+             raise ValueError("malformed request")
+-        wanted = webproc.Request(argv, has(self.info, (), ("INTERNET",)))
++        wanted = webproc.Request(argv, online(self.info))
+         if len(fds) != len(wanted.forward):
+             raise ValueError("malformed request")
+         rw, ro, _rw_try, _ro_try = self.exposed()
+@@ -300,7 +305,7 @@ class Confined(isolation.Sandbox):
+         """Everything is made here: between fork() and exec() only the three calls remain."""
+         ruleset = _ruleset(rules, self._proxy is not None and self._guard is None)
+         self._ruleset_fd = ruleset
+-        internet = has(self.info, (), ("INTERNET",))
++        internet = online(self.info)
+         buffer, program = _program(_filter(internet))
+         guarded, guarded_program = _program(_filter(internet, True))
+         prctl, syscall, zero, watch = _libc.prctl, _libc.syscall, ctypes.c_ulong(0), self._guard
+diff --git a/src/apk_starter/launch.py b/src/apk_starter/launch.py
+index 822b3e7..7366f75 100644
+--- a/src/apk_starter/launch.py
++++ b/src/apk_starter/launch.py
+@@ -159,7 +159,7 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]
+     return env
+ 
+ 
+-CACHE_FORMAT = 3                    # 2: with the permissions, 3: gecko_gpu; older entries are read again
++CACHE_FORMAT = 4                    # 2: with the permissions, 3: gecko_gpu, 4: web_page; older entries are read again
+ 
+ 
+ def cached_apk_info(paths: Paths, apk: Path, lang: str | None,
+diff --git a/tests/test_apkinfo.py b/tests/test_apkinfo.py
+index e585568..a7c1d9a 100644
+--- a/tests/test_apkinfo.py
++++ b/tests/test_apkinfo.py
+@@ -200,6 +200,13 @@ def test_play_services_are_found_by_their_meta_data(tmp_path, strip_names):
+     assert [read_apk_info(f).uses_gms for f in (gms, other, plain)] == [True, False, False]
+ 
+ 
++def test_a_web_page_packed_as_an_app_is_found_by_its_meta_data(tmp_path):
++    page = make_apk(tmp_path / "w.apk", manifest=axml_manifest(
++        meta_data=["android.support.customtabs.trusted.DEFAULT_URL"]))
++    plain = make_apk(tmp_path / "p.apk", manifest=axml_manifest())
++    assert [read_apk_info(f).web_page for f in (page, plain)] == [True, False]
++
++
+ @pytest.mark.parametrize("strip_names", [False, True])
+ def test_geckoview_is_found_by_its_gpu_service(tmp_path, strip_names):
+     services = ["org.mozilla.gecko.process.GeckoChildProcessServices$tab0",
+diff --git a/tests/test_confine.py b/tests/test_confine.py
+index c55e8b3..5097b99 100644
+--- a/tests/test_confine.py
++++ b/tests/test_confine.py
+@@ -1,4 +1,5 @@
+ """confine.py: what an app can and cannot reach. The kernel decides here, so the tests run real processes."""
++import dataclasses
+ import os
+ import socket
+ import subprocess
+@@ -103,6 +104,8 @@ def test_the_internet_needs_the_permission(home):
+         assert run(home, info("INTERNET"), script.format(family)) in ("socket", "OSError: [Errno 97] Address family "
+                                                                       "not supported by protocol")
+     assert run(home, info(), script.format("AF_UNIX")) == "socket"
++    page = dataclasses.replace(info(), web_page=True)       # its browser is the app itself here
++    assert "PermissionError" not in run(home, page, script.format("AF_INET"))
+ 
+ 
+ def test_no_io_uring(home):
