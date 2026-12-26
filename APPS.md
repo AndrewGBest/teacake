@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 154 of 154 on x86 and 151 of 151 on ARM.
+Working now: 157 of 157 on x86 and 154 of 154 on ARM.
 
 ## Tools
 
@@ -21,7 +21,7 @@ Working now: 154 of 154 on x86 and 151 of 151 on ARM.
 | App Manager | 4.1.1 | works | works |
 | ArrowLoop | 3.3.8 | works | works |
 | Aurora Store | 4.8.6 | works | works |
-| AusweisApp |  | not tested | not tested |
+| AusweisApp | 2.5.5 | works | works |
 | Backlog Tracker | 1.2.8 | works | works |
 | Breathly | 2.2.0 | works | works |
 | Breezy Weather | 6.2.3_freenet | works | works |
@@ -29,9 +29,10 @@ Working now: 154 of 154 on x86 and 151 of 151 on ARM.
 | Chord Reader 2 | 2.4.2 | works | works |
 | ConnectBot | 1.12.1-oss | works | works |
 | Daily Dozen | 30 | works | works |
+| Dashchan |  | not tested | not tested |
 | DataBackup | 2.0.12 | works | works |
 | DataStats | 4.1.0 | works | works |
-| Electrum |  | not tested | not tested |
+| Electrum | 4.9.0 | works | works |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
@@ -39,7 +40,7 @@ Working now: 154 of 154 on x86 and 151 of 151 on ARM.
 | Fossify Clock | 1.6.0 | works | works |
 | Fossify Contacts | 1.6.0 | works | works |
 | Fossify Notes | 1.7.0 | works | works |
-| GeoNotes |  | not tested | not tested |
+| GeoNotes | 1.8.0 | works | works |
 | GitNex | 15.1.0 | works | works |
 | Guitar Fretboard Trainer | 1.1 | works | works |
 | GymMane | 2.9.0 | works | works |
@@ -198,6 +199,7 @@ Working now: 154 of 154 on x86 and 151 of 151 on ARM.
 | Mindustry | 8-fdroid-160.8 | works | works |
 | mobapp-game | v0.9.8 | works | works |
 | Moonlight | 12.2 | works | works |
+| Open Golf |  | not tested | not tested |
 | Open Surge | 6.1.3.0-fdroid | works | works |
 | OpenTTD | 14.1.rev128 | works | works |
 | osu! | 2026.1223.1-lazer | works | works |

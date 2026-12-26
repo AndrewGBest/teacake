@@ -971,3 +971,15 @@ name = "GeoNotes"
 package = "de.hauke_stieler.geonotes"
 kind = "tool"
 steps = ["see GeoNotes", "tap 50 60", "see DELETE"]
+
+[[app]]
+name = "Open Golf"
+package = "me.mgerdes.open_golf"
+kind = "game"
+steps = ["see OPEN GOLF"]
+
+[[app]]
+name = "Dashchan"
+package = "com.mishiranu.dashchan"
+kind = "tool"
+steps = ["see Preferences", "see Autohide"]

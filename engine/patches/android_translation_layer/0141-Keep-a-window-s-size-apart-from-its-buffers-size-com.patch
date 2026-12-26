@@ -1,0 +1,143 @@
+From 0d7b7f3b12af950cf5a2db76180b8ab03ed90666 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 03:51:01 +0000
+Subject: [PATCH] Keep a window's size apart from its buffers' size, complete a
+ text view's gravity
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/widget/TextView.java |  5 ++++
+ src/libandroid/egl.c                      |  4 ++--
+ src/libandroid/native_window.c            | 28 +++++++++++++++--------
+ src/libandroid/native_window.h            |  2 ++
+ src/libandroid/vulkan_swapchain.c         |  6 ++---
+ 5 files changed, 30 insertions(+), 15 deletions(-)
+
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 1e937c2..bc94c32 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -1391,6 +1391,11 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 
+ 	@Override
+ 	public void setGravity(int gravity) {
++		/* AOSP: the missing half is START or TOP; Material's text fields place their label by getGravity() */
++		if ((gravity & Gravity.RELATIVE_HORIZONTAL_GRAVITY_MASK) == 0)
++			gravity |= Gravity.START;
++		if ((gravity & Gravity.VERTICAL_GRAVITY_MASK) == 0)
++			gravity |= Gravity.TOP;
+ 		this.gravity = gravity;
+ 		applyAlignment();
+ 	}
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index e09ce2a..3d0c8ef 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -1150,8 +1150,8 @@ static void fit_back_buffer(ATLSurface *atl_surface, struct ANativeWindow *nativ
+ 	struct atl_surface_buffer *buffer = atl_surface->back_buffer;
+ 	if (!buffer || (atl_surface->remote && atl_surface->remote->remote_gone))
+ 		return;
+-	int width = ANativeWindow_getWidth(native_window);
+-	int height = ANativeWindow_getHeight(native_window);
++	int width = atl_native_window_buffer_width(native_window);
++	int height = atl_native_window_buffer_height(native_window);
+ 	if (width <= 0 || height <= 0 || (width == buffer->width && height == buffer->height))
+ 		return;
+ 	GLint previous_texture, previous_renderbuffer;
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index e1bec95..50d8240 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -174,12 +174,22 @@ void ANativeWindow_release(struct ANativeWindow *native_window)
+ 	}
+ }
+ 
++/* AOSP NATIVE_WINDOW_DEFAULT_WIDTH: the size of the next buffer, the one set with
++ * ANativeWindow_setBuffersGeometry() or else the window's */
++int32_t atl_native_window_buffer_width(struct ANativeWindow *native_window)
++{
++	return native_window->cpu.width ? native_window->cpu.width : ANativeWindow_getWidth(native_window);
++}
++
++int32_t atl_native_window_buffer_height(struct ANativeWindow *native_window)
++{
++	return native_window->cpu.height ? native_window->cpu.height : ANativeWindow_getHeight(native_window);
++}
++
++/* AOSP NATIVE_WINDOW_WIDTH: the consumer's default buffer size (the window's, an ImageReader's), whatever
++ * ANativeWindow_setBuffersGeometry() set: sokol sets half of it in each frame (Open Golf) */
+ int32_t ANativeWindow_getWidth(struct ANativeWindow *native_window)
+ {
+-	/* AOSP Surface::query(NATIVE_WINDOW_WIDTH): the size set with ANativeWindow_setBuffersGeometry(), else the
+-	 * consumer's default buffer size (an ImageReader's size) */
+-	if (native_window->cpu.width)
+-		return native_window->cpu.width;
+ 	if (native_window->image_reader)
+ 		return native_window->width;
+ 	if (native_window->remote_fd >= 0) {
+@@ -191,8 +201,6 @@ int32_t ANativeWindow_getWidth(struct ANativeWindow *native_window)
+ 
+ int32_t ANativeWindow_getHeight(struct ANativeWindow *native_window)
+ {
+-	if (native_window->cpu.height)
+-		return native_window->cpu.height;
+ 	if (native_window->image_reader)
+ 		return native_window->height;
+ 	if (native_window->remote_fd >= 0) {
+@@ -489,8 +497,8 @@ int32_t ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffe
+ {
+ 	if (window->cpu.locked)
+ 		return -EINVAL;
+-	int width = ANativeWindow_getWidth(window);
+-	int height = ANativeWindow_getHeight(window);
++	int width = atl_native_window_buffer_width(window);
++	int height = atl_native_window_buffer_height(window);
+ 	int format = ANativeWindow_getFormat(window);
+ 	if (width <= 0 || height <= 0)
+ 		return -EINVAL;
+@@ -1011,8 +1019,8 @@ VkResult bionic_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physi
+ 		struct ANativeWindow *native_window = vk_surface_native_windows ? g_hash_table_lookup(vk_surface_native_windows, surface) : NULL;
+ 		g_mutex_unlock(&vk_surface_lock);
+ 		if (native_window) {
+-			pSurfaceCapabilities->currentExtent.width = ANativeWindow_getWidth(native_window);
+-			pSurfaceCapabilities->currentExtent.height = ANativeWindow_getHeight(native_window);
++			pSurfaceCapabilities->currentExtent.width = atl_native_window_buffer_width(native_window);
++			pSurfaceCapabilities->currentExtent.height = atl_native_window_buffer_height(native_window);
+ 			/* MapLibre checks `supportedTransforms != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR` and otherwise treats
+ 			 * the surface as uninitialized. Vulkan controlled surface transforms are not directly supported in
+ 			 * Wayland and we would need to emulated them with wl_surface::set_buffer_transform if ever needed. */
+diff --git a/src/libandroid/native_window.h b/src/libandroid/native_window.h
+index 461e5e8..c8a148f 100644
+--- a/src/libandroid/native_window.h
++++ b/src/libandroid/native_window.h
+@@ -89,3 +89,5 @@ void ANativeWindow_acquire(struct ANativeWindow *native_window);
+ void ANativeWindow_release(struct ANativeWindow *native_window);
+ int32_t ANativeWindow_getWidth(struct ANativeWindow *native_window);
+ int32_t ANativeWindow_getHeight(struct ANativeWindow *native_window);
++int32_t atl_native_window_buffer_width(struct ANativeWindow *native_window);
++int32_t atl_native_window_buffer_height(struct ANativeWindow *native_window);
+diff --git a/src/libandroid/vulkan_swapchain.c b/src/libandroid/vulkan_swapchain.c
+index bd652d7..37e315f 100644
+--- a/src/libandroid/vulkan_swapchain.c
++++ b/src/libandroid/vulkan_swapchain.c
+@@ -126,8 +126,8 @@ static VkResult atl_vkGetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice pdev,
+ /* AOSP GetPhysicalDeviceSurfaceCapabilities2KHR() for a window without a transform hint */
+ static void remote_capabilities(struct remote_surface *surface, VkSurfaceCapabilitiesKHR *capabilities)
+ {
+-	uint32_t width = ANativeWindow_getWidth(surface->window);
+-	uint32_t height = ANativeWindow_getHeight(surface->window);
++	uint32_t width = atl_native_window_buffer_width(surface->window);
++	uint32_t height = atl_native_window_buffer_height(surface->window);
+ 	capabilities->minImageCount = MIN_IMAGES;
+ 	capabilities->maxImageCount = MAX_IMAGES;
+ 	capabilities->currentExtent = (VkExtent2D){width, height};
+@@ -227,7 +227,7 @@ static VkResult atl_vkGetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice pde
+ 	if (*count < 1)
+ 		return VK_INCOMPLETE;
+ 	*count = 1;
+-	rects[0] = (VkRect2D){{0, 0}, {ANativeWindow_getWidth(surface->window), ANativeWindow_getHeight(surface->window)}};
++	rects[0] = (VkRect2D){{0, 0}, {atl_native_window_buffer_width(surface->window), atl_native_window_buffer_height(surface->window)}};
+ 	return VK_SUCCESS;
+ }
+ 

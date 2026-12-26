@@ -1,0 +1,87 @@
+From d580cf538f7755c89abdfd4a7c669b5035591334 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 04:01:59 +0000
+Subject: [PATCH] Give apps Android's private layout of a toast
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android/content/res/Resources.java        |  7 +++-
+ src/api-impl/android/view/LayoutInflater.java | 39 +++++++++++++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/content/res/Resources.java b/src/api-impl/android/content/res/Resources.java
+index 7284359..e06f01b 100644
+--- a/src/api-impl/android/content/res/Resources.java
++++ b/src/api-impl/android/content/res/Resources.java
+@@ -2068,7 +2068,12 @@ public class Resources {
+ 		} catch (Exception e) {
+ 			// Ignore
+ 		}
+-		return mAssets.getResourceIdentifier(name, defType, defPackage);
++		int id = mAssets.getResourceIdentifier(name, defType, defPackage);
++		/* the framework resources here lack Android's private layout of a toast, which apps inflate for its text view
++		 * and background (Dashchan); LayoutInflater makes that view for this id, which nothing else uses */
++		if (id == 0 && "transient_notification".equals(name) && "layout".equals(defType) && "android".equals(defPackage))
++			id = android.view.LayoutInflater.TOAST_LAYOUT;
++		return id;
+ 	}
+ 
+ 	/**
+diff --git a/src/api-impl/android/view/LayoutInflater.java b/src/api-impl/android/view/LayoutInflater.java
+index ac11c35..74c486c 100644
+--- a/src/api-impl/android/view/LayoutInflater.java
++++ b/src/api-impl/android/view/LayoutInflater.java
+@@ -522,6 +522,9 @@ public abstract class LayoutInflater {
+         if (view != null) {
+             return view;
+         }
++        if (resource == TOAST_LAYOUT) {
++            return inflateToast(root, attachToRoot);
++        }
+         XmlResourceParser parser = res.getLayout(resource);
+         try {
+             return inflate(parser, root, attachToRoot);
+@@ -530,6 +533,42 @@ public abstract class LayoutInflater {
+         }
+     }
+ 
++    /**
++     * What Resources.getIdentifier() gives for Android's private layout "transient_notification"
++     * @hide
++     */
++    public static final int TOAST_LAYOUT = com.android.internal.R.layout.progress_dialog_holo;
++
++    private View inflateToast(@Nullable ViewGroup root, boolean attachToRoot) {
++        final float density = getContext().getResources().getDisplayMetrics().density;
++        android.widget.LinearLayout layout = new android.widget.LinearLayout(getContext());
++        layout.setGravity(Gravity.CENTER_VERTICAL);
++        layout.setPadding((int)(16 * density), 0, (int)(16 * density), 0);
++        android.graphics.drawable.GradientDrawable background = new android.graphics.drawable.GradientDrawable();
++        TypedArray a = getContext().obtainStyledAttributes(new int[] {android.R.attr.colorBackground});
++        background.setColor(a.getColor(0, 0xffffffff));
++        a.recycle();
++        background.setCornerRadius(28 * density);
++        layout.setBackground(background);
++        android.widget.TextView message = new android.widget.TextView(getContext());
++        message.setId(android.R.id.message);
++        message.setTextSize(14);
++        message.setMaxLines(2);
++        message.setEllipsize(android.text.TextUtils.TruncateAt.END);
++        message.setPadding(0, (int)(12 * density), 0, (int)(12 * density));
++        layout.addView(message, new android.widget.LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
++        if (root == null) {
++            return layout;
++        }
++        ViewGroup.LayoutParams params = new ViewGroup.MarginLayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
++        if (attachToRoot) {
++            root.addView(layout, params);
++            return root;
++        }
++        layout.setLayoutParams(root.generateLayoutParams(params));
++        return layout;
++    }
++
+     private @Nullable
+     View tryInflatePrecompiled(int resource, Resources res, @Nullable ViewGroup root,
+         boolean attachToRoot) {
