@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 152 of 152 on x86 and 149 of 149 on ARM.
+Working now: 154 of 154 on x86 and 151 of 151 on ARM.
 
 ## Tools
 
@@ -21,6 +21,7 @@ Working now: 152 of 152 on x86 and 149 of 149 on ARM.
 | App Manager | 4.1.1 | works | works |
 | ArrowLoop | 3.3.8 | works | works |
 | Aurora Store | 4.8.6 | works | works |
+| AusweisApp |  | not tested | not tested |
 | Backlog Tracker | 1.2.8 | works | works |
 | Breathly | 2.2.0 | works | works |
 | Breezy Weather | 6.2.3_freenet | works | works |
@@ -30,6 +31,7 @@ Working now: 152 of 152 on x86 and 149 of 149 on ARM.
 | Daily Dozen | 30 | works | works |
 | DataBackup | 2.0.12 | works | works |
 | DataStats | 4.1.0 | works | works |
+| Electrum |  | not tested | not tested |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
@@ -37,6 +39,7 @@ Working now: 152 of 152 on x86 and 149 of 149 on ARM.
 | Fossify Clock | 1.6.0 | works | works |
 | Fossify Contacts | 1.6.0 | works | works |
 | Fossify Notes | 1.7.0 | works | works |
+| GeoNotes |  | not tested | not tested |
 | GitNex | 15.1.0 | works | works |
 | Guitar Fretboard Trainer | 1.1 | works | works |
 | GymMane | 2.9.0 | works | works |
@@ -65,9 +68,9 @@ Working now: 152 of 152 on x86 and 149 of 149 on ARM.
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
-| OpenCalc |  | not tested | not tested |
+| OpenCalc | 3.2.0 | works | works |
 | Openreads | 2.13.0 | works | works |
-| OpenVPN for Android |  | not tested | not tested |
+| OpenVPN for Android | 0.7.69 | works | works |
 | PassVault | 2.2.5 | works | works |
 | Passwords to remember | 1.0.7 | works | works |
 | Persian Calendar | 10.2.0 | works | works |

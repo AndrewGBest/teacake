@@ -953,3 +953,21 @@ name = "OpenVPN for Android"
 package = "de.blinkt.openvpn"
 kind = "tool"
 steps = ["see No VPN profiles", "tap 47 16.4", "see Quick Start"]
+
+[[app]]
+name = "Electrum"
+package = "org.electrum.electrum"
+kind = "tool"
+steps = ["see Terms of Use"]
+
+[[app]]
+name = "AusweisApp"
+package = "com.governikus.ausweisapp2"
+kind = "tool"
+steps = ["see Securely identify yourself"]
+
+[[app]]
+name = "GeoNotes"
+package = "de.hauke_stieler.geonotes"
+kind = "tool"
+steps = ["see GeoNotes", "tap 50 60", "see DELETE"]

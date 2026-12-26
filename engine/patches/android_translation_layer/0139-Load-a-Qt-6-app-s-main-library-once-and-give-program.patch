@@ -1,0 +1,50 @@
+From 8dc959e350e07839c3b39bb11de8c631dbb51efb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 03:18:14 +0000
+Subject: [PATCH] Load a Qt 6 app's main library once, and give programs
+ ANDROID_DATA and ANDROID_STORAGE
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/content/pm/PackageParser.java | 10 ++++------
+ src/main-executable/main.c                         |  5 +++++
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 5b5da89..00b395e 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -2017,12 +2017,10 @@ public class PackageParser {
+ 			ai.flags |= ApplicationInfo.FLAG_SUPPORTS_RTL;
+ 		}
+ 
+-		/* newer Qt apps look for their main library in the APK without this flag */
+-		if (sa.getBoolean(
+-			com.android.internal.R.styleable.AndroidManifestApplication_extractNativeLibs,
+-			true)) {
+-			ai.flags |= ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS;
+-		}
++		/* The libraries are always unpacked into nativeLibraryDir, also with extractNativeLibs="false".
++		 * Without this flag Qt 6 opens its main library from the APK as well, so its constructors run
++		 * twice (AusweisApp: "Cannot add multiple registrations"). */
++		ai.flags |= ApplicationInfo.FLAG_EXTRACT_NATIVE_LIBS;
+ 
+ 		if (sa.getBoolean(
+ 			com.android.internal.R.styleable.AndroidManifestApplication_usesCleartextTraffic,
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 340b700..a9ba998 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -1593,6 +1593,11 @@ int main(int argc, char **argv)
+ 	 * handler that came last got the other one's signals and crashed. WebKitGTK gets one that nothing uses. */
+ 	setenv("JSC_SIGNAL_FOR_GC", "16", 0); /* SIGSTKFLT */
+ 
++	/* Android sets these for every app, and native code tells Android by them: Python apps look for ANDROID_DATA in
++	 * os.environ (Electrum), a copy of the environment that no getenv() of ours can add to. ART ignores it here. */
++	setenv("ANDROID_DATA", "/data", 1);
++	setenv("ANDROID_STORAGE", "/storage", 1);
++
+ 	/* this has to be done in the main executable, so might as well do it here */
+ 	init__r_debug();
+ 

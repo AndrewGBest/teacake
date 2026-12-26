@@ -1,0 +1,117 @@
+From 081ee373ae44b01515b0f287ba94973bfcc93504 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 03:28:36 +0000
+Subject: [PATCH] Quiet spinners in views that are gone; default icons and null
+ pictures for resource 0
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android/content/pm/PackageManager.java    |  4 ++++
+ .../android/graphics/BitmapFactory.java       | 12 ++++++----
+ src/api-impl/android/widget/Spinner.java      | 23 +++++++++++++++++--
+ 3 files changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index c6f1648..3c1f51d 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -3846,6 +3846,8 @@ public class PackageManager {
+ 		ATLLoadedApp app = ATLLoadedAppManager.getAppFromPackageName(info.packageName);
+ 		if (app == null)
+ 			return null;
++		if (info.icon == 0)
++			return getDefaultActivityIcon();
+ 		return app.default_resources.getDrawable(info.icon, app.getDefaultTheme());
+ 	}
+ 
+@@ -3869,6 +3871,8 @@ public class PackageManager {
+ 		ATLLoadedApp app = ATLLoadedAppManager.getAppFromPackageName(packageName);
+ 		if (app == null)
+ 			throw new NameNotFoundException(packageName);
++		if (app.pkg.applicationInfo.icon == 0)
++			return getDefaultActivityIcon();
+ 		return app.default_resources.getDrawable(app.pkg.applicationInfo.icon, app.getDefaultTheme());
+ 	}
+ 
+diff --git a/src/api-impl/android/graphics/BitmapFactory.java b/src/api-impl/android/graphics/BitmapFactory.java
+index 3ad6ef0..c4a2590 100644
+--- a/src/api-impl/android/graphics/BitmapFactory.java
++++ b/src/api-impl/android/graphics/BitmapFactory.java
+@@ -17,7 +17,6 @@
+ package android.graphics;
+ 
+ import android.content.res.Resources;
+-import android.content.res.Resources.NotFoundException;
+ import android.os.Trace;
+ import android.util.DisplayMetrics;
+ import android.util.Log;
+@@ -448,9 +447,14 @@ public class BitmapFactory {
+ 	 *         decoded, or, if opts is non-null, if opts requested only the
+ 	 *         size be returned (in opts.outWidth and opts.outHeight)
+ 	 */
+-	public static Bitmap decodeResource(Resources res, int id, Options opts) throws NotFoundException {
++	public static Bitmap decodeResource(Resources res, int id, Options opts) {
+ 		TypedValue value = new TypedValue();
+-		Bitmap bitmap = decodeResourceStream(res, value, res.openRawResource(id, value), null, opts);
++		Bitmap bitmap = null;
++		try (InputStream is = res.openRawResource(id, value)) {
++			bitmap = decodeResourceStream(res, value, is, null, opts);
++		} catch (Exception e) {
++			/* AOSP: no such resource gives null; Capacitor's notifications ask for the icon 0 */
++		}
+ 		if (bitmap == null && opts != null && opts.inBitmap != null) {
+ 			throw new IllegalArgumentException("Problem decoding into existing bitmap");
+ 		}
+@@ -468,7 +472,7 @@ public class BitmapFactory {
+ 	 * @param id The resource id of the image data
+ 	 * @return The decoded bitmap, or null if the image could not be decode.
+ 	 */
+-	public static Bitmap decodeResource(Resources res, int id) throws NotFoundException {
++	public static Bitmap decodeResource(Resources res, int id) {
+ 		return decodeResource(res, id, null);
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/Spinner.java b/src/api-impl/android/widget/Spinner.java
+index 37b75e7..c0fe656 100644
+--- a/src/api-impl/android/widget/Spinner.java
++++ b/src/api-impl/android/widget/Spinner.java
+@@ -173,17 +173,36 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 	}
+ 
+ 	/* AOSP tells the listener of a new selection in the next layout, never inside setAdapter() or setSelection(),
+-	 * and only when the spinner is in a window; a listener that is set before that layout is told, too */
++	 * and only when the spinner is in a window; a listener that is set before that layout is told, too. Inside a
++	 * view that is gone there is no layout: the listener of GeoNotes would crash before its panel opens */
+ 	private void reportSelection() {
+ 		if (selectionReporter == null)
+ 			selectionReporter = () -> {
+-				if (isAttachedToWindow())
++				reportWhenMeasured = isInsideGoneView();
++				if (isAttachedToWindow() && !reportWhenMeasured)
+ 					checkSelectionChanged();
+ 			};
+ 		removeCallbacks(selectionReporter);
+ 		post(selectionReporter);
+ 	}
+ 
++	private boolean reportWhenMeasured;
++
++	private boolean isInsideGoneView() {
++		for (Object view = this; view instanceof View; view = ((View)view).getParent()) {
++			if (((View)view).getVisibility() == GONE)
++				return true;
++		}
++		return false;
++	}
++
++	@Override
++	protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
++		super.onMeasure(widthMeasureSpec, heightMeasureSpec);
++		if (reportWhenMeasured)
++			reportSelection();
++	}
++
+ 	@Override
+ 	protected void onAttachedToWindow() {
+ 		super.onAttachedToWindow();
