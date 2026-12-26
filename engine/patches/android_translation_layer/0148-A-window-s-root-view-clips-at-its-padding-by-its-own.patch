@@ -1,0 +1,28 @@
+From 334a5c71f4c0e6e434ed01044108101934abf74b Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 05:41:37 +0000
+Subject: [PATCH] A window's root view clips at its padding by its own size
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/views/android_view_View.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index d145c93..bc672c1 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -100,8 +100,10 @@ static void java_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 	gboolean clip = wrapper && wrapper->clip_to_padding && (padding->left || padding->top || padding->right || padding->bottom) &&
+ 	                gtk_widget_get_first_child(widget) && gtk_widget_compute_point(parent, widget, &GRAPHENE_POINT_INIT(padding->left, padding->top), &origin);
+ 	if (clip)
+-		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(origin.x, origin.y, MAX(wrapper->real_width - padding->left - padding->right, 0),
+-		                                                    MAX(wrapper->real_height - padding->top - padding->bottom, 0)));
++		/* the root view of a window is laid out by GTK, not by View.layout(): it has the size of its widget */
++		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(origin.x, origin.y,
++		                                                    MAX((wrapper->laid_out ? wrapper->real_width : gtk_widget_get_width(parent)) - padding->left - padding->right, 0),
++		                                                    MAX((wrapper->laid_out ? wrapper->real_height : gtk_widget_get_height(parent)) - padding->top - padding->bottom, 0)));
+ 	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
+ 		wrapper_widget_snapshot_shadow(widget, child, snapshot);
+ 		gtk_widget_snapshot_child(widget, child, snapshot);

@@ -1007,3 +1007,27 @@ name = "SatDump"
 package = "org.satdump.SatDump"
 kind = "tool"
 steps = ["see Search pipelines", "wait 2", "tap 20 11", "wait 1", "type meteor", "see METEOR HRPT"]
+
+[[app]]
+name = "Cube Run"
+package = "cube.run"
+kind = "game"
+steps = ["moves", "tap 50 55", "wait 1", "moves"]
+
+[[app]]
+name = "Braincup"
+package = "com.inspiredandroid.braincup"
+kind = "game"
+steps = ["see DAILY CHALLENGE", "tap 91 70", "wait 2", "see START"]
+
+[[app]]
+name = "Helio"
+package = "fm.helio"
+kind = "media"
+steps = ["see New project", "see A Dorian"]
+
+[[app]]
+name = "AndStatus"
+package = "org.andstatus.app"
+kind = "communication"
+steps = ["see GET STARTED", "tap LEARN MORE", "wait 2", "see AndStatus"]

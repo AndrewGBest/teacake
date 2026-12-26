@@ -1,0 +1,393 @@
+From ace47ce97fbabb524c54662cbe357fac5570233f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 05:27:27 +0000
+Subject: [PATCH] Children end at a group's padding; a size change is heard
+ with the new bounds; windows of apps that handle screenSize are never
+ relaunched for a resize; a SurfaceView's frames do not draw the view again
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../content/android_content_Context.c         |  8 ++-
+ src/api-impl-jni/views/android_view_View.c    | 17 +++++++
+ .../views/android_view_ViewGroup.c            |  7 +++
+ .../views/android_view_WindowManagerImpl.c    |  2 +-
+ src/api-impl-jni/widgets/WrapperWidget.c      | 50 ++++++++++++++++++-
+ src/api-impl-jni/widgets/WrapperWidget.h      |  9 ++++
+ .../widgets/android_view_SurfaceView.c        |  1 +
+ src/api-impl/android/app/Activity.java        | 27 ++++++----
+ src/api-impl/android/content/Context.java     |  2 +
+ src/api-impl/android/view/SurfaceView.java    |  4 +-
+ src/api-impl/android/view/View.java           |  5 +-
+ src/api-impl/android/view/ViewGroup.java      |  5 ++
+ src/api-impl/android/view/Window.java         |  3 ++
+ 13 files changed, 124 insertions(+), 16 deletions(-)
+
+diff --git a/src/api-impl-jni/content/android_content_Context.c b/src/api-impl-jni/content/android_content_Context.c
+index 8faf33d..2c28ed3 100644
+--- a/src/api-impl-jni/content/android_content_Context.c
++++ b/src/api-impl-jni/content/android_content_Context.c
+@@ -198,7 +198,7 @@ static void appearance_read(void)
+ 
+ /* the window was resized: take the screen size of the configuration (and the window size that
+  * DisplayMetrics reports) from its new size, like at the start from the window size option */
+-JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfigFromWindow(JNIEnv *env, jclass this, jlong window_ptr, jobject config)
++JNIEXPORT void JNICALL Java_android_content_Context_native_1updateDisplaySize(JNIEnv *env, jclass this, jlong window_ptr)
+ {
+ 	GtkWidget *window = _PTR(window_ptr);
+ 	/* without the title bar, and without the navigation bar, which is in a box below the activities (main.c) */
+@@ -208,6 +208,12 @@ JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfigFromWind
+ 	jclass display = (*env)->FindClass(env, "android/view/Display");
+ 	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_width", "I"), gtk_widget_get_width(content));
+ 	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_height", "I"), gtk_widget_get_height(content));
++}
++
++JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfigFromWindow(JNIEnv *env, jclass this, jlong window_ptr, jobject config)
++{
++	GtkWidget *window = _PTR(window_ptr);
++	Java_android_content_Context_native_1updateDisplaySize(env, this, window_ptr);
+ 	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+ 	GdkMonitor *monitor = surface ? gdk_display_get_monitor_at_surface(gtk_widget_get_display(window), surface) : NULL;
+ 	if (!monitor)
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 1837053..d145c93 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -92,10 +92,22 @@ static void java_widget_dispose(GObject *java_widget)
+ /* like GtkWidget's default, with the elevation shadow of each child below it */
+ static void java_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ {
++	/* AOSP ViewGroup.dispatchDraw(): the children end at the group's padding if clipToPadding is on */
++	GtkWidget *parent = gtk_widget_get_parent(widget);
++	WrapperWidget *wrapper = WRAPPER_IS_WIDGET(parent) ? WRAPPER_WIDGET(parent) : NULL;
++	const GtkBorder *padding = wrapper ? &wrapper->group_padding : NULL;
++	graphene_point_t origin;
++	gboolean clip = wrapper && wrapper->clip_to_padding && (padding->left || padding->top || padding->right || padding->bottom) &&
++	                gtk_widget_get_first_child(widget) && gtk_widget_compute_point(parent, widget, &GRAPHENE_POINT_INIT(padding->left, padding->top), &origin);
++	if (clip)
++		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(origin.x, origin.y, MAX(wrapper->real_width - padding->left - padding->right, 0),
++		                                                    MAX(wrapper->real_height - padding->top - padding->bottom, 0)));
+ 	for (GtkWidget *child = gtk_widget_get_first_child(widget); child; child = gtk_widget_get_next_sibling(child)) {
+ 		wrapper_widget_snapshot_shadow(widget, child, snapshot);
+ 		gtk_widget_snapshot_child(widget, child, snapshot);
+ 	}
++	if (clip)
++		gtk_snapshot_pop(snapshot);
+ }
+ /* the widget that draws the view is no target either when the view lets the pointer through (wrapper_widget_contains()) */
+ static gboolean java_widget_contains(GtkWidget *widget, double x, double y)
+@@ -1120,6 +1132,11 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setPadding(JNIEnv *env, jo
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	if (ATL_IS_ANDROID_LAYOUT(gtk_widget_get_layout_manager(widget))) {
++		GtkWidget *wrapper = gtk_widget_get_parent(widget);
++		if (WRAPPER_IS_WIDGET(wrapper)) {
++			WRAPPER_WIDGET(wrapper)->group_padding = (GtkBorder){.left = left, .right = right, .top = top, .bottom = bottom};
++			gtk_widget_queue_draw(widget);
++		}
+ 		return;
+ 	}
+ 
+diff --git a/src/api-impl-jni/views/android_view_ViewGroup.c b/src/api-impl-jni/views/android_view_ViewGroup.c
+index 285dd8e..2ff53ba 100644
+--- a/src/api-impl-jni/views/android_view_ViewGroup.c
++++ b/src/api-impl-jni/views/android_view_ViewGroup.c
+@@ -105,6 +105,13 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1setBlockDescendantsFo
+ 	gtk_widget_set_can_focus(widget, !block && !g_object_get_data(G_OBJECT(widget), "atl-not-focusable"));
+ }
+ 
++JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1setClipToPadding(JNIEnv *env, jobject this, jlong widget_ptr, jboolean clip_to_padding)
++{
++	GtkWidget *wrapper = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
++	WRAPPER_WIDGET(wrapper)->clip_to_padding = clip_to_padding;
++	gtk_widget_queue_draw(GTK_WIDGET(_PTR(widget_ptr)));
++}
++
+ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1setClipChildren(JNIEnv *env, jobject this, jlong widget_ptr, jboolean clip_children)
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))));
+diff --git a/src/api-impl-jni/views/android_view_WindowManagerImpl.c b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+index d8ef555..be6f3f8 100644
+--- a/src/api-impl-jni/views/android_view_WindowManagerImpl.c
++++ b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+@@ -117,7 +117,7 @@ static void add_window_style(GtkPopover *popover)
+ 	static gboolean provider_added = FALSE;
+ 	if (!provider_added) {
+ 		GtkCssProvider *css_provider = gtk_css_provider_new();
+-		gtk_css_provider_load_from_string(css_provider, "popover.atl-window > contents { background: none; border: none; box-shadow: none; padding: 0; }");
++		gtk_css_provider_load_from_string(css_provider, "popover.atl-window > contents { background: none; border: none; box-shadow: none; padding: 0; border-radius: 0; }");
+ 		gtk_style_context_add_provider_for_display(gtk_widget_get_display(GTK_WIDGET(popover)), GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+ 		g_object_unref(css_provider);
+ 		provider_added = TRUE;
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 3b83ebf..0a1d9d1 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -103,6 +103,7 @@ static void wrapper_widget_get_property(GObject *object, guint property_id, GVal
+ static void wrapper_widget_init(WrapperWidget *wrapper_widget)
+ {
+ 	wrapper_widget->clip_children = TRUE;
++	wrapper_widget->clip_to_padding = TRUE;
+ }
+ 
+ static void wrapper_widget_dispose(GObject *wrapper_widget)
+@@ -110,6 +111,7 @@ static void wrapper_widget_dispose(GObject *wrapper_widget)
+ 	GtkWidget *widget = GTK_WIDGET(wrapper_widget);
+ 	g_clear_pointer(&WRAPPER_WIDGET(wrapper_widget)->outline_clip_path, gsk_path_unref);
+ 	g_clear_pointer(&WRAPPER_WIDGET(wrapper_widget)->shadow_path, gsk_path_unref);
++	g_clear_pointer(&WRAPPER_WIDGET(wrapper_widget)->view_node, gsk_render_node_unref);
+ 	GtkWidget *child = gtk_widget_get_first_child(widget);
+ 	while (child) {
+ 		GtkWidget *_child = gtk_widget_get_next_sibling(child);
+@@ -485,6 +487,49 @@ static gboolean push_fading_edges(WrapperWidget *wrapper, GdkSnapshot *snapshot)
+ 	return TRUE;
+ }
+ 
++/* AOSP: the frames of a SurfaceView's surface are composed below or above the window and never draw the view. Here
++ * GTK draws the widget for each frame, but what the view draws itself is kept until the view changes: JUCE renders a
++ * frame whenever its SurfaceView is drawn, and would render all the time. */
++static void draw_surface_view(WrapperWidget *wrapper, GdkSnapshot *snapshot)
++{
++	JNIEnv *env = get_jni_env();
++	if (wrapper->view_changed || !wrapper->view_node || wrapper->view_node_width != wrapper->real_width || wrapper->view_node_height != wrapper->real_height) {
++		wrapper->view_changed = FALSE;
++		g_clear_pointer(&wrapper->view_node, gsk_render_node_unref);
++		GdkSnapshot *view = gtk_snapshot_new();
++		_SET_LONG_FIELD(wrapper->canvas, "snapshot", _INTPTR(view));
++		_SET_INT_FIELD(wrapper->canvas, "width", wrapper->real_width);
++		_SET_INT_FIELD(wrapper->canvas, "height", wrapper->real_height);
++		_SET_BOOL_FIELD(wrapper->canvas, "drew_render_node", FALSE);
++		_SET_BOOL_FIELD(wrapper->jobj, "atl_drawsWithoutSurface", TRUE);
++		J__View__drawWithLayer(env, wrapper->jobj, wrapper->canvas);
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			(*env)->ExceptionClear(env);
++		}
++		_SET_BOOL_FIELD(wrapper->jobj, "atl_drawsWithoutSurface", FALSE);
++		J__GskCanvas__finishRecording(env, wrapper->canvas, wrapper->jobj);
++		if ((*env)->ExceptionCheck(env)) {
++			(*env)->ExceptionDescribe(env);
++			(*env)->ExceptionClear(env);
++		}
++		wrapper->view_node = gtk_snapshot_free_to_node(view);
++		if (!wrapper->view_node)
++			wrapper->view_node = gsk_container_node_new(NULL, 0);
++		wrapper->view_node_width = wrapper->real_width;
++		wrapper->view_node_height = wrapper->real_height;
++		/* these may change without the view knowing */
++		if (_GET_BOOL_FIELD(wrapper->canvas, "drew_render_node") || wrapper->background)
++			wrapper->view_changed = TRUE;
++	}
++	gboolean surface_above = _GET_INT_FIELD(wrapper->jobj, "mRequestedSubLayer") >= 0; // SurfaceView.isAboveParent()
++	if (surface_above)
++		gtk_snapshot_append_node(snapshot, wrapper->view_node);
++	gtk_widget_snapshot_child(&wrapper->parent_instance, wrapper->child, snapshot);
++	if (!surface_above)
++		gtk_snapshot_append_node(snapshot, wrapper->view_node);
++}
++
+ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ {
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(widget);
+@@ -551,7 +596,9 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 	}
+ 	if (wrapper->fades_edges && wrapper->jobj && wrapper->real_width > 0 && wrapper->real_height > 0 && push_fading_edges(wrapper, snapshot))
+ 		clips++;
+-	if (wrapper->have_custom_draw_method) {
++	if (wrapper->have_custom_draw_method && wrapper->is_surface_view) {
++		draw_surface_view(wrapper, snapshot);
++	} else if (wrapper->have_custom_draw_method) {
+ 		JNIEnv *env = get_jni_env();
+ 		/* AOSP: EdgeEffect.draw() stretches the RenderNode of the view it draws into; View clears the
+ 		 * stretch before each draw and hwui applies it when it draws the node. A view that stretched
+@@ -735,6 +782,7 @@ void wrapper_widget_set_animating(WrapperWidget *wrapper, gboolean animating)
+ 
+ void wrapper_widget_queue_draw(WrapperWidget *wrapper)
+ {
++	wrapper->view_changed = TRUE;
+ 	if (wrapper->have_custom_draw_method) {
+ 		/* schedule the call to gtk_widget_queue_draw for a future event loop pass in case we're currently inside the snapshot */
+ 		/* GTK+ uses G_PRIORITY_HIGH_IDLE + 10 for resizing operations, and G_PRIORITY_HIGH_IDLE + 20 for redrawing operations. */
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 6e7d2d6..1280ccf 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -33,6 +33,12 @@ struct _WrapperWidget {
+ 	int hover_x;
+ 	int hover_y;
+ 	bool have_custom_draw_method;
++	/* a SurfaceView that draws something itself: a new frame of its surface does not draw the view again, see
++	 * draw_surface_view() */
++	gboolean is_surface_view;
++	gboolean view_changed;
++	int view_node_width, view_node_height;
++	GskRenderNode *view_node;
+ 	bool have_custom_computeScroll;
+ 	/* elevation shadow around the view's outline, drawn when shadow_z > 0 */
+ 	graphene_rect_t shadow_rect;
+@@ -49,6 +55,9 @@ struct _WrapperWidget {
+ 	/* clipping like AOSP: clipChildren of the view (as a parent, default on) clips each child to
+ 	 * its bounds; setClipBounds() and setClipToOutline() clip the view itself */
+ 	gboolean clip_children;
++	/* clipToPadding (default on): a view group cuts its children off at its padding */
++	gboolean clip_to_padding;
++	GtkBorder group_padding;
+ 	gboolean fades_edges;
+ 	gboolean passes_pointer; // the running gesture is for the web view below, see pick_web_view_below()
+ 	gboolean has_clip_bounds;
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 3820f5f..3abf01c 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -318,6 +318,7 @@ JNIEXPORT jlong JNICALL Java_android_view_SurfaceView_native_1constructor(JNIEnv
+ 	g_object_set_data(G_OBJECT(graphics_offload), "atl-surface-view-widget", dummy);
+ 	wrapper_widget_set_child(WRAPPER_WIDGET(wrapper), graphics_offload);
+ 	wrapper_widget_set_jobject(WRAPPER_WIDGET(wrapper), env, this);
++	WRAPPER_WIDGET(wrapper)->is_surface_view = TRUE;
+ 	gtk_widget_set_hexpand(wrapper, true);
+ 	gtk_widget_set_vexpand(wrapper, true);
+ 
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index de2df0d..0f35c9b 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -1516,11 +1516,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		if (appResources != resources)
+ 			appResources.updateConfiguration(newConfig, metrics);
+ 
+-		int handled = 0;
+-		try {
+-			handled = getPackageManager().getActivityInfo(getComponentName(), 0).getRealConfigChanged();
+-		} catch (PackageManager.NameNotFoundException e) {
+-		}
++		int handled = handledConfigChanges();
+ 		/* ActivityThread.reportSizeConfigurations() */
+ 		if (mSizeConfigurations == null)
+ 			mSizeConfigurations = new SizeConfigurationBuckets(resources.getSizeConfigurations());
+@@ -1532,6 +1528,21 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		mCurrentConfig = new Configuration(newConfig);
+ 	}
+ 
++	/* The activity's configChanges. Phones change the smallest width and the size class of the screen only when
++	 * they are folded, so many apps name "screenSize" alone, and some end when they are relaunched (JUCE). A
++	 * desktop window changes all three as it is resized: who handles the one gets the others as well. */
++	private int handledConfigChanges() {
++		int handled;
++		try {
++			handled = getPackageManager().getActivityInfo(getComponentName(), 0).getRealConfigChanged();
++		} catch (PackageManager.NameNotFoundException e) {
++			return 0;
++		}
++		if ((handled & ActivityInfo.CONFIG_SCREEN_SIZE) != 0)
++			handled |= ActivityInfo.CONFIG_SMALLEST_SCREEN_SIZE | ActivityInfo.CONFIG_SCREEN_LAYOUT;
++		return handled;
++	}
++
+ 	/* Activity.mCurrentConfig: the configuration the activity was created with or last told about */
+ 	private Configuration mCurrentConfig;
+ 
+@@ -1568,11 +1579,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 			return;
+ 		Configuration oldConfig = mCurrentConfig;
+ 		mCurrentConfig = newConfig;
+-		int handled = 0;
+-		try {
+-			handled = getPackageManager().getActivityInfo(getComponentName(), 0).getRealConfigChanged();
+-		} catch (PackageManager.NameNotFoundException e) {
+-		}
++		int handled = handledConfigChanges();
+ 		if (mSizeConfigurations == null)
+ 			mSizeConfigurations = new SizeConfigurationBuckets(resources.getSizeConfigurations());
+ 		int changes = SizeConfigurationBuckets.filterDiff(diff, oldConfig, newConfig, mSizeConfigurations);
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index dc56eea..9a48a38 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -323,6 +323,8 @@ public abstract class Context {
+ 	protected static native void native_updateConfig(Configuration config);
+ 	private static native double native_getMonitorScale();
+ 	protected static native void native_updateConfigFromWindow(long window, Configuration config);
++	/** the size of the Display alone, from the window */
++	public static native void native_updateDisplaySize(long window);
+ 	protected static native void nativeOpenFile(int fd);
+ 	/* appLabels/appIcons: other installed apps that take what is shared (ATLLoadedAppManager.shareTargets()); when
+ 	 * the user picks one, the sheet calls runShareAppTarget() with its index */
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index 0071024..99fadfe 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -373,11 +373,13 @@ public class SurfaceView extends View {
+ 	 * it) or above it; what the view draws (background, onDraw(), children, foreground) is on the window. When ATL
+ 	 * draws the view through Java (it draws something itself, e.g. after setWillNotDraw(false)), the surface's
+ 	 * widget goes into the same drawing: before the view's own drawing, or after it for a surface above the window */
++	private boolean atl_drawsWithoutSurface; // set by the native code (draw_surface_view()), which draws the surface itself
++
+ 	@Override
+ 	public void draw(android.graphics.Canvas canvas) {
+ 		/* a render thread that draws the view into the surface's own canvas (a common mistake that works on Android)
+ 		 * gets only what the view draws */
+-		boolean surface = canvas instanceof android.atl.GskCanvas && widget != 0 && android.os.Looper.getMainLooper().isCurrentThread();
++		boolean surface = !atl_drawsWithoutSurface && canvas instanceof android.atl.GskCanvas && widget != 0 && android.os.Looper.getMainLooper().isCurrentThread();
+ 		if (surface && !isAboveParent())
+ 			android.atl.GtkDrawing.draw(canvas, getWidth(), getHeight(), snapshot -> native_drawContent(widget, snapshot));
+ 		super.draw(canvas);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index a8b9250..6f8814f 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3366,13 +3366,14 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		int oldT = top;
+ 		int oldR = left + oldWidth;
+ 		int oldB = top + oldHeight;
++		/* AOSP View.setFrame(): the frame first, then sizeChange(): apps ask for getWidth() in onSizeChanged() (JUCE) */
++		bottom = top + height;
++		right = left + width;
+ 		if (changed) {
+ 			onSizeChanged(width, height, oldWidth, oldHeight);
+ 			if (needsOutline())
+ 				invalidateOutline();
+ 		}
+-		bottom = top + height;
+-		right = left + width;
+ 		if (this instanceof ViewGroup) {
+ 			for (View child : ((ViewGroup)this).children)
+ 				child.layouted = false;
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 6f8e504..0222a8f 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -99,6 +99,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		if (a.getBoolean(com.android.internal.R.styleable.ViewGroup_touchscreenBlocksFocus, false))
+ 			setTouchscreenBlocksFocus(true);
+ 		setClipChildren(a.getBoolean(com.android.internal.R.styleable.ViewGroup_clipChildren, true));
++		setClipToPadding(a.getBoolean(com.android.internal.R.styleable.ViewGroup_clipToPadding, true));
+ 		/* AOSP ViewGroup.initFromAttributes(): android:layoutAnimation */
+ 		int layoutAnimationId = a.getResourceId(com.android.internal.R.styleable.ViewGroup_layoutAnimation, -1);
+ 		if (layoutAnimationId > 0)
+@@ -1715,8 +1716,12 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 	}
+ 
+ 	public void setClipToPadding(boolean clipToPadding) {
++		if (mClipToPadding == clipToPadding)
++			return;
+ 		mClipToPadding = clipToPadding;
++		gtk(() -> native_setClipToPadding(widget, clipToPadding));
+ 	}
++	private native void native_setClipToPadding(long widget, boolean clipToPadding);
+ 
+ 	/* AOSP View.findViewById() is generic, so the found view needs no cast */
+ 	@SuppressWarnings("unchecked")
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index 29572ee..e602e25 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -276,6 +276,9 @@ public class Window {
+ 			@Override
+ 			protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+ 				super.onSizeChanged(w, h, oldw, oldh);
++				/* the listeners of the new layout may already ask how large the display is (JUCE) */
++				if (native_window != 0 && callback instanceof android.app.Activity)
++					Context.native_updateDisplaySize(native_window);
+ 				if ((oldw != 0 || oldh != 0) && callback instanceof android.app.Activity) {
+ 					removeCallbacks(configurationFollowsSize);
+ 					postDelayed(configurationFollowsSize, 400);

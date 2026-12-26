@@ -1,0 +1,266 @@
+From fabe2c8e8a39b2c57a01eed704281374e10dc8cf Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 04:59:46 +0000
+Subject: [PATCH] Updating part of a shape in graphics memory sends the app's
+ data; a sound track closes only after its last use
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/android_opengl_GLES20.c      |  8 +-
+ .../audio/android_media_AudioTrack.c          | 95 ++++++++++++++++---
+ src/api-impl/android/media/AudioTrack.java    |  8 +-
+ 3 files changed, 93 insertions(+), 18 deletions(-)
+
+diff --git a/src/api-impl-jni/android_opengl_GLES20.c b/src/api-impl-jni/android_opengl_GLES20.c
+index 59749de..f70288f 100644
+--- a/src/api-impl-jni/android_opengl_GLES20.c
++++ b/src/api-impl-jni/android_opengl_GLES20.c
+@@ -401,9 +401,13 @@ JNIEXPORT void JNICALL Java_android_opengl_GLES20_glColorMask(JNIEnv *env, jclas
+ 	glColorMask((GLboolean)red, (GLboolean)green, (GLboolean)blue, (GLboolean)alpha);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_opengl_GLES20_glBufferSubData(JNIEnv *env, jclass this, jint target, jint offset, jint size, jobject data)
++JNIEXPORT void JNICALL Java_android_opengl_GLES20_glBufferSubData(JNIEnv *env, jclass this, jint target, jint offset, jint size, jobject data_buf)
+ {
+-	glBufferSubData((GLenum)target, (GLintptr)offset, (GLsizeiptr)size, (void *)data);
++	jarray array_ref;
++	jbyte *array;
++	GLvoid *data = get_nio_buffer(env, data_buf, &array_ref, &array);
++	glBufferSubData((GLenum)target, (GLintptr)offset, (GLsizeiptr)size, data);
++	release_nio_buffer(env, array_ref, array);
+ }
+ 
+ JNIEXPORT jstring JNICALL Java_android_opengl_GLES20_glGetShaderInfoLog(JNIEnv *env, jclass this, jint shader)
+diff --git a/src/api-impl-jni/audio/android_media_AudioTrack.c b/src/api-impl-jni/audio/android_media_AudioTrack.c
+index 4df3e4b..a2c05ce 100644
+--- a/src/api-impl-jni/audio/android_media_AudioTrack.c
++++ b/src/api-impl-jni/audio/android_media_AudioTrack.c
+@@ -3,10 +3,13 @@
+ #include <alsa/asoundlib.h>
+ #include <errno.h>
+ #include <math.h>
++#include <pthread.h>
++#include <signal.h>
+ #include <string.h>
+ #include <poll.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <time.h>
+ #include <sys/eventfd.h>
+ #include <unistd.h>
+ 
+@@ -174,9 +177,48 @@ void periodic_update_callback(snd_async_handler_t *pcm_callback)
+ 	//return G_SOURCE_REMOVE;
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, jobject this)
++/* AOSP's AudioTrack is reference counted: a write() in another thread ends before release() closes the track.
++ * Here use_pcm() ... unuse_pcm() enclose each use of the PCM, and native_release() waits for them. The listener
++ * runs inside a signal (snd_async), so the lock is never held where that signal can arrive. */
++static pthread_mutex_t users_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void lock_users(sigset_t *old)
++{
++	sigset_t all;
++	sigfillset(&all);
++	pthread_sigmask(SIG_BLOCK, &all, old);
++	pthread_mutex_lock(&users_lock);
++}
++
++static void unlock_users(const sigset_t *old)
++{
++	pthread_mutex_unlock(&users_lock);
++	pthread_sigmask(SIG_SETMASK, old, NULL);
++}
++
++/* NULL for an uninitialized or released track; otherwise unuse_pcm() has to follow */
++static snd_pcm_t *use_pcm(JNIEnv *env, jobject this)
+ {
++	sigset_t old;
++	lock_users(&old);
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	if (pcm_handle)
++		_SET_INT_FIELD(this, "pcm_users", _GET_INT_FIELD(this, "pcm_users") + 1);
++	unlock_users(&old);
++	return pcm_handle;
++}
++
++static void unuse_pcm(JNIEnv *env, jobject this)
++{
++	sigset_t old;
++	lock_users(&old);
++	_SET_INT_FIELD(this, "pcm_users", _GET_INT_FIELD(this, "pcm_users") - 1);
++	unlock_users(&old);
++}
++
++JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, jobject this)
++{
++	snd_pcm_t *pcm_handle = use_pcm(env, this);
+ 	if (!pcm_handle)
+ 		return; // uninitialized track (no audio device): nothing to start
+ 
+@@ -206,6 +248,7 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1play(JNIEnv *env, j
+ 	snd_pcm_start(pcm_handle);
+ 	snd_pcm_pause(pcm_handle, FALSE);
+ 	/*--↑*/
++	unuse_pcm(env, this);
+ }
+ 
+ /* AOSP ClientProxy::interrupt(): wakes a blocking write() (pause(), stop(), release()) */
+@@ -519,68 +562,97 @@ static int write_frames(JNIEnv *env, jobject this, snd_pcm_t *pcm_handle, const
+ 
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3BIIFZ(JNIEnv *env, jobject this, jbyteArray audio_data, jint offset_in_bytes, jint frames_to_write, jfloat volume, jboolean blocking)
+ {
+-	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	snd_pcm_t *pcm_handle = use_pcm(env, this);
+ 
+ 	jbyte *buffer = _GET_BYTE_ARRAY_ELEMENTS(audio_data);
+ 	snd_pcm_sframes_t frames_written = write_frames(env, this, pcm_handle, buffer + offset_in_bytes, frames_to_write, volume, blocking);
+ 	_RELEASE_BYTE_ARRAY_ELEMENTS(audio_data, buffer);
++	if (pcm_handle)
++		unuse_pcm(env, this);
+ 
+ 	return frames_written;
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3SIIFZ(JNIEnv *env, jobject this, jshortArray audio_data, jint offset_in_shorts, jint frames_to_write, jfloat volume, jboolean blocking)
+ {
+-	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	snd_pcm_t *pcm_handle = use_pcm(env, this);
+ 
+ 	jshort *buffer = (*env)->GetShortArrayElements(env, audio_data, NULL);
+ 	snd_pcm_sframes_t frames_written = write_frames(env, this, pcm_handle, buffer + offset_in_shorts, frames_to_write, volume, blocking);
+ 	(*env)->ReleaseShortArrayElements(env, audio_data, buffer, 0);
++	if (pcm_handle)
++		unuse_pcm(env, this);
+ 
+ 	return frames_written;
+ }
+ 
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1write___3FIIFZ(JNIEnv *env, jobject this, jfloatArray audio_data, jint offset_in_floats, jint frames_to_write, jfloat volume, jboolean blocking)
+ {
+-	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	snd_pcm_t *pcm_handle = use_pcm(env, this);
+ 
+ 	jfloat *buffer = (*env)->GetFloatArrayElements(env, audio_data, NULL);
+ 	snd_pcm_sframes_t frames_written = write_frames(env, this, pcm_handle, buffer + offset_in_floats, frames_to_write, volume, blocking);
+ 	(*env)->ReleaseFloatArrayElements(env, audio_data, buffer, JNI_ABORT);
++	if (pcm_handle)
++		unuse_pcm(env, this);
+ 
+ 	return frames_written;
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1pause(JNIEnv *env, jobject this)
+ {
+-	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	snd_pcm_t *pcm_handle = use_pcm(env, this);
+ 	if (!pcm_handle)
+ 		return; // uninitialized track: nothing to pause
+ 	snd_pcm_pause(pcm_handle, TRUE);
+ 	interrupt_write(env, this);
++	unuse_pcm(env, this);
+ }
+ 
+ /* AOSP AudioTrack::stop(): interrupts a blocking write(); what was written still plays out (ATL's stop()) */
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1stop(JNIEnv *env, jobject this)
+ {
+-	if (_GET_LONG_FIELD(this, "pcm_handle"))
+-		interrupt_write(env, this);
++	if (!use_pcm(env, this))
++		return; // uninitialized track: nothing to stop
++	interrupt_write(env, this);
++	unuse_pcm(env, this);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1flush(JNIEnv *env, jobject this)
+ {
+-	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	snd_pcm_t *pcm_handle = use_pcm(env, this);
+ 	if (!pcm_handle)
+ 		return; // uninitialized track: nothing to flush
+ 	snd_pcm_drop(pcm_handle);
+ 	snd_pcm_prepare(pcm_handle);
++	unuse_pcm(env, this);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1release(JNIEnv *env, jobject this)
+ {
++	sigset_t old;
++	lock_users(&old);
+ 	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	_SET_LONG_FIELD(this, "pcm_handle", 0); // one release() closes it, and no new use begins
++	unlock_users(&old);
+ 	if (!pcm_handle)
+ 		return; // uninitialized track: nothing to release
+-	interrupt_write(env, this);
++	/* a write() that has just begun overlooks an interrupt, so this asks again */
++	int users;
++	for (int i = 0; ; i++) {
++		lock_users(&old);
++		users = _GET_INT_FIELD(this, "pcm_users");
++		unlock_users(&old);
++		if (!users || i == 500)
++			break;
++		interrupt_write(env, this);
++		nanosleep(&(struct timespec){.tv_nsec = 2000000}, NULL);
++	}
++	if (users) {
++		/* the listener released the track inside a write() of its own thread: closing it now would crash */
++		fprintf(stderr, "AudioTrack.release(): still in use, left open\n");
++		return;
++	}
+ 	snd_async_handler_t *pcm_callback = _PTR(_GET_LONG_FIELD(this, "async_handler"));
+ 	if (pcm_callback) {
+ 		struct jni_callback_data *callback_data = snd_async_handler_get_callback_private(pcm_callback);
+@@ -597,12 +669,13 @@ JNIEXPORT void JNICALL Java_android_media_AudioTrack_native_1release(JNIEnv *env
+ 
+ JNIEXPORT jint JNICALL Java_android_media_AudioTrack_native_1getPlaybackHeadPosition(JNIEnv *env, jobject this)
+ {
+-	snd_pcm_t *pcm_handle = _PTR(_GET_LONG_FIELD(this, "pcm_handle"));
++	snd_pcm_t *pcm_handle = use_pcm(env, this);
+ 	if (!pcm_handle)
+ 		return 0; // uninitialized track: no playback position
+ 	snd_pcm_sframes_t delay;
+ 	if (snd_pcm_delay(pcm_handle, &delay) < 0)
+-		return 0; // e.g. right after flush(): nothing queued
++		delay = 0; // e.g. right after flush(): nothing queued
++	unuse_pcm(env, this);
+ 
+ 	return delay;
+ }
+diff --git a/src/api-impl/android/media/AudioTrack.java b/src/api-impl/android/media/AudioTrack.java
+index f5e19b7..9ee915c 100644
+--- a/src/api-impl/android/media/AudioTrack.java
++++ b/src/api-impl/android/media/AudioTrack.java
+@@ -79,6 +79,7 @@ public class AudioTrack implements AudioRouting {
+ 
+ 	// for native code's use
+ 	long pcm_handle;
++	int pcm_users; // calls that use pcm_handle now, counted by the native code: release() waits for them
+ 	long params;
+ 	int channels; // of the ALSA stream: mono, else stereo (the mixer output, see native_constructor)
+ 	int period_time;
+@@ -346,8 +347,7 @@ public class AudioTrack implements AudioRouting {
+ 
+ 	public void release() {
+ 		System.out.println("calling AudioTrack.release()\n");
+-		native_release();
+-		pcm_handle = 0; // AOSP release(): the track is STATE_UNINITIALIZED afterwards, a second release does nothing
++		native_release(); // AOSP release(): the track is STATE_UNINITIALIZED afterwards, a second release does nothing
+ 		mStateOverride = -1;
+ 		playbackState = PLAYSTATE_STOPPED;
+ 	}
+@@ -355,10 +355,8 @@ public class AudioTrack implements AudioRouting {
+ 	/* AOSP AudioTrack.finalize(): closes the PCM device if the app did not */
+ 	@Override
+ 	protected void finalize() {
+-		if (pcm_handle != 0) {
++		if (pcm_handle != 0)
+ 			native_release();
+-			pcm_handle = 0;
+-		}
+ 	}
+ 
+ 	public int getState() {

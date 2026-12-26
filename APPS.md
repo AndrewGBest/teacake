@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 159 of 159 on x86 and 156 of 156 on ARM.
+Working now: 163 of 163 on x86 and 160 of 160 on ARM.
 
 ## Tools
 
@@ -33,6 +33,7 @@ Working now: 159 of 159 on x86 and 156 of 156 on ARM.
 | DataBackup | 2.0.12 | works | works |
 | DataStats | 4.1.0 | works | works |
 | Electrum | 4.9.0 | works | works |
+| Emacs | 31.1 | works | works |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
@@ -77,10 +78,12 @@ Working now: 159 of 159 on x86 and 156 of 156 on ARM.
 | Persian Calendar | 10.2.0 | works | works |
 | Phocid | 20261214 | works | works |
 | Reverb | 0.1.3 | works | works |
+| SatDump | 1.2.2 | works | works |
 | Spartathlon | 0.8.2 | works | works |
 | Super Productivity | 20.4.0 | works | works |
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
+| Tuta | 373.261126.0 | works | works |
 | usageDirect Plus | 0.9.3 | works | works |
 | Valet | 5.3.0 | works | works |
 | Voice Recorder | 1.7.5 | works | works |
@@ -134,6 +137,7 @@ Working now: 159 of 159 on x86 and 156 of 156 on ARM.
 | Musicore | 1.6.0 | works | works |
 | NewPipe | 0.29.3 | works | works |
 | NFC Radio | 1.4.0-fdroid | works | works |
+| Nova Video Player | 6.4.3 | works | works |
 | Open Camera | 1.57 | works | works |
 | Phonograph Plus | 1.12.1 | works | works |
 | VLC | 3.7.2 | works | works |
