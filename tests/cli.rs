@@ -53,6 +53,10 @@ case "$*" in
 list*) [ ! -f "$HOME/branches" ] || while read -r branch; do
     printf 'io.github.Jimbambuli.ApkStarter\t%s\t0.9.6\n' "$branch"; done <"$HOME/branches" ;;
 info*) echo 0123abcd ;;
+*" --remove "*)
+    app=$HOME/.var/app/io.github.Jimbambuli.ApkStarter/data/apps/org.example.hello.apk
+    [ -f "$app" ] || { echo "not installed" >&2; exit 2; }
+    rm "$app" ;;
 esac
 "#;
 
@@ -489,4 +493,52 @@ fn engines_tell_which_build_they_are() {
         // This is no release, so no build belongs to it.
         assert_eq!(engine["matches"], Value::Null);
     }
+}
+
+/// A computer with Teacake's engine and the test app in it.
+fn with_app_in_flatpak() -> (Computer, PathBuf) {
+    let computer = Computer::new(&[("flatpak", FLATPAK)]);
+    fs::write(computer.path("branches"), "teacake\n").unwrap();
+    let data = computer.path(".var/app/io.github.Jimbambuli.ApkStarter/data");
+    fs::create_dir_all(data.join("apps")).unwrap();
+    let (status, answer) = computer.json(&["open", "--no-launch", &fixture("hello.apk")]);
+    assert_eq!(status, 0, "{answer}");
+    // What the engine does.
+    let there = data.join("apps/org.example.hello.apk");
+    fs::copy(fixture("hello.apk"), there).unwrap();
+    fs::create_dir_all(data.join("data/org.example.hello")).unwrap();
+    (computer, data)
+}
+
+#[test]
+fn an_app_from_the_engine_with_fixes_does_not_start_in_the_other() {
+    let (computer, _) = with_app_in_flatpak();
+    assert_eq!(computer.json(&["launch", "org.example.hello"]).0, 0);
+    fs::write(computer.path("branches"), "stable\n").unwrap();
+    computer.calls();
+    let file = fixture("hello.apk");
+    for arguments in [["launch", "org.example.hello"], ["open", &file]] {
+        let (status, answer) = computer.json(&arguments);
+        assert_eq!(status, 4, "{answer}");
+    }
+    assert!(!computer.calls().iter().any(|c| c.contains("flatpak run")));
+}
+
+#[test]
+fn kept_data_is_only_for_the_same_signer() {
+    let (computer, data) = with_app_in_flatpak();
+    let app = "org.example.hello";
+    assert_eq!(computer.json(&["uninstall", app, "--keep-data"]).0, 0);
+    assert!(!computer.calls().iter().any(|c| c.contains("--purge")));
+    let open = |file: &str| computer.json(&["open", "--no-launch", &fixture(file)]).0;
+    assert_eq!(open("other-signer.apk"), 11);
+    // Then without the data, which removes what was kept.
+    assert_eq!(computer.json(&["uninstall", app]).0, 0);
+    assert!(!data.join("data").join(app).exists());
+    assert_eq!(open("other-signer.apk"), 0);
+    let (status, answer) = computer.json(&["uninstall", app]);
+    assert_eq!(
+        (status, &answer["error"]["code"]),
+        (9, &"not_installed".into())
+    );
 }

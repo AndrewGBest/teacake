@@ -58,7 +58,12 @@ that changed their key, it is the first one. `info` reads the whole file for
 this, which takes seconds for one of gigabytes.
 
 **`launch PACKAGE [LINK] [--engine ENGINE]`** and
-**`uninstall PACKAGE [--engine ENGINE]`** return `package` and `engine`.
+**`uninstall PACKAGE [--keep-data] [--engine ENGINE]`** return `package` and
+`engine`. With `--keep-data`, what the app saved stays for when it is installed
+again, by the same signer only. A later `uninstall` without it removes that too.
+
+An app that was installed in APK Starter with Teacake's fixes never starts in one
+without them: `open`, `launch` and its menu entry then fail with `no_engine`.
 
 **`list`** returns `[{"package", "label", "engine"}]`. It starts Droidloom if
 that is installed and stopped.

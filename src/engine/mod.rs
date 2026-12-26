@@ -58,11 +58,15 @@ pub trait Engine {
     fn install(&self, file: &AppFile, launch: bool) -> Result<()>;
     /// Starts an installed app and returns once the engine has taken it.
     fn launch(&self, package: &str, link: Option<&str>) -> Result<()>;
-    fn uninstall(&self, package: &str) -> Result<()>;
+    fn uninstall(&self, package: &str, keep_data: bool) -> Result<()>;
     fn installed(&self) -> Result<Vec<Installed>>;
     /// The installed app's own file, for an engine that leaves it to this
     /// program to compare the signers of an update.
     fn installed_file(&self, _package: &str) -> Option<PathBuf> {
+        None
+    }
+    /// Whether it has Teacake's fixes. None for engines that need none.
+    fn fixes(&self) -> Option<bool> {
         None
     }
     fn state(&self) -> State;

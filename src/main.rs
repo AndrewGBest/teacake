@@ -68,6 +68,9 @@ enum Command {
     /// Remove an app and its data.
     Uninstall {
         package: String,
+        /// Keep what the app saved, for when it is installed again.
+        #[arg(long)]
+        keep_data: bool,
         #[arg(long)]
         engine: Option<EngineId>,
     },
@@ -170,7 +173,9 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                     "a link looks like https://example.org",
                 ));
             }
-            let id = with_app(&store, package, *engine, |engine| {
+            let records = store.records()?;
+            let id = with_app(&store, package, *engine, |id, engine| {
+                open::check_fixes(id, engine, package, &records)?;
                 engine.launch(package, link.as_deref())
             })?;
             Ok((json!({"package": package, "engine": id}), String::new()))
@@ -193,10 +198,31 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
                 .collect();
             Ok((json!(data), text.join("\n")))
         }
-        Command::Uninstall { package, engine } => {
+        Command::Uninstall {
+            package,
+            keep_data,
+            engine,
+        } => {
             check_package(package)?;
             let _lock = store.lock()?;
-            let id = with_app(&store, package, *engine, |engine| engine.uninstall(package))?;
+            let id = with_app(&store, package, *engine, |_, engine| {
+                if !keep_data {
+                    return engine.uninstall(package, false);
+                }
+                // Without the app, only this tells whose data it is.
+                if let Some(file) = engine.installed_file(package) {
+                    let signers = open::signers(&file);
+                    store.update_kept(|kept| {
+                        kept.insert(package.clone(), signers);
+                    })?;
+                }
+                engine.uninstall(package, true)
+            })?;
+            if !keep_data {
+                store.update_kept(|kept| {
+                    kept.remove(package);
+                })?;
+            }
             desktop::remove_entry(package);
             store.update(|records| {
                 if records
@@ -398,7 +424,7 @@ fn with_app(
     store: &Store,
     package: &str,
     asked: Option<EngineId>,
-    action: impl FnOnce(&dyn engine::Engine) -> Result<()>,
+    action: impl FnOnce(EngineId, &dyn engine::Engine) -> Result<()>,
 ) -> Result<EngineId> {
     let records = store.records()?;
     // Where the app is counts here; a choice decides only where a file opens.
@@ -420,7 +446,7 @@ fn with_app(
             .ok_or_else(|| Error::new(Code::NotInstalled, format!("{package} is not installed")))?
     };
     let (id, engine) = engines.swap_remove(at);
-    action(engine.as_ref())?;
+    action(id, engine.as_ref())?;
     Ok(id)
 }
 

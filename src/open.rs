@@ -1,7 +1,7 @@
 //! What a double-click does: read the file, pick the engine, install the app
 //! if this file is new, start it.
 
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use serde::Serialize;
 
@@ -88,11 +88,15 @@ pub fn open(
         installed,
     };
 
+    for (id, engine) in &engines {
+        check_fixes(*id, engine.as_ref(), package, &records)?;
+    }
+
     // The same file again. If the app was removed inside Android meanwhile,
     // its start fails and it is installed like a new one.
     if launch
         && let [(id, engine)] = &engines[..]
-        && records.get(package) == Some(&Record::new(*id, file)?)
+        && records.get(package) == Some(&Record::new(*id, engine.fixes(), file)?)
         && engine.launch(package, None).is_ok()
     {
         // it may have been deleted
@@ -104,20 +108,26 @@ pub fn open(
 
     installing(&file.app);
     let signature = file.signature()?;
+    let kept = store.kept()?;
     let mut failures: Vec<(EngineId, Error)> = Vec::new();
     for (index, (id, engine)) in engines.iter().enumerate() {
         let last = index + 1 == engines.len();
         // Asked before the installation: an app that was there has data.
         let was_there = !last && has(engine.as_ref(), package);
         // Android does this itself in Droidloom.
-        if let Some(there) = engine.installed_file(package)
-            && signature::signer(&there).map(|there| there.signers) != Ok(signature.signers.clone())
-        {
+        let theirs = match engine.installed_file(package) {
+            Some(there) => Some(signers(&there)),
+            None => kept.get(package).cloned(),
+        };
+        if theirs.is_some_and(|theirs| theirs != signature.signers) {
             return Err(other_signer(&file.app));
         }
         match engine.install(file, launch) {
             Ok(()) => {
-                let record = Record::new(*id, file)?;
+                let record = Record::new(*id, engine.fixes(), file)?;
+                store.update_kept(|kept| {
+                    kept.remove(package);
+                })?;
                 store.update(|records| {
                     records.insert(package.to_owned(), record);
                 })?;
@@ -134,7 +144,7 @@ pub fn open(
                     // The app closes as it starts here; try the next engine.
                     Err(error) if !last && error.code == Code::Launch => {
                         if !was_there {
-                            let _ = engine.uninstall(package);
+                            let _ = engine.uninstall(package, false);
                         }
                         desktop::remove_entry(package);
                         store.update(|records| {
@@ -193,15 +203,47 @@ pub fn open(
     ))
 }
 
+/// An app that was installed where apps are kept apart does not start where they
+/// are not, only because the right engine is gone.
+pub fn check_fixes(
+    id: EngineId,
+    engine: &dyn Engine,
+    package: &str,
+    records: &Records,
+) -> Result<()> {
+    let needs = records
+        .get(package)
+        .is_some_and(|record| record.engine == id && record.fixes);
+    if needs && engine.fixes() == Some(false) {
+        return Err(Error::new(
+            Code::NoEngine,
+            format!(
+                "{package} needs {} with {}'s fixes, which is not installed any more. The one \
+                 that is here does not keep apps apart as well. To get it back, run: {} setup",
+                id.label(),
+                crate::brand::NAME,
+                crate::brand::COMMAND
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The signers of an installed app; none, which no file matches, when they
+/// cannot be read.
+pub fn signers(installed: &Path) -> BTreeSet<String> {
+    signature::signer(installed).map_or_else(|_| BTreeSet::new(), |found| found.signers)
+}
+
 /// Whoever signed the update did not sign the app that is there, and would get
 /// its data.
 fn other_signer(app: &App) -> Error {
     Error::new(
         Code::OtherSigner,
         format!(
-            "{} is installed from another signer, so this file cannot update it. It can be a \
-             copy that someone changed, or come from another store. If you trust it, remove the \
-             installed app and its data first: {} uninstall {}",
+            "{} is or was installed from another signer, so this file cannot have its data. It \
+             can be a copy that someone changed, or come from another store. If you trust it, \
+             remove the app and its data first: {} uninstall {}",
             app.label,
             crate::brand::COMMAND,
             app.package

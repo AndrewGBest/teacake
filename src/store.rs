@@ -2,7 +2,7 @@
 //! which engine has which app (state). Both are small JSON files.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
     path::{Path, PathBuf},
@@ -32,10 +32,14 @@ pub struct Record {
     version_code: u64,
     size: u64,
     modified_ns: u128,
+    /// Whether the engine had Teacake's fixes, which keep apps apart. The app
+    /// then never starts in one without them.
+    #[serde(default)]
+    pub fixes: bool,
 }
 
 impl Record {
-    pub fn new(engine: EngineId, file: &AppFile) -> Result<Self> {
+    pub fn new(engine: EngineId, fixes: Option<bool>, file: &AppFile) -> Result<Self> {
         let metadata = fs::metadata(&file.source).map_err(Error::with(
             Code::BadFile,
             format!("cannot open {}", file.source.display()),
@@ -49,15 +53,19 @@ impl Record {
             version_code: file.app.version_code,
             size: metadata.len(),
             modified_ns: modified.map_or(0, |t| t.as_nanos()),
+            fixes: fixes == Some(true),
         })
     }
 }
 
 pub type Records = BTreeMap<String, Record>;
+/// The signers of apps that were removed while their data was kept.
+pub type Kept = BTreeMap<String, BTreeSet<String>>;
 
 pub struct Store {
     config: PathBuf,
     state: PathBuf,
+    kept: PathBuf,
     /// Where bundles are unpacked.
     pub scratch: PathBuf,
 }
@@ -78,6 +86,7 @@ impl Store {
         Ok(Self {
             config: folder("XDG_CONFIG_HOME", ".config")?.join("config.json"),
             state: folder("XDG_STATE_HOME", ".local/state")?.join("apps.json"),
+            kept: folder("XDG_STATE_HOME", ".local/state")?.join("kept-data.json"),
             scratch: folder("XDG_CACHE_HOME", ".cache")?,
         })
     }
@@ -110,6 +119,21 @@ impl Store {
         let mut records = self.records()?;
         change(&mut records);
         save(&self.state, &records)
+    }
+
+    pub fn kept(&self) -> Result<Kept> {
+        load(&self.kept)
+    }
+
+    /// Changes whose data is kept; call it with the lock held.
+    pub fn update_kept(&self, change: impl FnOnce(&mut Kept)) -> Result<()> {
+        let mut kept = self.kept()?;
+        let before = kept.clone();
+        change(&mut kept);
+        if kept == before {
+            return Ok(());
+        }
+        save(&self.kept, &kept)
     }
 }
 

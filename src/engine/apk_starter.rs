@@ -231,11 +231,28 @@ impl Engine for ApkStarter {
         Ok(())
     }
 
-    fn uninstall(&self, package: &str) -> Result<()> {
-        self.run(&[], Code::General, |c| {
-            c.args(["--remove", package, "--purge"]);
-        })
-        .map(drop)
+    fn uninstall(&self, package: &str, keep_data: bool) -> Result<()> {
+        let removed = self.run(&[], Code::General, |c| {
+            c.args(["--remove", package])
+                .args((!keep_data).then_some("--purge"));
+        });
+        // It gives no status of its own for an app that is not there.
+        let Err(error) = removed else { return Ok(()) };
+        let apps = self.installed();
+        if !apps.is_ok_and(|apps| apps.iter().all(|app| app.package != package)) {
+            return Err(error);
+        }
+        if !keep_data && self.flatpak && remove_kept_data(package)? {
+            return Ok(());
+        }
+        Err(Error::new(
+            Code::NotInstalled,
+            format!("{package} is not installed in APK Starter"),
+        ))
+    }
+
+    fn fixes(&self) -> Option<bool> {
+        Some(self.own)
     }
 
     /// A native build writes its own entry.
@@ -270,7 +287,7 @@ impl Engine for ApkStarter {
         let build = self.flatpak.then(|| self.commit()).flatten();
         State {
             version: self.version.clone().or_else(|| self.ask_version()),
-            fixes: Some(self.own),
+            fixes: self.fixes(),
             matches: COMMIT.map(|commit| self.own && build.as_deref() == Some(commit)),
             build,
         }
@@ -304,6 +321,22 @@ impl ApkStarter {
 /// Where the Flatpak keeps the apps and their data.
 fn data() -> Option<PathBuf> {
     Some(env::home_dir()?.join(format!(".var/app/{FLATPAK}/data")))
+}
+
+/// Removes what an app saved that is gone itself; whether there was any.
+fn remove_kept_data(package: &str) -> Result<bool> {
+    let mut found = false;
+    for folder in ["data", "sandbox"] {
+        let Some(folder) = data().map(|data| data.join(folder).join(package)) else {
+            continue;
+        };
+        if folder.is_dir() {
+            fs::remove_dir_all(&folder)
+                .map_err(Error::with(Code::General, "cannot remove the app's data"))?;
+            found = true;
+        }
+    }
+    Ok(found)
 }
 
 /// Puts the game data where the app finds it as `Android/obb/PACKAGE` in its

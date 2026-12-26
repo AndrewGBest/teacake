@@ -194,9 +194,11 @@ impl Engine for Droidloom {
         }
     }
 
-    fn uninstall(&self, package: &str) -> Result<()> {
+    fn uninstall(&self, package: &str, keep_data: bool) -> Result<()> {
         let removed = self.adb()?.run(Code::General, |c| {
-            c.args(["uninstall", package]);
+            c.arg("uninstall")
+                .args(keep_data.then_some("-k"))
+                .arg(package);
         });
         match removed {
             // Android calls an app that is not there an internal error.
