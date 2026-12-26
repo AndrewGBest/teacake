@@ -5,6 +5,7 @@ name: Real engines
 on:
   workflow_dispatch:
   push:
+    branches: ["**"] # not the tag of a release, whose commit was tested before
     paths: [src/**, tests/real-engine.sh, tests/file-manager.sh, .github/workflows/engines.yml]
 permissions:
   contents: read

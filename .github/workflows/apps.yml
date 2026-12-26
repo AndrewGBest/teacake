@@ -8,6 +8,7 @@ on:
         description: Only these packages
         default: ""
   push:
+    branches: ["**"] # not the tag of a release, whose commit was tested before
     paths: [tests/apps/**, engine/**, .github/workflows/apps.yml, .github/workflows/engine.yml]
 permissions:
   contents: read
