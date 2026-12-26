@@ -1031,3 +1031,33 @@ name = "AndStatus"
 package = "org.andstatus.app"
 kind = "communication"
 steps = ["see GET STARTED", "tap LEARN MORE", "wait 2", "see AndStatus"]
+
+[[app]]
+name = "Flicky Bee"
+package = "org.lettucepie.flickybee"
+kind = "game"
+steps = ["see Distance", "tap 50 60", "wait 8", "see Score"]
+
+[[app]]
+name = "Collective Club Maze"
+package = "com.qwde.ccm"
+kind = "game"
+steps = ["see Maze"]
+
+[[app]]
+name = "PaperCraft"
+package = "ink.papercraft.app"
+kind = "tool"
+steps = ["see Start Studying", "tap 50 80", "see Unfiled"]
+
+[[app]]
+name = "phiola"
+package = "com.github.stsaz.phiola"
+kind = "tool"
+steps = ["see EXPLORER"]
+
+[[app]]
+name = "Little File Explorer"
+package = "com.martinmimigames.simplefileexplorer"
+kind = "tool"
+steps = ["see Alarms", "tap 98 10", "see New folder", "tap 94 30", "see Enter folder name"]

@@ -1,0 +1,1264 @@
+From 9d4b3b46b25cbe0611ab1ea64be944966b1f4623 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 06:02:13 +0000
+Subject: [PATCH] Vulkan: announce Android's surfaces, ETC2 textures for
+ graphics cards without them; a window's background in themes that give every
+ view one
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                           |   2 +
+ src/api-impl/android/view/Window.java |   6 +-
+ src/libandroid/etc2_decode.c          | 224 ++++++++
+ src/libandroid/etc2_decode.h          |  31 ++
+ src/libandroid/native_window.c        |  67 ++-
+ src/libandroid/vulkan_etc2.c          | 753 ++++++++++++++++++++++++++
+ src/libandroid/vulkan_etc2.h          |  19 +
+ src/libandroid/vulkan_swapchain.c     |  11 +-
+ 8 files changed, 1100 insertions(+), 13 deletions(-)
+ create mode 100644 src/libandroid/etc2_decode.c
+ create mode 100644 src/libandroid/etc2_decode.h
+ create mode 100644 src/libandroid/vulkan_etc2.c
+ create mode 100644 src/libandroid/vulkan_etc2.h
+
+diff --git a/meson.build b/meson.build
+index f9c1f96..8ca17e0 100644
+--- a/meson.build
++++ b/meson.build
+@@ -168,6 +168,7 @@ libandroid_so = shared_library('android', [
+                                           	'src/libandroid/media_extractor.c',
+                                           	'src/libandroid/media_format.c',
+                                           	'src/libandroid/media_muxer.c',
++                                          	'src/libandroid/etc2_decode.c',
+                                           	'src/libandroid/native_window.c',
+                                           	'src/libandroid/net.c',
+                                           	'src/libandroid/ndk_jni.c',
+@@ -184,6 +185,7 @@ libandroid_so = shared_library('android', [
+                                           	'src/libandroid/trace.c',
+                                           	'src/libandroid/surface_control.c',
+                                           	'src/libandroid/unsupported_ndk.c',
++                                          	'src/libandroid/vulkan_etc2.c',
+                                           	'src/libandroid/vulkan_swapchain.c',
+                                           ],
+                                           include_directories: shared_includes_dir,
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index e602e25..e49ba87 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -158,6 +158,8 @@ public class Window {
+ 		this(context, null);
+ 	}
+ 
++	private final Drawable mThemeBackground; // what the theme gives every view (android:background)
++
+ 	public Window(Context context, Window.Callback callback) {
+ 		this.callback = callback;
+ 		this.context = context;
+@@ -306,6 +308,7 @@ public class Window {
+ 				return startDecorActionMode(this, callback, type);
+ 			}
+ 		};
++		mThemeBackground = decorView.getBackground();
+ 		decorView.context = context;
+ 		// DecorView grabs all touch events and propagates them in Java
+ 		decorView.native_registerTouchEventPropagation(decorView.gtkWidget());
+@@ -986,7 +989,8 @@ public class Window {
+ 			installCustomTitle();
+ 		}
+ 		a.recycle();
+-		if (decorView.getBackground() == null) {
++		/* a theme's android:background is for the views, the window has its windowBackground (DecorView.setWindowBackground()) */
++		if (decorView.getBackground() == null || decorView.getBackground() == mThemeBackground) {
+ 			TypedArray ta = context.obtainStyledAttributes(new int[] {R.attr.windowBackground});
+ 			if (ta.hasValue(0))
+ 				setBackgroundDrawable(ta.getDrawable(0));
+diff --git a/src/libandroid/etc2_decode.c b/src/libandroid/etc2_decode.c
+new file mode 100644
+index 0000000..3f3499c
+--- /dev/null
++++ b/src/libandroid/etc2_decode.c
+@@ -0,0 +1,224 @@
++/*
++ * Decoder for ETC2 and EAC textures, for the graphics cards of PCs, which can't read them (vulkan_etc2.c).
++ * Written from the format's description: OpenGL ES 3.0, appendix C / Khronos Data Format Specification 1.3, chapters
++ * 21 and 22. Pixels of a block are numbered column by column.
++ */
++
++#include <string.h>
++
++#include "etc2_decode.h"
++
++static const uint8_t color_modifiers[8][2] = {{2, 8}, {5, 17}, {9, 29}, {13, 42}, {18, 60}, {24, 80}, {33, 106}, {47, 183}};
++static const uint8_t distances[8] = {3, 6, 11, 16, 23, 32, 41, 64};
++static const int8_t eac_modifiers[16][8] = {
++	{-3, -6, -9, -15, 2, 5, 8, 14},
++	{-3, -7, -10, -13, 2, 6, 9, 12},
++	{-2, -5, -8, -13, 1, 4, 7, 12},
++	{-2, -4, -6, -13, 1, 3, 5, 12},
++	{-3, -6, -8, -12, 2, 5, 7, 11},
++	{-3, -7, -9, -11, 2, 6, 8, 10},
++	{-4, -7, -8, -11, 3, 6, 7, 10},
++	{-3, -5, -8, -11, 2, 4, 7, 10},
++	{-2, -6, -8, -10, 1, 5, 7, 9},
++	{-2, -5, -8, -10, 1, 4, 7, 9},
++	{-2, -4, -8, -10, 1, 3, 7, 9},
++	{-2, -5, -7, -10, 1, 4, 6, 9},
++	{-3, -4, -7, -10, 2, 3, 6, 9},
++	{-1, -2, -3, -10, 0, 1, 2, 9},
++	{-4, -6, -8, -9, 3, 5, 7, 8},
++	{-3, -5, -7, -9, 2, 4, 6, 8},
++};
++
++static inline int clamp(int value, int low, int high)
++{
++	return value < low ? low : value > high ? high : value;
++}
++
++static inline void set_color(uint8_t out[4], const int color[3], int offset)
++{
++	for (int i = 0; i < 3; i++)
++		out[i] = clamp(color[i] + offset, 0, 255);
++	out[3] = 255;
++}
++
++static void decode_planar(const uint8_t *b, uint8_t out[16][4])
++{
++	int o[3] = {(b[0] >> 1) & 63, (b[0] & 1) << 6 | ((b[1] >> 1) & 63), (b[1] & 1) << 5 | (b[2] & 0x18) | (b[2] & 3) << 1 | b[3] >> 7};
++	int h[3] = {(b[3] & 0x7c) >> 1 | (b[3] & 1), b[4] >> 1, (b[4] & 1) << 5 | b[5] >> 3};
++	int v[3] = {(b[5] & 7) << 3 | b[6] >> 5, (b[6] & 31) << 2 | b[7] >> 6, b[7] & 63};
++	for (int i = 0; i < 3; i++) {
++		if (i == 1) {
++			o[i] = o[i] << 1 | o[i] >> 6;
++			h[i] = h[i] << 1 | h[i] >> 6;
++			v[i] = v[i] << 1 | v[i] >> 6;
++		} else {
++			o[i] = o[i] << 2 | o[i] >> 4;
++			h[i] = h[i] << 2 | h[i] >> 4;
++			v[i] = v[i] << 2 | v[i] >> 4;
++		}
++	}
++	for (int k = 0; k < 16; k++) {
++		int x = k >> 2, y = k & 3;
++		for (int i = 0; i < 3; i++)
++			out[k][i] = clamp((x * (h[i] - o[i]) + y * (v[i] - o[i]) + 4 * o[i] + 2) >> 2, 0, 255);
++		out[k][3] = 255;
++	}
++}
++
++static void decode_color(const uint8_t *b, int punchthrough, uint8_t out[16][4])
++{
++	uint8_t paint[2][4][4]; /* for each half of the block */
++	int second_half = 0;    /* bit k: pixel k belongs to the second half */
++	int opaque = !punchthrough || (b[3] & 2);
++	int c1[3], c2[3];
++	int mode = 0; /* 1: T, 2: H */
++
++	if (!punchthrough && !(b[3] & 2)) {
++		for (int i = 0; i < 3; i++) {
++			c1[i] = (b[i] >> 4) * 17;
++			c2[i] = (b[i] & 15) * 17;
++		}
++	} else {
++		int second[3];
++		for (int i = 0; i < 3; i++) {
++			c1[i] = b[i] >> 3;
++			second[i] = c1[i] + ((b[i] & 7) ^ 4) - 4;
++		}
++		if (second[0] & ~31) {
++			mode = 1;
++		} else if (second[1] & ~31) {
++			mode = 2;
++		} else if (second[2] & ~31) {
++			decode_planar(b, out);
++			return;
++		} else {
++			for (int i = 0; i < 3; i++) {
++				c1[i] = c1[i] << 3 | c1[i] >> 2;
++				c2[i] = second[i] << 3 | second[i] >> 2;
++			}
++		}
++	}
++
++	if (mode == 1) {
++		int first[3] = {((b[0] >> 1) & 12) | (b[0] & 3), b[1] >> 4, b[1] & 15};
++		int second[3] = {b[2] >> 4, b[2] & 15, b[3] >> 4};
++		int distance = distances[((b[3] >> 1) & 6) | (b[3] & 1)];
++		for (int i = 0; i < 3; i++) {
++			c1[i] = first[i] * 17;
++			c2[i] = second[i] * 17;
++		}
++		set_color(paint[0][0], c1, 0);
++		set_color(paint[0][1], c2, distance);
++		set_color(paint[0][2], c2, 0);
++		set_color(paint[0][3], c2, -distance);
++	} else if (mode == 2) {
++		int first[3] = {(b[0] >> 3) & 15, (b[0] & 7) << 1 | ((b[1] >> 4) & 1), (b[1] & 8) | (b[1] & 3) << 1 | b[2] >> 7};
++		int second[3] = {(b[2] >> 3) & 15, (b[2] & 7) << 1 | b[3] >> 7, (b[3] >> 3) & 15};
++		int order = (first[0] << 8 | first[1] << 4 | first[2]) >= (second[0] << 8 | second[1] << 4 | second[2]);
++		int distance = distances[(b[3] & 4) | (b[3] & 1) << 1 | order];
++		for (int i = 0; i < 3; i++) {
++			c1[i] = first[i] * 17;
++			c2[i] = second[i] * 17;
++		}
++		set_color(paint[0][0], c1, distance);
++		set_color(paint[0][1], c1, -distance);
++		set_color(paint[0][2], c2, distance);
++		set_color(paint[0][3], c2, -distance);
++	} else {
++		const uint8_t *m[2] = {color_modifiers[b[3] >> 5], color_modifiers[(b[3] >> 2) & 7]};
++		const int *colors[2] = {c1, c2};
++		second_half = b[3] & 1 ? 0xcccc : 0xff00;
++		for (int half = 0; half < 2; half++) {
++			set_color(paint[half][0], colors[half], opaque ? m[half][0] : 0);
++			set_color(paint[half][1], colors[half], m[half][1]);
++			set_color(paint[half][2], colors[half], -m[half][0]);
++			set_color(paint[half][3], colors[half], -m[half][1]);
++		}
++	}
++	if (!opaque) {
++		memset(paint[0][2], 0, 4);
++		memset(paint[1][2], 0, 4);
++	}
++
++	unsigned high = b[4] << 8 | b[5], low = b[6] << 8 | b[7];
++	for (int k = 0; k < 16; k++)
++		memcpy(out[k], paint[(second_half >> k) & 1][((high >> k) & 1) << 1 | ((low >> k) & 1)], 4);
++}
++
++static inline uint64_t eac_indices(const uint8_t *b)
++{
++	return (uint64_t)b[2] << 40 | (uint64_t)b[3] << 32 | (uint64_t)b[4] << 24 | b[5] << 16 | b[6] << 8 | b[7];
++}
++
++static void decode_alpha(const uint8_t *b, uint8_t out[16][4])
++{
++	const int8_t *modifiers = eac_modifiers[b[1] & 15];
++	uint64_t indices = eac_indices(b);
++	for (int k = 0; k < 16; k++)
++		out[k][3] = clamp(b[0] + modifiers[(indices >> (45 - 3 * k)) & 7] * (b[1] >> 4), 0, 255);
++}
++
++/* one channel with 11 bits, as 16 bits a texel */
++static void decode_r11(const uint8_t *b, int is_signed, uint16_t *out, int step)
++{
++	const int8_t *modifiers = eac_modifiers[b[1] & 15];
++	uint64_t indices = eac_indices(b);
++	int multiplier = b[1] >> 4 ? (b[1] >> 4) * 8 : 1;
++	for (int k = 0; k < 16; k++) {
++		int offset = modifiers[(indices >> (45 - 3 * k)) & 7] * multiplier;
++		if (is_signed) {
++			int value = clamp((b[0] == 0x80 ? -127 : (int8_t)b[0]) * 8 + offset, -1023, 1023);
++			int size = value < 0 ? -value : value;
++			size = size << 5 | size >> 5;
++			out[k * step] = (uint16_t)(int16_t)(value < 0 ? -size : size);
++		} else {
++			int value = clamp(b[0] * 8 + 4 + offset, 0, 2047);
++			out[k * step] = value << 5 | value >> 6;
++		}
++	}
++}
++
++void etc2_decode(enum etc2_kind kind, const uint8_t *src, size_t src_stride, uint8_t *dst, size_t dst_stride, unsigned width, unsigned height)
++{
++	unsigned block_size = etc2_block_size(kind), texel_size = etc2_texel_size(kind);
++	for (unsigned y = 0; y < height; y += 4, src += src_stride, dst += 4 * dst_stride) {
++		const uint8_t *block = src;
++		unsigned rows = height - y < 4 ? height - y : 4;
++		for (unsigned x = 0; x < width; x += 4, block += block_size) {
++			union {
++				uint8_t rgba[16][4];
++				uint16_t r[16];
++				uint16_t rg[16][2];
++			} texels;
++			unsigned columns = width - x < 4 ? width - x : 4;
++			switch (kind) {
++				case ETC2_RGB:
++				case ETC2_RGBA1:
++					decode_color(block, kind == ETC2_RGBA1, texels.rgba);
++					break;
++				case ETC2_RGBA8:
++					decode_color(block + 8, 0, texels.rgba);
++					decode_alpha(block, texels.rgba);
++					break;
++				case EAC_R11:
++				case EAC_R11S:
++					decode_r11(block, kind == EAC_R11S, texels.r, 1);
++					break;
++				case EAC_RG11:
++				case EAC_RG11S:
++					decode_r11(block, kind == EAC_RG11S, texels.rg[0], 2);
++					decode_r11(block + 8, kind == EAC_RG11S, texels.rg[0] + 1, 2);
++					break;
++			}
++			for (unsigned row = 0; row < rows; row++) {
++				uint8_t *out = dst + row * dst_stride + x * texel_size;
++				for (unsigned column = 0; column < columns; column++) {
++					if (texel_size == 4)
++						memcpy(out + column * 4, texels.rgba[column * 4 + row], 4);
++					else
++						memcpy(out + column * 2, &texels.r[column * 4 + row], 2);
++				}
++			}
++		}
++	}
++}
+diff --git a/src/libandroid/etc2_decode.h b/src/libandroid/etc2_decode.h
+new file mode 100644
+index 0000000..c895126
+--- /dev/null
++++ b/src/libandroid/etc2_decode.h
+@@ -0,0 +1,31 @@
++#ifndef ETC2_DECODE_H
++#define ETC2_DECODE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* The block formats of ETC2 and EAC (OpenGL ES 3.0, appendix C), and what one texel is decoded to */
++enum etc2_kind {
++	ETC2_RGB,   /* 8 bytes a block, RGBA8 */
++	ETC2_RGBA1, /* 8, RGBA8 */
++	ETC2_RGBA8, /* 16, RGBA8 */
++	EAC_R11,    /* 8, R16 (unsigned) */
++	EAC_R11S,   /* 8, R16 (signed) */
++	EAC_RG11,   /* 16, R16G16 (unsigned) */
++	EAC_RG11S,  /* 16, R16G16 (signed) */
++};
++
++static inline unsigned etc2_block_size(enum etc2_kind kind)
++{
++	return kind == ETC2_RGBA8 || kind == EAC_RG11 || kind == EAC_RG11S ? 16 : 8;
++}
++
++static inline unsigned etc2_texel_size(enum etc2_kind kind)
++{
++	return kind == EAC_R11 || kind == EAC_R11S ? 2 : 4;
++}
++
++/* `src_stride` is a row of blocks, `dst_stride` a row of texels, both in bytes */
++void etc2_decode(enum etc2_kind kind, const uint8_t *src, size_t src_stride, uint8_t *dst, size_t dst_stride, unsigned width, unsigned height);
++
++#endif
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index 50d8240..fd2270c 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -994,19 +994,61 @@ void bionic_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const
+ 	vkDestroySurfaceKHR(instance, surface, pAllocator);
+ }
+ 
++/* AOSP's loader provides VK_KHR_android_surface itself (vulkan::driver::EnumerateInstanceExtensionProperties()), as
++ * bionic_vkCreateAndroidSurfaceKHR() does here; Godot looks for it before it uses Vulkan */
++VkResult bionic_vkEnumerateInstanceExtensionProperties(const char *pLayerName, uint32_t *pPropertyCount, VkExtensionProperties *pProperties)
++{
++	if (pLayerName)
++		return vkEnumerateInstanceExtensionProperties(pLayerName, pPropertyCount, pProperties);
++	uint32_t count = 0;
++	VkResult ret = vkEnumerateInstanceExtensionProperties(NULL, &count, NULL);
++	if (ret != VK_SUCCESS)
++		return ret;
++	VkExtensionProperties *properties = g_new0(VkExtensionProperties, count + 1);
++	ret = vkEnumerateInstanceExtensionProperties(NULL, &count, properties);
++	if (ret != VK_SUCCESS && ret != VK_INCOMPLETE) {
++		g_free(properties);
++		return ret;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		if (!strcmp(properties[i].extensionName, VK_KHR_SURFACE_EXTENSION_NAME)) {
++			strcpy(properties[count].extensionName, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
++			properties[count++].specVersion = VK_KHR_ANDROID_SURFACE_SPEC_VERSION;
++			break;
++		}
++	}
++	ret = VK_SUCCESS;
++	if (pProperties) {
++		if (*pPropertyCount < count) {
++			count = *pPropertyCount;
++			ret = VK_INCOMPLETE;
++		}
++		memcpy(pProperties, properties, count * sizeof(*properties));
++	}
++	*pPropertyCount = count;
++	g_free(properties);
++	return ret;
++}
++
+ VkResult bionic_vkCreateInstance(VkInstanceCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkInstance *pInstance)
+ {
+-	int original_extension_count = pCreateInfo->enabledExtensionCount;
+-	int new_extension_count = original_extension_count + 3;
+-	const char **enabled_exts = malloc(new_extension_count * sizeof(char *));
+-	memcpy(enabled_exts, pCreateInfo->ppEnabledExtensionNames, original_extension_count * sizeof(char *));
+-	enabled_exts[original_extension_count] = "VK_KHR_wayland_surface";
+-	enabled_exts[original_extension_count + 1] = "VK_KHR_xlib_surface";
+-	enabled_exts[original_extension_count + 2] = "VK_KHR_surface";
+-
+-	pCreateInfo->enabledExtensionCount = new_extension_count;
+-	pCreateInfo->ppEnabledExtensionNames = enabled_exts;
+-	return vkCreateInstance(pCreateInfo, pAllocator, pInstance);
++	/* the host knows no Android surface; its loader refuses an extension it does not know */
++	VkInstanceCreateInfo create_info = *pCreateInfo;
++	const char **enabled_exts = g_new(const char *, pCreateInfo->enabledExtensionCount + 3);
++	const char *host_exts[] = {"VK_KHR_wayland_surface", "VK_KHR_xlib_surface", "VK_KHR_surface"};
++	uint32_t count = 0;
++	for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
++		const char *name = pCreateInfo->ppEnabledExtensionNames[i];
++		if (strcmp(name, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME) && strcmp(name, VK_KHR_SURFACE_EXTENSION_NAME))
++			enabled_exts[count++] = name;
++	}
++	for (int i = 0; i < 3; i++)
++		enabled_exts[count++] = host_exts[i];
++	create_info.enabledExtensionCount = count;
++	create_info.ppEnabledExtensionNames = enabled_exts;
++	VkResult ret = vkCreateInstance(&create_info, pAllocator, pInstance);
++	g_free(enabled_exts);
++	return ret;
+ }
+ 
+ VkResult bionic_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR *pSurfaceCapabilities)
+@@ -1039,6 +1081,9 @@ PFN_vkVoidFunction bionic_vkGetInstanceProcAddr(VkInstance instance, const char
+ 	if (__unlikely__(!strcmp(pName, "vkCreateInstance")))
+ 		return (PFN_vkVoidFunction)bionic_vkCreateInstance;
+ 
++	if (__unlikely__(!strcmp(pName, "vkEnumerateInstanceExtensionProperties")))
++		return (PFN_vkVoidFunction)bionic_vkEnumerateInstanceExtensionProperties;
++
+ 	if (__unlikely__(!strcmp(pName, "vkCreateAndroidSurfaceKHR")))
+ 		return (PFN_vkVoidFunction)bionic_vkCreateAndroidSurfaceKHR;
+ 
+diff --git a/src/libandroid/vulkan_etc2.c b/src/libandroid/vulkan_etc2.c
+new file mode 100644
+index 0000000..26c4fb7
+--- /dev/null
++++ b/src/libandroid/vulkan_etc2.c
+@@ -0,0 +1,753 @@
++/*
++ * ETC2 and EAC textures for Vulkan on graphics cards that can't read them, which are nearly all of a PC. Every Android
++ * device with Vulkan has them, and apps bring their pictures in nothing else (Godot 4 shows nothing without). With
++ * OpenGL ES the driver does the same itself, as ES 3.0 requires the format.
++ *
++ * The card gets an image of an ordinary format of the same size (RGBA8, R16, R16G16); the texels are decoded when
++ * vkCmdCopyBufferToImage() is recorded, from the memory the app wrote them to, into a buffer of ours, which lives until
++ * the command buffer is reset. Known limits: an app that fills the buffer only after recording the copy gets the
++ * old contents, and one that fills it with the graphics card gets nothing if its memory isn't visible to the CPU.
++ */
++
++#include <stdio.h>
++#include <string.h>
++
++#include <vulkan/vulkan.h>
++
++#include <glib.h>
++
++#include "etc2_decode.h"
++#include "vulkan_etc2.h"
++
++#define CHUNK_SIZE (4 * 1024 * 1024)
++
++struct memory {
++	VkDevice device;
++	VkDeviceSize size;
++	gboolean host_visible;
++	uint8_t *map; /* address of offset 0 while the app has it mapped */
++};
++
++struct buffer {
++	VkDeviceMemory memory;
++	VkDeviceSize offset;
++};
++
++struct image {
++	enum etc2_kind kind;
++	uint32_t layers;
++	VkExtent3D extent;
++};
++
++/* memory for decoded texels */
++struct chunk {
++	VkBuffer buffer;
++	VkDeviceMemory memory;
++	uint8_t *map;
++	VkDeviceSize size, used;
++};
++
++struct commands {
++	VkDevice device;
++	VkCommandPool pool;
++	GArray *chunks;
++};
++
++static GMutex lock; /* for all of the following */
++static GHashTable *devices;  /* VkDevice -> VkPhysicalDevice, those that need this */
++static GHashTable *memories; /* VkDeviceMemory -> struct memory */
++static GHashTable *buffers;  /* VkBuffer -> struct buffer */
++static GHashTable *images;   /* VkImage -> struct image, those with an ETC2 format */
++static GHashTable *command_buffers; /* VkCommandBuffer -> struct commands */
++
++static gboolean format_kind(VkFormat format, enum etc2_kind *kind, VkFormat *replacement)
++{
++	switch (format) {
++#define FORMAT(etc, k, host)               \
++	case VK_FORMAT_##etc##_BLOCK:      \
++		*kind = k;                 \
++		*replacement = VK_FORMAT_##host; \
++		return TRUE;
++		FORMAT(ETC2_R8G8B8_UNORM, ETC2_RGB, R8G8B8A8_UNORM)
++		FORMAT(ETC2_R8G8B8_SRGB, ETC2_RGB, R8G8B8A8_SRGB)
++		FORMAT(ETC2_R8G8B8A1_UNORM, ETC2_RGBA1, R8G8B8A8_UNORM)
++		FORMAT(ETC2_R8G8B8A1_SRGB, ETC2_RGBA1, R8G8B8A8_SRGB)
++		FORMAT(ETC2_R8G8B8A8_UNORM, ETC2_RGBA8, R8G8B8A8_UNORM)
++		FORMAT(ETC2_R8G8B8A8_SRGB, ETC2_RGBA8, R8G8B8A8_SRGB)
++		FORMAT(EAC_R11_UNORM, EAC_R11, R16_UNORM)
++		FORMAT(EAC_R11_SNORM, EAC_R11S, R16_SNORM)
++		FORMAT(EAC_R11G11_UNORM, EAC_RG11, R16G16_UNORM)
++		FORMAT(EAC_R11G11_SNORM, EAC_RG11S, R16G16_SNORM)
++#undef FORMAT
++		default:
++			return FALSE;
++	}
++}
++
++static VkFormat host_format(VkFormat format)
++{
++	enum etc2_kind kind;
++	VkFormat replacement;
++	return format_kind(format, &kind, &replacement) ? replacement : format;
++}
++
++/* whether a graphics card needs this; asked rarely (vkCreateDevice(), vkGetPhysicalDevice…()) */
++static gboolean lacks_etc2(VkPhysicalDevice pdev)
++{
++	VkPhysicalDeviceFeatures features;
++	vkGetPhysicalDeviceFeatures(pdev, &features);
++	return !features.textureCompressionETC2;
++}
++
++static gboolean emulated(VkDevice device)
++{
++	g_mutex_lock(&lock);
++	gboolean found = devices && g_hash_table_contains(devices, device);
++	g_mutex_unlock(&lock);
++	return found;
++}
++
++static const void *find_struct(const void *next, VkStructureType type)
++{
++	for (const VkBaseInStructure *s = next; s; s = s->pNext)
++		if (s->sType == type)
++			return s;
++	return NULL;
++}
++
++/* --- what the graphics card can do --- */
++
++static void etc2_vkGetPhysicalDeviceFeatures(VkPhysicalDevice pdev, VkPhysicalDeviceFeatures *features)
++{
++	vkGetPhysicalDeviceFeatures(pdev, features);
++	features->textureCompressionETC2 = VK_TRUE;
++}
++
++static void etc2_vkGetPhysicalDeviceFeatures2(VkPhysicalDevice pdev, VkPhysicalDeviceFeatures2 *features)
++{
++	vkGetPhysicalDeviceFeatures2(pdev, features);
++	features->features.textureCompressionETC2 = VK_TRUE;
++}
++
++/* a compressed texture can be read and copied, and nothing else */
++#define TEXTURE_FEATURES (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)
++
++static void etc2_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice pdev, VkFormat format, VkFormatProperties *properties)
++{
++	VkFormat host = host_format(format);
++	if (host == format || !lacks_etc2(pdev)) {
++		vkGetPhysicalDeviceFormatProperties(pdev, format, properties);
++		return;
++	}
++	vkGetPhysicalDeviceFormatProperties(pdev, host, properties);
++	properties->linearTilingFeatures = 0;
++	properties->optimalTilingFeatures &= TEXTURE_FEATURES;
++	properties->bufferFeatures = 0;
++}
++
++static void etc2_vkGetPhysicalDeviceFormatProperties2(VkPhysicalDevice pdev, VkFormat format, VkFormatProperties2 *properties)
++{
++	VkFormat host = host_format(format);
++	if (host == format || !lacks_etc2(pdev)) {
++		vkGetPhysicalDeviceFormatProperties2(pdev, format, properties);
++		return;
++	}
++	vkGetPhysicalDeviceFormatProperties2(pdev, host, properties);
++	properties->formatProperties.linearTilingFeatures = 0;
++	properties->formatProperties.optimalTilingFeatures &= TEXTURE_FEATURES;
++	properties->formatProperties.bufferFeatures = 0;
++	VkFormatProperties3 *properties3 = (VkFormatProperties3 *)find_struct(properties->pNext, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
++	if (properties3) { // its bits have the same values
++		properties3->linearTilingFeatures = 0;
++		properties3->optimalTilingFeatures &= TEXTURE_FEATURES;
++		properties3->bufferFeatures = 0;
++	}
++}
++
++#define TEXTURE_USAGE (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
++/* these need a compressed format */
++#define BLOCK_FLAGS VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT
++
++static VkResult etc2_vkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice pdev, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *properties)
++{
++	VkFormat host = host_format(format);
++	if (host != format && lacks_etc2(pdev)) {
++		if (tiling != VK_IMAGE_TILING_OPTIMAL || (usage & ~TEXTURE_USAGE)) {
++			memset(properties, 0, sizeof(*properties));
++			return VK_ERROR_FORMAT_NOT_SUPPORTED;
++		}
++		format = host;
++		flags &= ~BLOCK_FLAGS;
++	}
++	return vkGetPhysicalDeviceImageFormatProperties(pdev, format, type, tiling, usage, flags, properties);
++}
++
++/* the formats of an image's views, while the host reads them */
++struct format_list {
++	VkImageFormatListCreateInfo *info;
++	const VkFormat *original;
++	VkFormat *replaced;
++};
++
++static void replace_format_list(const void *next, struct format_list *list)
++{
++	list->info = (VkImageFormatListCreateInfo *)find_struct(next, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
++	if (!list->info)
++		return;
++	list->original = list->info->pViewFormats;
++	list->replaced = g_new(VkFormat, list->info->viewFormatCount + 1);
++	for (uint32_t i = 0; i < list->info->viewFormatCount; i++)
++		list->replaced[i] = host_format(list->original[i]);
++	list->info->pViewFormats = list->replaced;
++}
++
++static void restore_format_list(struct format_list *list)
++{
++	if (!list->info)
++		return;
++	list->info->pViewFormats = list->original;
++	g_free(list->replaced);
++}
++
++static VkResult etc2_vkGetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice pdev, const VkPhysicalDeviceImageFormatInfo2 *info, VkImageFormatProperties2 *properties)
++{
++	VkFormat host = host_format(info->format);
++	if (host == info->format || !lacks_etc2(pdev))
++		return vkGetPhysicalDeviceImageFormatProperties2(pdev, info, properties);
++	if (info->tiling != VK_IMAGE_TILING_OPTIMAL || (info->usage & ~TEXTURE_USAGE)) {
++		memset(&properties->imageFormatProperties, 0, sizeof(properties->imageFormatProperties));
++		return VK_ERROR_FORMAT_NOT_SUPPORTED;
++	}
++	VkPhysicalDeviceImageFormatInfo2 host_info = *info;
++	struct format_list list;
++	host_info.format = host;
++	host_info.flags &= ~BLOCK_FLAGS;
++	replace_format_list(info->pNext, &list);
++	VkResult ret = vkGetPhysicalDeviceImageFormatProperties2(pdev, &host_info, properties);
++	restore_format_list(&list);
++	return ret;
++}
++
++/* --- devices --- */
++
++void etc2_prepare_device(VkPhysicalDevice pdev, VkDeviceCreateInfo *info, struct etc2_device_info *saved)
++{
++	saved->feature = NULL;
++	if (!lacks_etc2(pdev))
++		return;
++	if (info->pEnabledFeatures) {
++		saved->features = *info->pEnabledFeatures;
++		saved->features.textureCompressionETC2 = VK_FALSE;
++		info->pEnabledFeatures = &saved->features;
++	}
++	VkPhysicalDeviceFeatures2 *features2 = (VkPhysicalDeviceFeatures2 *)find_struct(info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
++	if (features2 && features2->features.textureCompressionETC2) {
++		saved->feature = &features2->features.textureCompressionETC2;
++		*saved->feature = VK_FALSE;
++	}
++}
++
++static void free_commands(gpointer data)
++{
++	struct commands *commands = data;
++	g_array_free(commands->chunks, TRUE);
++	g_free(commands);
++}
++
++void etc2_device_created(VkPhysicalDevice pdev, const struct etc2_device_info *saved, VkResult result, VkDevice device)
++{
++	if (saved->feature)
++		*saved->feature = VK_TRUE;
++	if (result != VK_SUCCESS || !lacks_etc2(pdev))
++		return;
++	g_mutex_lock(&lock);
++	if (!devices) {
++		devices = g_hash_table_new(NULL, NULL);
++		memories = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++		buffers = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++		images = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++		command_buffers = g_hash_table_new_full(NULL, NULL, NULL, free_commands);
++	}
++	g_hash_table_insert(devices, device, pdev);
++	g_mutex_unlock(&lock);
++}
++
++/* `lock` is held; the command buffer isn't in use any more */
++static void release_chunks(struct commands *commands)
++{
++	for (guint i = 0; i < commands->chunks->len; i++) {
++		struct chunk *chunk = &g_array_index(commands->chunks, struct chunk, i);
++		vkDestroyBuffer(commands->device, chunk->buffer, NULL);
++		vkFreeMemory(commands->device, chunk->memory, NULL);
++	}
++	g_array_set_size(commands->chunks, 0);
++}
++
++/* all command buffers of a pool, or of a device with VK_NULL_HANDLE */
++static void release_pool(VkDevice device, VkCommandPool pool, gboolean forget)
++{
++	GHashTableIter iter;
++	gpointer value;
++	g_mutex_lock(&lock);
++	if (command_buffers) {
++		g_hash_table_iter_init(&iter, command_buffers);
++		while (g_hash_table_iter_next(&iter, NULL, &value)) {
++			struct commands *commands = value;
++			if (commands->device != device || (pool && commands->pool != pool))
++				continue;
++			release_chunks(commands);
++			if (forget)
++				g_hash_table_iter_remove(&iter);
++		}
++	}
++	g_mutex_unlock(&lock);
++}
++
++/* before the host's vkDestroyDevice() */
++void etc2_device_destroyed(VkDevice device)
++{
++	if (!emulated(device))
++		return;
++	release_pool(device, VK_NULL_HANDLE, TRUE);
++	g_mutex_lock(&lock);
++	g_hash_table_remove(devices, device);
++	g_mutex_unlock(&lock);
++}
++
++/* --- where the app's texels are --- */
++
++static VkResult etc2_vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
++{
++	VkResult ret = vkAllocateMemory(device, info, allocator, memory);
++	if (ret != VK_SUCCESS || !emulated(device))
++		return ret;
++	VkPhysicalDeviceMemoryProperties properties;
++	struct memory *entry = g_new0(struct memory, 1);
++	entry->device = device;
++	entry->size = info->allocationSize;
++	g_mutex_lock(&lock);
++	vkGetPhysicalDeviceMemoryProperties(g_hash_table_lookup(devices, device), &properties);
++	entry->host_visible = properties.memoryTypes[info->memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++	g_hash_table_replace(memories, *memory, entry);
++	g_mutex_unlock(&lock);
++	return ret;
++}
++
++static void etc2_vkFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks *allocator)
++{
++	g_mutex_lock(&lock);
++	if (memories && memory)
++		g_hash_table_remove(memories, memory);
++	g_mutex_unlock(&lock);
++	vkFreeMemory(device, memory, allocator);
++}
++
++/* under the lock: the decoder may be mapping the same memory in another thread */
++static VkResult etc2_vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void **data)
++{
++	g_mutex_lock(&lock);
++	VkResult ret = vkMapMemory(device, memory, offset, size, flags, data);
++	struct memory *entry = memories ? g_hash_table_lookup(memories, memory) : NULL;
++	if (ret == VK_SUCCESS && entry)
++		entry->map = (uint8_t *)*data - offset;
++	g_mutex_unlock(&lock);
++	return ret;
++}
++
++static void etc2_vkUnmapMemory(VkDevice device, VkDeviceMemory memory)
++{
++	g_mutex_lock(&lock);
++	struct memory *entry = memories ? g_hash_table_lookup(memories, memory) : NULL;
++	if (entry)
++		entry->map = NULL;
++	vkUnmapMemory(device, memory);
++	g_mutex_unlock(&lock);
++}
++
++static VkResult etc2_vkMapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *info, void **data)
++{
++	return etc2_vkMapMemory(device, info->memory, info->offset, info->size, info->flags, data);
++}
++
++static VkResult etc2_vkUnmapMemory2KHR(VkDevice device, const VkMemoryUnmapInfoKHR *info)
++{
++	etc2_vkUnmapMemory(device, info->memory);
++	return VK_SUCCESS;
++}
++
++static VkResult etc2_vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset)
++{
++	VkResult ret = vkBindBufferMemory(device, buffer, memory, offset);
++	g_mutex_lock(&lock);
++	if (ret == VK_SUCCESS && buffers) {
++		struct buffer *entry = g_new(struct buffer, 1);
++		entry->memory = memory;
++		entry->offset = offset;
++		g_hash_table_replace(buffers, buffer, entry);
++	}
++	g_mutex_unlock(&lock);
++	return ret;
++}
++
++static VkResult etc2_vkBindBufferMemory2(VkDevice device, uint32_t count, const VkBindBufferMemoryInfo *infos)
++{
++	VkResult ret = VK_SUCCESS;
++	for (uint32_t i = 0; i < count; i++) {
++		VkResult result = etc2_vkBindBufferMemory(device, infos[i].buffer, infos[i].memory, infos[i].memoryOffset);
++		if (result != VK_SUCCESS)
++			ret = result;
++	}
++	return ret;
++}
++
++static void etc2_vkDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks *allocator)
++{
++	g_mutex_lock(&lock);
++	if (buffers && buffer)
++		g_hash_table_remove(buffers, buffer);
++	g_mutex_unlock(&lock);
++	vkDestroyBuffer(device, buffer, allocator);
++}
++
++/* --- images --- */
++
++static VkResult etc2_vkCreateImage(VkDevice device, const VkImageCreateInfo *info, const VkAllocationCallbacks *allocator, VkImage *image)
++{
++	enum etc2_kind kind;
++	VkFormat host;
++	if (!format_kind(info->format, &kind, &host) || !emulated(device))
++		return vkCreateImage(device, info, allocator, image);
++	VkImageCreateInfo host_info = *info;
++	struct format_list list;
++	host_info.format = host;
++	host_info.flags &= ~BLOCK_FLAGS;
++	replace_format_list(info->pNext, &list);
++	VkResult ret = vkCreateImage(device, &host_info, allocator, image);
++	restore_format_list(&list);
++	if (ret == VK_SUCCESS) {
++		struct image *entry = g_new(struct image, 1);
++		entry->kind = kind;
++		entry->layers = info->arrayLayers;
++		entry->extent = info->extent;
++		g_mutex_lock(&lock);
++		g_hash_table_replace(images, *image, entry);
++		g_mutex_unlock(&lock);
++	}
++	return ret;
++}
++
++static void etc2_vkDestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks *allocator)
++{
++	g_mutex_lock(&lock);
++	if (images && image)
++		g_hash_table_remove(images, image);
++	g_mutex_unlock(&lock);
++	vkDestroyImage(device, image, allocator);
++}
++
++static VkResult etc2_vkCreateImageView(VkDevice device, const VkImageViewCreateInfo *info, const VkAllocationCallbacks *allocator, VkImageView *view)
++{
++	VkFormat host = host_format(info->format);
++	if (host == info->format || !emulated(device))
++		return vkCreateImageView(device, info, allocator, view);
++	VkImageViewCreateInfo host_info = *info;
++	host_info.format = host;
++	return vkCreateImageView(device, &host_info, allocator, view);
++}
++
++static void etc2_vkGetDeviceImageMemoryRequirements(VkDevice device, const VkDeviceImageMemoryRequirements *info, VkMemoryRequirements2 *requirements)
++{
++	PFN_vkGetDeviceImageMemoryRequirements host_function = (PFN_vkGetDeviceImageMemoryRequirements)vkGetDeviceProcAddr(device, "vkGetDeviceImageMemoryRequirements");
++	if (!host_function)
++		host_function = (PFN_vkGetDeviceImageMemoryRequirements)vkGetDeviceProcAddr(device, "vkGetDeviceImageMemoryRequirementsKHR");
++	VkFormat host = host_format(info->pCreateInfo->format);
++	if (host == info->pCreateInfo->format || !emulated(device)) {
++		host_function(device, info, requirements);
++		return;
++	}
++	VkDeviceImageMemoryRequirements host_info = *info;
++	VkImageCreateInfo image_info = *info->pCreateInfo;
++	struct format_list list;
++	image_info.format = host;
++	image_info.flags &= ~BLOCK_FLAGS;
++	host_info.pCreateInfo = &image_info;
++	replace_format_list(image_info.pNext, &list);
++	host_function(device, &host_info, requirements);
++	restore_format_list(&list);
++}
++
++/* --- command buffers --- */
++
++static VkResult etc2_vkAllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo *info, VkCommandBuffer *out)
++{
++	VkResult ret = vkAllocateCommandBuffers(device, info, out);
++	if (ret != VK_SUCCESS || !emulated(device))
++		return ret;
++	g_mutex_lock(&lock);
++	for (uint32_t i = 0; i < info->commandBufferCount; i++) {
++		struct commands *commands = g_new(struct commands, 1);
++		commands->device = device;
++		commands->pool = info->commandPool;
++		commands->chunks = g_array_new(FALSE, TRUE, sizeof(struct chunk));
++		g_hash_table_replace(command_buffers, out[i], commands);
++	}
++	g_mutex_unlock(&lock);
++	return ret;
++}
++
++static void release_command_buffer(VkCommandBuffer command_buffer, gboolean forget)
++{
++	g_mutex_lock(&lock);
++	struct commands *commands = command_buffers && command_buffer ? g_hash_table_lookup(command_buffers, command_buffer) : NULL;
++	if (commands) {
++		release_chunks(commands);
++		if (forget)
++			g_hash_table_remove(command_buffers, command_buffer);
++	}
++	g_mutex_unlock(&lock);
++}
++
++static void etc2_vkFreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t count, const VkCommandBuffer *freed)
++{
++	for (uint32_t i = 0; i < count; i++)
++		release_command_buffer(freed[i], TRUE);
++	vkFreeCommandBuffers(device, pool, count, freed);
++}
++
++/* the buffers go after the reset: until then the command buffer names them */
++static VkResult etc2_vkResetCommandBuffer(VkCommandBuffer command_buffer, VkCommandBufferResetFlags flags)
++{
++	VkResult ret = vkResetCommandBuffer(command_buffer, flags);
++	release_command_buffer(command_buffer, FALSE);
++	return ret;
++}
++
++static VkResult etc2_vkBeginCommandBuffer(VkCommandBuffer command_buffer, const VkCommandBufferBeginInfo *info)
++{
++	VkResult ret = vkBeginCommandBuffer(command_buffer, info); // resets it
++	release_command_buffer(command_buffer, FALSE);
++	return ret;
++}
++
++static VkResult etc2_vkResetCommandPool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags)
++{
++	VkResult ret = vkResetCommandPool(device, pool, flags);
++	release_pool(device, pool, FALSE);
++	return ret;
++}
++
++static void etc2_vkDestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks *allocator)
++{
++	vkDestroyCommandPool(device, pool, allocator);
++	if (pool)
++		release_pool(device, pool, TRUE);
++}
++
++/* `lock` is held */
++static gboolean new_chunk(struct commands *commands, VkDeviceSize size, struct chunk *chunk)
++{
++	VkDevice device = commands->device;
++	VkPhysicalDeviceMemoryProperties properties;
++	VkMemoryRequirements requirements;
++	VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
++	memset(chunk, 0, sizeof(*chunk));
++	chunk->size = size;
++	if (vkCreateBuffer(device, &buffer_info, NULL, &chunk->buffer) != VK_SUCCESS)
++		return FALSE;
++	vkGetBufferMemoryRequirements(device, chunk->buffer, &requirements);
++	vkGetPhysicalDeviceMemoryProperties(g_hash_table_lookup(devices, device), &properties);
++	/* AOSP and the specification: there is always a type with both, for every buffer */
++	VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++	for (uint32_t i = 0; i < properties.memoryTypeCount; i++) {
++		if (!(requirements.memoryTypeBits & (1u << i)) || (properties.memoryTypes[i].propertyFlags & wanted) != wanted)
++			continue;
++		VkMemoryAllocateInfo memory_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirements.size, .memoryTypeIndex = i};
++		if (vkAllocateMemory(device, &memory_info, NULL, &chunk->memory) != VK_SUCCESS)
++			continue;
++		if (vkBindBufferMemory(device, chunk->buffer, chunk->memory, 0) == VK_SUCCESS
++		    && vkMapMemory(device, chunk->memory, 0, VK_WHOLE_SIZE, 0, (void **)&chunk->map) == VK_SUCCESS)
++			return TRUE;
++		break;
++	}
++	vkDestroyBuffer(device, chunk->buffer, NULL);
++	vkFreeMemory(device, chunk->memory, NULL);
++	return FALSE;
++}
++
++static struct chunk *get_space(struct commands *commands, VkDeviceSize size)
++{
++	GArray *chunks = commands->chunks;
++	if (chunks->len) {
++		struct chunk *last = &g_array_index(chunks, struct chunk, chunks->len - 1);
++		if (last->size - last->used >= size)
++			return last;
++	}
++	struct chunk chunk;
++	if (!new_chunk(commands, MAX(size, CHUNK_SIZE), &chunk))
++		return NULL;
++	g_array_append_val(chunks, chunk);
++	return &g_array_index(chunks, struct chunk, chunks->len - 1);
++}
++
++/* `lock` is held; decodes a region into a buffer of ours and records its copy */
++static gboolean copy_region(VkCommandBuffer command_buffer, struct commands *commands, const struct image *image, const uint8_t *src, VkDeviceSize available, VkImage dst, VkImageLayout layout, const VkBufferImageCopy *region)
++{
++	VkBufferImageCopy copy = *region;
++	/* a compressed picture's extent may be given in whole blocks where the mip level ends within one */
++	uint32_t level = region->imageSubresource.mipLevel;
++	uint32_t level_width = MAX(image->extent.width >> level, 1), level_height = MAX(image->extent.height >> level, 1);
++	if (region->imageOffset.x >= level_width || region->imageOffset.y >= level_height)
++		return FALSE;
++	uint32_t width = MIN(region->imageExtent.width, level_width - region->imageOffset.x);
++	uint32_t height = MIN(region->imageExtent.height, level_height - region->imageOffset.y);
++	if (copy.imageSubresource.layerCount == VK_REMAINING_ARRAY_LAYERS)
++		copy.imageSubresource.layerCount = image->layers - copy.imageSubresource.baseArrayLayer;
++	uint32_t slices = region->imageExtent.depth * copy.imageSubresource.layerCount;
++	if (!width || !height || !slices)
++		return TRUE;
++
++	size_t src_stride = (size_t)(((region->bufferRowLength ? region->bufferRowLength : region->imageExtent.width) + 3) / 4) * etc2_block_size(image->kind);
++	size_t src_slice = src_stride * (((region->bufferImageHeight ? region->bufferImageHeight : region->imageExtent.height) + 3) / 4);
++	size_t src_size = src_slice * (slices - 1) + src_stride * ((height + 3) / 4 - 1) + (size_t)((width + 3) / 4) * etc2_block_size(image->kind);
++	if (region->bufferOffset > available || src_size > available - region->bufferOffset)
++		return FALSE;
++	src += region->bufferOffset;
++
++	size_t dst_stride = (size_t)width * etc2_texel_size(image->kind), dst_slice = dst_stride * height;
++	VkDeviceSize size = (dst_slice * slices + 15) & ~(VkDeviceSize)15;
++	struct chunk *chunk = get_space(commands, size);
++	if (!chunk)
++		return FALSE;
++	for (uint32_t i = 0; i < slices; i++)
++		etc2_decode(image->kind, src + i * src_slice, src_stride, chunk->map + chunk->used + i * dst_slice, dst_stride, width, height);
++	copy.bufferOffset = chunk->used;
++	copy.bufferRowLength = copy.bufferImageHeight = 0;
++	copy.imageExtent.width = width;
++	copy.imageExtent.height = height;
++	chunk->used += size;
++	vkCmdCopyBufferToImage(command_buffer, chunk->buffer, dst, layout, 1, &copy);
++	return TRUE;
++}
++
++static void etc2_vkCmdCopyBufferToImage(VkCommandBuffer command_buffer, VkBuffer src, VkImage dst, VkImageLayout layout, uint32_t count, const VkBufferImageCopy *regions)
++{
++	g_mutex_lock(&lock);
++	const struct image *image = images ? g_hash_table_lookup(images, dst) : NULL;
++	struct commands *commands = image ? g_hash_table_lookup(command_buffers, command_buffer) : NULL;
++	if (!commands) {
++		g_mutex_unlock(&lock);
++		vkCmdCopyBufferToImage(command_buffer, src, dst, layout, count, regions);
++		return;
++	}
++	const struct buffer *buffer = g_hash_table_lookup(buffers, src);
++	struct memory *memory = buffer ? g_hash_table_lookup(memories, buffer->memory) : NULL;
++	uint8_t *map = memory ? memory->map : NULL;
++	if (memory && !map && memory->host_visible && vkMapMemory(memory->device, buffer->memory, 0, VK_WHOLE_SIZE, 0, (void **)&map) != VK_SUCCESS)
++		map = NULL;
++	gboolean ok = map != NULL;
++	for (uint32_t i = 0; i < count && map; i++)
++		ok &= copy_region(command_buffer, commands, image, map + buffer->offset, memory->size - buffer->offset, dst, layout, &regions[i]);
++	if (map && !memory->map)
++		vkUnmapMemory(memory->device, buffer->memory);
++	g_mutex_unlock(&lock);
++	static gsize warned;
++	if (!ok && g_once_init_enter(&warned)) {
++		fprintf(stderr, "vkCmdCopyBufferToImage: an ETC2 texture could not be decoded\n");
++		g_once_init_leave(&warned, 1);
++	}
++}
++
++static void etc2_vkCmdCopyBufferToImage2(VkCommandBuffer command_buffer, const VkCopyBufferToImageInfo2 *info)
++{
++	VkBufferImageCopy *regions = g_new(VkBufferImageCopy, info->regionCount);
++	for (uint32_t i = 0; i < info->regionCount; i++) {
++		const VkBufferImageCopy2 *region = &info->pRegions[i];
++		regions[i] = (VkBufferImageCopy){region->bufferOffset, region->bufferRowLength, region->bufferImageHeight, region->imageSubresource, region->imageOffset, region->imageExtent};
++	}
++	etc2_vkCmdCopyBufferToImage(command_buffer, info->srcBuffer, info->dstImage, info->dstImageLayout, info->regionCount, regions);
++	g_free(regions);
++}
++
++/* --- names --- */
++
++#define PROC2(name_, fn)           \
++	if (!strcmp(name, #name_)) \
++		return (PFN_vkVoidFunction)etc2_##fn;
++#define PROC(fn) PROC2(fn, fn)
++
++static PFN_vkVoidFunction device_proc(const char *name)
++{
++	PROC(vkAllocateMemory)
++	PROC(vkFreeMemory)
++	PROC(vkMapMemory)
++	PROC(vkUnmapMemory)
++	PROC(vkMapMemory2KHR)
++	PROC(vkUnmapMemory2KHR)
++	PROC2(vkMapMemory2, vkMapMemory2KHR)
++	PROC2(vkUnmapMemory2, vkUnmapMemory2KHR)
++	PROC(vkBindBufferMemory)
++	PROC(vkBindBufferMemory2)
++	PROC2(vkBindBufferMemory2KHR, vkBindBufferMemory2)
++	PROC(vkDestroyBuffer)
++	PROC(vkCreateImage)
++	PROC(vkDestroyImage)
++	PROC(vkCreateImageView)
++	PROC(vkGetDeviceImageMemoryRequirements)
++	PROC2(vkGetDeviceImageMemoryRequirementsKHR, vkGetDeviceImageMemoryRequirements)
++	PROC(vkAllocateCommandBuffers)
++	PROC(vkFreeCommandBuffers)
++	PROC(vkResetCommandBuffer)
++	PROC(vkBeginCommandBuffer)
++	PROC(vkResetCommandPool)
++	PROC(vkDestroyCommandPool)
++	PROC(vkCmdCopyBufferToImage)
++	PROC(vkCmdCopyBufferToImage2)
++	PROC2(vkCmdCopyBufferToImage2KHR, vkCmdCopyBufferToImage2)
++	return NULL;
++}
++
++PFN_vkVoidFunction etc2_device_proc(VkDevice device, const char *name)
++{
++	return emulated(device) ? device_proc(name) : NULL;
++}
++
++PFN_vkVoidFunction etc2_instance_proc(const char *name)
++{
++	PROC(vkGetPhysicalDeviceFeatures)
++	PROC(vkGetPhysicalDeviceFeatures2)
++	PROC2(vkGetPhysicalDeviceFeatures2KHR, vkGetPhysicalDeviceFeatures2)
++	PROC(vkGetPhysicalDeviceFormatProperties)
++	PROC(vkGetPhysicalDeviceFormatProperties2)
++	PROC2(vkGetPhysicalDeviceFormatProperties2KHR, vkGetPhysicalDeviceFormatProperties2)
++	PROC(vkGetPhysicalDeviceImageFormatProperties)
++	PROC(vkGetPhysicalDeviceImageFormatProperties2)
++	PROC2(vkGetPhysicalDeviceImageFormatProperties2KHR, vkGetPhysicalDeviceImageFormatProperties2)
++	return device_proc(name);
++}
++
++/* the same for apps linking libvulkan.so directly */
++#define EXPORT(ret, fn, params, args) \
++	ret bionic_##fn params { return etc2_##fn args; }
++EXPORT(void, vkGetPhysicalDeviceFeatures, (VkPhysicalDevice p, VkPhysicalDeviceFeatures *f), (p, f))
++EXPORT(void, vkGetPhysicalDeviceFeatures2, (VkPhysicalDevice p, VkPhysicalDeviceFeatures2 *f), (p, f))
++EXPORT(void, vkGetPhysicalDeviceFormatProperties, (VkPhysicalDevice p, VkFormat f, VkFormatProperties *o), (p, f, o))
++EXPORT(void, vkGetPhysicalDeviceFormatProperties2, (VkPhysicalDevice p, VkFormat f, VkFormatProperties2 *o), (p, f, o))
++EXPORT(VkResult, vkGetPhysicalDeviceImageFormatProperties, (VkPhysicalDevice p, VkFormat f, VkImageType y, VkImageTiling t, VkImageUsageFlags u, VkImageCreateFlags c, VkImageFormatProperties *o), (p, f, y, t, u, c, o))
++EXPORT(VkResult, vkGetPhysicalDeviceImageFormatProperties2, (VkPhysicalDevice p, const VkPhysicalDeviceImageFormatInfo2 *i, VkImageFormatProperties2 *o), (p, i, o))
++EXPORT(VkResult, vkAllocateMemory, (VkDevice d, const VkMemoryAllocateInfo *i, const VkAllocationCallbacks *a, VkDeviceMemory *m), (d, i, a, m))
++EXPORT(void, vkFreeMemory, (VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a), (d, m, a))
++EXPORT(VkResult, vkMapMemory, (VkDevice d, VkDeviceMemory m, VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags f, void **p), (d, m, o, s, f, p))
++EXPORT(void, vkUnmapMemory, (VkDevice d, VkDeviceMemory m), (d, m))
++EXPORT(VkResult, vkBindBufferMemory, (VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o), (d, b, m, o))
++EXPORT(VkResult, vkBindBufferMemory2, (VkDevice d, uint32_t n, const VkBindBufferMemoryInfo *i), (d, n, i))
++EXPORT(void, vkDestroyBuffer, (VkDevice d, VkBuffer b, const VkAllocationCallbacks *a), (d, b, a))
++EXPORT(VkResult, vkCreateImage, (VkDevice d, const VkImageCreateInfo *i, const VkAllocationCallbacks *a, VkImage *o), (d, i, a, o))
++EXPORT(void, vkDestroyImage, (VkDevice d, VkImage i, const VkAllocationCallbacks *a), (d, i, a))
++EXPORT(VkResult, vkCreateImageView, (VkDevice d, const VkImageViewCreateInfo *i, const VkAllocationCallbacks *a, VkImageView *v), (d, i, a, v))
++EXPORT(VkResult, vkAllocateCommandBuffers, (VkDevice d, const VkCommandBufferAllocateInfo *i, VkCommandBuffer *c), (d, i, c))
++EXPORT(void, vkFreeCommandBuffers, (VkDevice d, VkCommandPool p, uint32_t n, const VkCommandBuffer *c), (d, p, n, c))
++EXPORT(VkResult, vkResetCommandBuffer, (VkCommandBuffer c, VkCommandBufferResetFlags f), (c, f))
++EXPORT(VkResult, vkBeginCommandBuffer, (VkCommandBuffer c, const VkCommandBufferBeginInfo *i), (c, i))
++EXPORT(VkResult, vkResetCommandPool, (VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f), (d, p, f))
++EXPORT(void, vkDestroyCommandPool, (VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a), (d, p, a))
++EXPORT(void, vkCmdCopyBufferToImage, (VkCommandBuffer c, VkBuffer b, VkImage i, VkImageLayout l, uint32_t n, const VkBufferImageCopy *r), (c, b, i, l, n, r))
+diff --git a/src/libandroid/vulkan_etc2.h b/src/libandroid/vulkan_etc2.h
+new file mode 100644
+index 0000000..a9922d6
+--- /dev/null
++++ b/src/libandroid/vulkan_etc2.h
+@@ -0,0 +1,19 @@
++#ifndef VULKAN_ETC2_H
++#define VULKAN_ETC2_H
++
++#include <vulkan/vulkan.h>
++
++/* for vkCreateDevice(): the info without the feature the host lacks; etc2_device_created() with the result undoes it */
++struct etc2_device_info {
++	VkBool32 *feature; /* cleared in the app's struct */
++	VkPhysicalDeviceFeatures features;
++};
++void etc2_prepare_device(VkPhysicalDevice pdev, VkDeviceCreateInfo *info, struct etc2_device_info *saved);
++void etc2_device_created(VkPhysicalDevice pdev, const struct etc2_device_info *saved, VkResult result, VkDevice device);
++void etc2_device_destroyed(VkDevice device);
++
++/* our function for `name`, NULL if there is none; that of a device only if it needs them */
++PFN_vkVoidFunction etc2_instance_proc(const char *name);
++PFN_vkVoidFunction etc2_device_proc(VkDevice device, const char *name);
++
++#endif
+diff --git a/src/libandroid/vulkan_swapchain.c b/src/libandroid/vulkan_swapchain.c
+index 37e315f..19f58c0 100644
+--- a/src/libandroid/vulkan_swapchain.c
++++ b/src/libandroid/vulkan_swapchain.c
+@@ -26,6 +26,7 @@
+ 
+ #include "../api-impl-jni/widgets/android_view_SurfaceView.h"
+ #include "native_window.h"
++#include "vulkan_etc2.h"
+ 
+ /* AOSP: BufferQueue's min_undequeued_buffers (1) + 2; at most the buffers of the socket protocol */
+ #define MIN_IMAGES 3
+@@ -297,7 +298,10 @@ static VkResult atl_vkCreateDevice(VkPhysicalDevice pdev, const VkDeviceCreateIn
+ 	VkDeviceCreateInfo info = *create_info;
+ 	info.enabledExtensionCount = count;
+ 	info.ppEnabledExtensionNames = names;
++	struct etc2_device_info etc2;
++	etc2_prepare_device(pdev, &info, &etc2);
+ 	VkResult ret = vkCreateDevice(pdev, &info, allocator, device);
++	etc2_device_created(pdev, &etc2, ret, *device);
+ 	g_free(names);
+ 	g_free(available);
+ 	if (ret == VK_SUCCESS)
+@@ -308,6 +312,8 @@ static VkResult atl_vkCreateDevice(VkPhysicalDevice pdev, const VkDeviceCreateIn
+ static void atl_vkDestroyDevice(VkDevice device, const VkAllocationCallbacks *allocator)
+ {
+ 	table_set(&device_physical, device, NULL);
++	if (device)
++		etc2_device_destroyed(device);
+ 	vkDestroyDevice(device, allocator);
+ }
+ 
+@@ -691,6 +697,8 @@ static PFN_vkVoidFunction atl_vkGetDeviceProcAddr(VkDevice device, const char *n
+ {
+ 	PFN_vkVoidFunction host = vkGetDeviceProcAddr(device, name);
+ 	PFN_vkVoidFunction own = host ? device_proc(name) : NULL; // only what the device has
++	if (host && !own)
++		own = etc2_device_proc(device, name);
+ 	return own ? own : host;
+ }
+ 
+@@ -708,7 +716,8 @@ PFN_vkVoidFunction atl_vk_remote_proc(VkInstance instance, const char *name)
+ 	PROC(vkGetPhysicalDeviceSurfacePresentModesKHR)
+ 	PROC(vkGetPhysicalDevicePresentRectanglesKHR)
+ #undef PROC
+-	return device_proc(name);
++	PFN_vkVoidFunction own = device_proc(name);
++	return own ? own : etc2_instance_proc(name);
+ }
+ 
+ /* the same for apps linking libvulkan.so directly */

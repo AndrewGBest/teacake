@@ -1,0 +1,55 @@
+From f88da2b592cd9e8ec8bd1b3731a401c2a196ab7c Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 06:16:00 +0000
+Subject: [PATCH] The window's focus comes once, after the surfaces of its
+ first layout
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Activity.c | 19 ++++++++++++-------
+ 1 file changed, 12 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index efe36bc..afc1fbf 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -369,14 +369,23 @@ static jobject focused_activity = NULL;
+  * onWindowFocusChanged(). Only compared, the page may be gone. */
+ static GtkWidget *focus_waits_for = NULL;
+ 
++static void focus_after_surfaces(gpointer page)
++{
++	if (page != focus_waits_for)
++		return;
++	focus_waits_for = NULL;
++	window_focus_changed(get_jni_env(), focused_activity, true);
++}
++
++/* The same traversal creates the surfaces of SurfaceViews, here idle sources of the same priority do
++ * (android_view_SurfaceView.c): winit's apps (PaperCraft) end when the focus comes before surfaceCreated(). */
+ static gboolean focus_after_layout(GtkWidget *page, GdkFrameClock *clock, gpointer data)
+ {
+ 	if (page != focus_waits_for)
+ 		return G_SOURCE_REMOVE;
+ 	if (gtk_widget_get_width(page) == 0)
+ 		return G_SOURCE_CONTINUE;
+-	focus_waits_for = NULL;
+-	window_focus_changed(get_jni_env(), focused_activity, true);
++	g_idle_add_once(focus_after_surfaces, page);
+ 	return G_SOURCE_REMOVE;
+ }
+ 
+@@ -1113,11 +1122,7 @@ static gboolean on_surface_event(GdkSurface *surface, GdkEvent *event, gpointer
+ 
+ void activity_window_ready(void)
+ {
+-	JNIEnv *env = get_jni_env();
+-
+-	for (GList *l = activity_backlog; l != NULL; l = l->next)
+-		window_focus_changed(env, l->data, true);
+-
++	/* activity_take_focus() tells the activity of its focus */
+ 	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+ 	if (surface && GDK_IS_TOPLEVEL(surface) && !g_object_get_data(G_OBJECT(surface), "atl-watches-state")) {
+ 		g_signal_connect(surface, "notify::state", G_CALLBACK(on_window_state_changed), NULL);

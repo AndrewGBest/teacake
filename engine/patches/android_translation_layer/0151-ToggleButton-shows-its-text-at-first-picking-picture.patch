@@ -1,0 +1,96 @@
+From 47d7488cffef759ac0cf9af21db2ef842e611d5b Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 06:21:44 +0000
+Subject: [PATCH] ToggleButton shows its text at first, picking pictures with
+ any type, Instrumentation.ActivityResult
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/Instrumentation.java | 19 +++++++++++++++++++
+ src/api-impl/android/app/PhotoPicker.java     |  4 +++-
+ src/api-impl/android/widget/ToggleButton.java |  6 +++---
+ 3 files changed, 25 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl/android/app/Instrumentation.java b/src/api-impl/android/app/Instrumentation.java
+index c90c5b6..293e7b4 100644
+--- a/src/api-impl/android/app/Instrumentation.java
++++ b/src/api-impl/android/app/Instrumentation.java
+@@ -29,6 +29,25 @@ import java.util.Collection;
+ import java.util.Collections;
+ 
+ public class Instrumentation {
++	/** Description of an activity's execution result to return to the original activity. */
++	public static final class ActivityResult {
++		private final int mResultCode;
++		private final Intent mResultData;
++
++		public ActivityResult(int resultCode, Intent resultData) {
++			mResultCode = resultCode;
++			mResultData = resultData;
++		}
++
++		public int getResultCode() {
++			return mResultCode;
++		}
++
++		public Intent getResultData() {
++			return mResultData;
++		}
++	}
++
+ 	private static final String TAG = "Instrumentation";
+ 	public static final String REPORT_KEY_IDENTIFIER = "id";
+ 	public static final String REPORT_KEY_STREAMRESULT = "stream";
+diff --git a/src/api-impl/android/app/PhotoPicker.java b/src/api-impl/android/app/PhotoPicker.java
+index 50a0465..990b31a 100644
+--- a/src/api-impl/android/app/PhotoPicker.java
++++ b/src/api-impl/android/app/PhotoPicker.java
+@@ -153,7 +153,7 @@ public class PhotoPicker {
+ 			return null;
+ 		String type = intent.getType();
+ 		Uri data = intent.getData();
+-		if (type == null && data != null && MediaStore.AUTHORITY.equals(data.getAuthority()) && data.getPathSegments().size() > 1) {
++		if ((type == null || type.equals("*/*")) && data != null && MediaStore.AUTHORITY.equals(data.getAuthority()) && data.getPathSegments().size() > 1) {
+ 			String collection = data.getPathSegments().get(1);
+ 			if (collection.equals("images") || collection.equals("video") || collection.equals("audio"))
+ 				type = collection.equals("images") ? "image/*" : collection + "/*";
+@@ -167,6 +167,8 @@ public class PhotoPicker {
+ 		request.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, intent.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false));
+ 		if (intent.hasExtra(Intent.EXTRA_MIME_TYPES))
+ 			request.putExtra(Intent.EXTRA_MIME_TYPES, intent.getStringArrayExtra(Intent.EXTRA_MIME_TYPES));
++		else if ("*/*".equals(intent.getType()) && isMimeTypeMedia(type)) // any type: what the gallery has
++			request.setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"image/*", "video/*"});
+ 		return request;
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/ToggleButton.java b/src/api-impl/android/widget/ToggleButton.java
+index 436b82d..de3bc3d 100644
+--- a/src/api-impl/android/widget/ToggleButton.java
++++ b/src/api-impl/android/widget/ToggleButton.java
+@@ -56,7 +56,7 @@ public class ToggleButton extends CompoundButton {
+ 		mTextOn = a.getText(com.android.internal.R.styleable.ToggleButton_textOn);
+ 		mTextOff = a.getText(com.android.internal.R.styleable.ToggleButton_textOff);
+ 		mDisabledAlpha = a.getFloat(com.android.internal.R.styleable.ToggleButton_disabledAlpha, 0.5f);
+-		//syncTextSState();
++		syncTextState();
+ 		// Default state is derived from on/off-text, so state has to be updated when on/off-text
+ 		// are updated.
+ 		//setDefaultStateDescription();
+@@ -170,14 +170,14 @@ public class ToggleButton extends CompoundButton {
+ 		}
+ 	}
+ 
+-	/*@Override
++	@Override
+ 	protected void drawableStateChanged() {
+ 		super.drawableStateChanged();
+ 
+ 		if (mIndicatorDrawable != null) {
+ 			mIndicatorDrawable.setAlpha(isEnabled() ? NO_ALPHA : (int)(NO_ALPHA * mDisabledAlpha));
+ 		}
+-	}*/
++	}
+ 
+ 	/*@Override
+ 	public CharSequence getAccessibilityClassName() {

@@ -1,0 +1,140 @@
+From 6b5bc7bcd2fd6676bda044091d2fe4fc571a8e00 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 06:29:43 +0000
+Subject: [PATCH] Vulkan features for apps that ask (Godot), clipToPadding only
+ where a layout names it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |  1 +
+ .../android_content_pm_PackageManager.c       | 44 +++++++++++++++++++
+ .../android/content/pm/PackageManager.java    | 24 +++++++++-
+ src/api-impl/android/view/ViewGroup.java      |  6 ++-
+ 4 files changed, 71 insertions(+), 4 deletions(-)
+ create mode 100644 src/api-impl-jni/content/android_content_pm_PackageManager.c
+
+diff --git a/meson.build b/meson.build
+index 8ca17e0..401919f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -271,6 +271,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/content/android_content_ClipboardManager.c',
+                                                                   	'src/api-impl-jni/content/android_content_ContentResolver.c',
+                                                                   	'src/api-impl-jni/content/android_content_Context.c',
++                                                                  	'src/api-impl-jni/content/android_content_pm_PackageManager.c',
+                                                                   	'src/api-impl-jni/content/android_content_res_XmlBlock.c',
+                                                                   	'src/api-impl-jni/content/android_content_res_StringBlock.c',
+                                                                   	'src/api-impl-jni/database/android_database_SQLiteCommon.c',
+diff --git a/src/api-impl-jni/content/android_content_pm_PackageManager.c b/src/api-impl-jni/content/android_content_pm_PackageManager.c
+new file mode 100644
+index 0000000..0a4703d
+--- /dev/null
++++ b/src/api-impl-jni/content/android_content_pm_PackageManager.c
+@@ -0,0 +1,44 @@
++#include <dlfcn.h>
++
++#include <vulkan/vulkan.h>
++
++#include <glib.h>
++
++#include "../defines.h"
++#include "../util.h"
++
++#include "../generated_headers/android_content_pm_PackageManager.h"
++
++/* AOSP: the version in the device's android.hardware.vulkan.version-*.xml. The loader is opened here only, most apps
++ * never use Vulkan. */
++JNIEXPORT jint JNICALL Java_android_content_pm_PackageManager_nativeGetVulkanVersion(JNIEnv *env, jclass class)
++{
++	void *loader = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
++	if (!loader)
++		return 0;
++	PFN_vkGetInstanceProcAddr get_proc = (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr");
++	PFN_vkCreateInstance create_instance = get_proc ? (PFN_vkCreateInstance)get_proc(NULL, "vkCreateInstance") : NULL;
++	VkApplicationInfo app_info = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_0};
++	VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app_info};
++	VkInstance instance;
++	uint32_t version = 0;
++	if (create_instance && create_instance(&info, NULL, &instance) == VK_SUCCESS) {
++		PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices)get_proc(instance, "vkEnumeratePhysicalDevices");
++		PFN_vkGetPhysicalDeviceProperties get_properties = (PFN_vkGetPhysicalDeviceProperties)get_proc(instance, "vkGetPhysicalDeviceProperties");
++		PFN_vkDestroyInstance destroy_instance = (PFN_vkDestroyInstance)get_proc(instance, "vkDestroyInstance");
++		uint32_t count = 0;
++		enumerate(instance, &count, NULL);
++		VkPhysicalDevice *devices = g_new0(VkPhysicalDevice, count + 1);
++		if (count && enumerate(instance, &count, devices) < 0)
++			count = 0;
++		for (uint32_t i = 0; i < count; i++) {
++			VkPhysicalDeviceProperties properties;
++			get_properties(devices[i], &properties);
++			version = MAX(version, properties.apiVersion);
++		}
++		g_free(devices);
++		destroy_instance(instance, NULL);
++	}
++	dlclose(loader);
++	return version & ~0xfffu;
++}
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index a29dcc9..559abbd 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -3063,6 +3063,10 @@ public class PackageManager {
+ 	 */
+ 	public boolean hasSystemFeature(String name) {
+ 		switch (name) {
++			case FEATURE_VULKAN_HARDWARE_LEVEL:
++			case FEATURE_VULKAN_HARDWARE_VERSION:
++			case FEATURE_VULKAN_HARDWARE_COMPUTE:
++				return Vulkan.VERSION != 0;
+ 			case FEATURE_TOUCHSCREEN:
+ 			// a touch screen with distinct tracking also lists the basic and the jazzhand level on an AOSP device
+ 			case FEATURE_TOUCHSCREEN_MULTITOUCH:
+@@ -4773,11 +4777,27 @@ public class PackageManager {
+ 
+ 	/**
+ 	 * AOSP hasSystemFeature(String, int): the feature is available and its version is at least the one asked for.
+-	 * ATL's features carry no version (FeatureInfo.version is 0).
++	 * Of ATL's features only those of Vulkan carry one (FeatureInfo.version is 0).
+ 	 */
+ 	public boolean hasSystemFeature(String name, int version) {
+-		return hasSystemFeature(name) && 0 >= version;
++		if (!hasSystemFeature(name))
++			return false;
++		switch (name) {
++			case FEATURE_VULKAN_HARDWARE_LEVEL: // graphics cards of PCs exceed level 1; ETC2 textures: vulkan_etc2.c
++				return 1 >= version;
++			case FEATURE_VULKAN_HARDWARE_VERSION:
++				return Vulkan.VERSION >= version;
++			default:
++				return 0 >= version;
++		}
++	}
++
++	/* asked of the driver only when an app wants to know (Godot does before it uses Vulkan, and crashes without) */
++	private static class Vulkan {
++		static final int VERSION = nativeGetVulkanVersion();
+ 	}
++	/* the newest version of Vulkan a graphics card here has, without the patch number, 0 for none */
++	private static native int nativeGetVulkanVersion();
+ 
+ 	/**
+ 	 * Return the the enabled setting for a package component (activity,
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 0222a8f..13215a4 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -98,8 +98,10 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 			setDescendantFocusability(DESCENDANT_FOCUSABILITY_FLAGS[a.getInt(com.android.internal.R.styleable.ViewGroup_descendantFocusability, 0)]);
+ 		if (a.getBoolean(com.android.internal.R.styleable.ViewGroup_touchscreenBlocksFocus, false))
+ 			setTouchscreenBlocksFocus(true);
+-		setClipChildren(a.getBoolean(com.android.internal.R.styleable.ViewGroup_clipChildren, true));
+-		setClipToPadding(a.getBoolean(com.android.internal.R.styleable.ViewGroup_clipToPadding, true));
++		if (a.hasValue(com.android.internal.R.styleable.ViewGroup_clipChildren))
++			setClipChildren(a.getBoolean(com.android.internal.R.styleable.ViewGroup_clipChildren, true));
++		if (a.hasValue(com.android.internal.R.styleable.ViewGroup_clipToPadding)) // only then: Dashchan's own throws
++			setClipToPadding(a.getBoolean(com.android.internal.R.styleable.ViewGroup_clipToPadding, true));
+ 		/* AOSP ViewGroup.initFromAttributes(): android:layoutAnimation */
+ 		int layoutAnimationId = a.getResourceId(com.android.internal.R.styleable.ViewGroup_layoutAnimation, -1);
+ 		if (layoutAnimationId > 0)

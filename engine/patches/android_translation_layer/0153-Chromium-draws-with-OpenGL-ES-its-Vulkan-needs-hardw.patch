@@ -1,0 +1,29 @@
+From f72b89abbbb5157938ea88434d38aac7503d367c Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 06:42:35 +0000
+Subject: [PATCH] Chromium draws with OpenGL ES, its Vulkan needs hardware
+ buffers
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/libandroid/native_window.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/libandroid/native_window.c b/src/libandroid/native_window.c
+index fd2270c..d23c59f 100644
+--- a/src/libandroid/native_window.c
++++ b/src/libandroid/native_window.c
+@@ -1032,6 +1032,12 @@ VkResult bionic_vkEnumerateInstanceExtensionProperties(const char *pLayerName, u
+ 
+ VkResult bionic_vkCreateInstance(VkInstanceCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator, VkInstance *pInstance)
+ {
++	/* Chromium shares its pictures with Vulkan as hardware buffers (VK_ANDROID_external_memory_android_hardware_buffer),
++	 * which the drivers of PCs can't import, and shows white pages; without Vulkan it draws them with OpenGL ES */
++	const VkApplicationInfo *app_info = pCreateInfo->pApplicationInfo;
++	if (app_info && app_info->pApplicationName && !strcmp(app_info->pApplicationName, "Chromium"))
++		return VK_ERROR_INCOMPATIBLE_DRIVER;
++
+ 	/* the host knows no Android surface; its loader refuses an extension it does not know */
+ 	VkInstanceCreateInfo create_info = *pCreateInfo;
+ 	const char **enabled_exts = g_new(const char *, pCreateInfo->enabledExtensionCount + 3);
