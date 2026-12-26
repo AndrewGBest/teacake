@@ -1018,7 +1018,7 @@ steps = ["moves", "tap 50 55", "wait 1", "moves"]
 name = "Braincup"
 package = "com.inspiredandroid.braincup"
 kind = "game"
-steps = ["see DAILY CHALLENGE", "tap 91 70", "wait 2", "see START"]
+steps = ["see DAILY CHALLENGE", "tap 91 70", "wait 2", "tap 50 94"]
 
 [[app]]
 name = "Helio"
