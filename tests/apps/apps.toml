@@ -1155,3 +1155,15 @@ name = "Re:instead"
 package = "ru.hugeping.reinstead"
 kind = "game"
 steps = ["see The Archive", "type 1", "key Return", "see Select language"]
+
+[[app]]
+name = "Noto"
+package = "com.noto"
+kind = "tool"
+steps = ["see What's new", "tap Okay", "see 0 Folders", "key Escape", "gone 0 Folders", "wait 1", "tap 50 95", "wait 2", "type Buy bread", "see Buy bread"]
+
+[[app]]
+name = "Focus"
+package = "com.focus.launcher"
+kind = "tool"
+steps = ["see Reclaim your time", "tap 50 66", "see Finish setting up"]

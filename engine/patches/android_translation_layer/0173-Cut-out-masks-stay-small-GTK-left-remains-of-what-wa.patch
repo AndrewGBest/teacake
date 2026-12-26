@@ -1,0 +1,113 @@
+From 0af8d2ea66d8dd03095e5ee611d6288b680ab5bb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 14:13:54 +0000
+Subject: [PATCH] Cut-out masks stay small: GTK left remains of what was drawn
+ below larger ones (hints of text fields)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../graphics/android_atl_CairoCanvas.c        |  2 +-
+ .../graphics/android_atl_GskCanvas.c          |  6 ++++-
+ src/api-impl/android/atl/CairoCanvas.java     |  2 +-
+ src/api-impl/android/atl/GskCanvas.java       | 24 +++++++++++++++----
+ 4 files changed, 27 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+index ef1ec16..31d94b1 100644
+--- a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+@@ -885,7 +885,7 @@ JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1clipRect(JNIEnv *env
+ /* An inverse fill type clips to everything outside the path: a large rectangle around the path with the even-odd
+  * rule. For a path that covers parts several times with the winding rule (overlapping contours) that clips out
+  * less than Skia does. */
+-JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1clipPath(JNIEnv *env, jobject this, jlong canvas_ptr, jlong path_ptr, jint fill_rule, jboolean inverse)
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1clipPath(JNIEnv *env, jobject this, jlong canvas_ptr, jlong path_ptr, jint fill_rule, jboolean inverse, jboolean has_area, jfloat left, jfloat top, jfloat right, jfloat bottom)
+ {
+ 	struct canvas *c = _PTR(canvas_ptr);
+ 	cairo_t *cr = c->cr;
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index c66074a..bf109c3 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -754,12 +754,16 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawRenderNode(JNIEnv
+ 	gtk_snapshot_append_node(snapshot, node);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1clipPath(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong path_ptr, jint fill_rule, jboolean inverse)
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1clipPath(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong path_ptr, jint fill_rule, jboolean inverse, jboolean has_area, jfloat left, jfloat top, jfloat right, jfloat bottom)
+ {
+ 	GdkSnapshot *snapshot = GTK_SNAPSHOT(_PTR(snapshot_ptr));
+ 	GskPath *path = _PTR(path_ptr);
+ 	/* an inverse fill type clips to everything outside the path */
+ 	gtk_snapshot_push_mask(snapshot, inverse ? GSK_MASK_MODE_INVERTED_ALPHA : GSK_MASK_MODE_ALPHA);
++	if (has_area)
++		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(left, top, right - left, bottom - top));
+ 	gtk_snapshot_append_fill(snapshot, path, fill_rule, &(GdkRGBA){1, 1, 1, 1});
++	if (has_area)
++		gtk_snapshot_pop(snapshot);
+ 	gtk_snapshot_pop(snapshot);
+ }
+diff --git a/src/api-impl/android/atl/CairoCanvas.java b/src/api-impl/android/atl/CairoCanvas.java
+index b36a846..0d10442 100644
+--- a/src/api-impl/android/atl/CairoCanvas.java
++++ b/src/api-impl/android/atl/CairoCanvas.java
+@@ -101,7 +101,7 @@ public class CairoCanvas extends GskCanvas {
+ 	@Override protected native void native_scale(long canvas, float sx, float sy);
+ 	@Override protected native void native_concat(long canvas, long matrix);
+ 	@Override protected native void native_clipRect(long canvas, float left, float top, float right, float bottom);
+-	@Override protected native void native_clipPath(long canvas, long path, int fill_rule, boolean inverse);
++	@Override protected native void native_clipPath(long canvas, long path, int fill_rule, boolean inverse, boolean has_area, float left, float top, float right, float bottom);
+ 	@Override protected native void native_pop(long canvas, int pop_count);
+ 	@Override protected native void native_pushOpacity(long canvas, float opacity);
+ 	@Override protected native boolean native_pushColorFilter(long canvas, long paint);
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index e1308e2..ae13ef4 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -375,17 +375,33 @@ public class GskCanvas extends DisplayListCanvas {
+ 		return narrowClip(new RectF(left, top, right, bottom));
+ 	}
+ 
++	private static final float MAX_MASK_EXTENT = 16000;
++
+ 	@Override
+ 	public boolean clipPath(Path path) {
+-		native_clipPath(snapshot, path.getGskPath(), path.getFillType().fill_rule, path.isInverseFillType());
++		RectF bounds = new RectF();
++		path.computeBounds(bounds, true);
++		/* GTK redraws too little below a mask of more than 32767 pixels: what was drawn before stays (GTK 4.24). Such a
++		 * path, as clipOutRect() makes it, is cut to the area that can be seen */
++		RectF area = null;
++		if (Math.max(Math.max(-bounds.left, bounds.right), Math.max(-bounds.top, bounds.bottom)) > MAX_MASK_EXTENT) {
++			updateLocal();
++			area = new RectF(local_clip);
++			if (!clipped)
++				area.inset(-4096, -4096);
++			if (!area.intersect(-MAX_MASK_EXTENT, -MAX_MASK_EXTENT, MAX_MASK_EXTENT, MAX_MASK_EXTENT) && !local_clip.isEmpty())
++				area.set(local_clip); // scrolled far away
++		}
++		if (area != null)
++			native_clipPath(snapshot, path.getGskPath(), path.getFillType().fill_rule, path.isInverseFillType(), true, area.left, area.top, area.right, area.bottom);
++		else
++			native_clipPath(snapshot, path.getGskPath(), path.getFillType().fill_rule, path.isInverseFillType(), false, 0, 0, 0, 0);
+ 		int save_count = getSaveCount();
+ 		if (push_history == null)
+ 			push_history = new int[save_count + 1];
+ 		else if (push_history.length <= save_count)
+ 			push_history = Arrays.copyOf(push_history, save_count + 1);
+ 		push_history[save_count]++;
+-		RectF bounds = new RectF();
+-		path.computeBounds(bounds, true);
+ 		return path.isInverseFillType() || narrowClip(bounds);
+ 	}
+ 
+@@ -987,7 +1003,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 	protected native void native_scale(long snapshot, float sx, float sy);
+ 	protected native void native_concat(long snapshot, long matrix);
+ 	protected native void native_clipRect(long snapshot, float left, float top, float right, float bottom);
+-	protected native void native_clipPath(long snapshot, long path, int fill_rule, boolean inverse);
++	protected native void native_clipPath(long snapshot, long path, int fill_rule, boolean inverse, boolean has_area, float left, float top, float right, float bottom);
+ 	protected native void native_pop(long snapshot, int pop_count);
+ 
+ 	protected native void native_pushOpacity(long snapshot, float opacity);

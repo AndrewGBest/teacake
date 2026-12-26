@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 186 of 186 on x86 and 183 of 183 on ARM.
+Working now: 187 of 187 on x86 and 184 of 184 on ARM.
 
 ## Tools
 
@@ -37,6 +37,7 @@ Working now: 186 of 186 on x86 and 183 of 183 on ARM.
 | engender | 1.5.1 | works | works |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |
+| Focus |  | not tested | not tested |
 | Fossify Calculator | 1.4.0 | works | works |
 | Fossify Calendar | 1.12.2 | works | works |
 | Fossify Clock | 1.6.0 | works | works |
@@ -73,6 +74,7 @@ Working now: 186 of 186 on x86 and 183 of 183 on ARM.
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Nomad | 0.8.16 | works | works |
+| Noto |  | not tested | not tested |
 | Obtainium | 1.7.4 | works | works |
 | OpenCalc | 3.2.0 | works | works |
 | Openreads | 2.13.0 | works | works |
@@ -234,7 +236,7 @@ Working now: 186 of 186 on x86 and 183 of 183 on ARM.
 | PPSSPP | v2.0 | works | works |
 | Puzzles | 2025-09-12-1919-23762278-fdroid | works | works |
 | PySolFC | 3.7.0 | works | works |
-| Re:instead |  | not tested | not tested |
+| Re:instead | 0.10 | works | works |
 | RetroArch | 1.22.2 | works | works |
 | Shattered Pixel Dungeon | 4.0.4 | works | works |
 | Space Trader Classic | 0.9.5 | works | works |

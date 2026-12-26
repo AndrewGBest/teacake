@@ -1,0 +1,90 @@
+From 0c9c90f52b78ba76f9b487e1e8677fd05230cbc5 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 13:56:44 +0000
+Subject: [PATCH] A page restarts with the intent it was started with (Noto); a
+ home screen app shows its home screen after its setup (Focus)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/Activity.java     | 33 +++++++++++++++++++++-
+ src/api-impl/android/atl/ATLLoadedApp.java |  1 +
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 8fa12ea..5902c01 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -85,6 +85,8 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	Window window;
+ 	int requested_orientation = -1 /*ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED*/; // dummy
+ 	public Intent intent;
++	/** @hide the intent it was started with (AOSP ActivityClientRecord.intent), setIntent() leaves it alone */
++	public Intent atl_record_intent;
+ 	public ComponentName component;
+ 	private Activity resultActivity; // the activity that started this one with startActivityForResult()
+ 	private android.atl.ATLProcess.RemoteCaller remoteCaller; // the starter in another process (android:process)
+@@ -1038,6 +1040,10 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 			@Override
+ 			public void run() {
+ 				if (window != null && window.native_window != 0) {
++					if (startHomeAfter()) {
++						new Handler(Looper.getMainLooper()).post(this);
++						return;
++					}
+ 					nativeFinish(getWindow().native_window);
+ 					window.native_window = 0;
+ 				}
+@@ -1045,6 +1051,31 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		});
+ 	}
+ 
++	private static boolean homeStarted;
++
++	/* The last page of a phone leads to its home screen. For an app that is one, whose icon opens another page (its
++	 * settings), that is the app's own home screen, once: what is closed there closes the window. */
++	private boolean startHomeAfter() {
++		if (homeStarted || nativeActivityCount() != 1 || android.atl.ATLProcess.isSecondary())
++			return false;
++		homeStarted = true;
++		for (PackageParser.Activity activity : ATLLoadedApp.getPrimaryApplication().pkg.activities) {
++			if (!activity.info.enabled)
++				continue;
++			for (PackageParser.IntentInfo filter : activity.intents) {
++				if (!filter.hasAction(Intent.ACTION_MAIN) || !filter.hasCategory(Intent.CATEGORY_HOME))
++					continue;
++				String target = activity.info.targetActivity != null ? activity.info.targetActivity : activity.className;
++				if (target.equals(getClass().getName()))
++					return false;
++				startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
++				                  .setComponent(new ComponentName(getPackageName(), activity.className)));
++				return true;
++			}
++		}
++		return false;
++	}
++
+ 	/* Activity.NonConfigurationInstances: what the previous instance retained when it was recreated.
+ 	 * ATL has no loaders and no fragment manager state to retain, and no voice interactor */
+ 	static final class NonConfigurationInstances {
+@@ -1104,7 +1135,7 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 	@Export
+ 	private Activity createRelaunched(Object lastNonConfigurationInstances) {
+ 		try {
+-			Activity activity = internalCreateActivity(this.getClass().getName(), getWindow().native_window, intent);
++			Activity activity = internalCreateActivity(component.getClassName(), getWindow().native_window, atl_record_intent);
+ 			activity.resultRequestCode = resultRequestCode;
+ 			activity.resultActivity = resultActivity;
+ 			activity.mLastNonConfigurationInstances = (NonConfigurationInstances)lastNonConfigurationInstances;
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index 622f0eb..252b13a 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -567,6 +567,7 @@ public final class ATLLoadedApp {
+ 		activity.component = new ComponentName(pkg.packageName, className);
+ 		intent.setComponent(activity.component);
+ 		activity.intent = intent;
++		activity.atl_record_intent = intent;
+ 		Resources r = this.createDefaultResources();
+ 		// Like ActivityThread.performLaunchActivity(): the base context only carries the default
+ 		// theme, the activity theme is applied after attachBaseContext(). An activity may replace
