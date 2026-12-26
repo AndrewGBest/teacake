@@ -1,0 +1,42 @@
+From 7397cc6f622dcba3537ff23e890ba68335542cb5 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 10:16:35 +0000
+Subject: [PATCH] A state list of colors as a drawable, as Android loads files
+ of res/color (Puzzles)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/content/res/Resources.java | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/content/res/Resources.java b/src/api-impl/android/content/res/Resources.java
+index e06f01b..3c86694 100644
+--- a/src/api-impl/android/content/res/Resources.java
++++ b/src/api-impl/android/content/res/Resources.java
+@@ -22,6 +22,7 @@ import android.content.Context;
+ import android.content.pm.ActivityInfo;
+ import android.graphics.drawable.ColorDrawable;
+ import android.graphics.Movie;
++import android.graphics.drawable.ColorStateListDrawable;
+ import android.graphics.drawable.Drawable;
+ import android.graphics.drawable.Drawable.ConstantState;
+ import android.icu.text.PluralRules;
+@@ -2519,7 +2520,16 @@ public class Resources {
+ 					try {
+ 						XmlResourceParser rp = loadXmlResourceParser(
+ 						    file, id, value.assetCookie, "drawable");
+-						dr = Drawable.createFromXml(this, rp, theme);
++						try {
++							// the colors of a state list may be used as a drawable (sgtpuzzles)
++							if (file.startsWith("res/color/"))
++								dr = new ColorStateListDrawable(ColorStateList.createFromXml(this, rp, theme));
++						} catch (Exception e) {
++							rp.close();
++							rp = loadXmlResourceParser(file, id, value.assetCookie, "drawable");
++						}
++						if (dr == null)
++							dr = Drawable.createFromXml(this, rp, theme);
+ 						rp.close();
+ 					} catch (Exception e) {
+ 						Trace.traceEnd(Trace.TRACE_TAG_RESOURCES);

@@ -1,0 +1,1067 @@
+From 165d3655457fe489d31846b35e6af276647f0a21 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 10:33:15 +0000
+Subject: [PATCH] RuntimeShader: AGSL programs run with OpenGL, as a paint and
+ as a RenderEffect; color filter, shader and blend mode effects (Bouncy)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |   1 +
+ .../graphics/android_graphics_RuntimeShader.c | 363 ++++++++++++++++++
+ .../graphics/android_view_RenderNode.c        |  40 ++
+ src/api-impl/android/atl/AgslProgram.java     | 160 ++++++++
+ src/api-impl/android/atl/GskCanvas.java       |  41 +-
+ .../android/graphics/RenderEffect.java        |  97 ++++-
+ src/api-impl/android/graphics/RenderNode.java |  15 +-
+ .../android/graphics/RuntimeShader.java       | 112 +++++-
+ src/api-impl/meson.build                      |   1 +
+ 9 files changed, 797 insertions(+), 33 deletions(-)
+ create mode 100644 src/api-impl-jni/graphics/android_graphics_RuntimeShader.c
+ create mode 100644 src/api-impl/android/atl/AgslProgram.java
+
+diff --git a/meson.build b/meson.build
+index 401919f..e85528e 100644
+--- a/meson.build
++++ b/meson.build
+@@ -300,6 +300,7 @@ libtranslationlayer_so = shared_library('translation_layer_main', [
+                                                                   	'src/api-impl-jni/graphics/android_graphics_PathMeasure.c',
+                                                                   	'src/api-impl-jni/graphics/android_graphics_Typeface.c',
+                                                                   	'src/api-impl-jni/graphics/android_graphics_Region.c',
++                                                                  	'src/api-impl-jni/graphics/android_graphics_RuntimeShader.c',
+                                                                   	'src/api-impl-jni/graphics/android_view_RenderNode.c',
+                                                                   	'src/api-impl-jni/graphics/android_graphics_drawable_Drawable.c',
+                                                                   	'src/api-impl-jni/graphics/android_graphics_drawable_DrawableContainer.c',
+diff --git a/src/api-impl-jni/graphics/android_graphics_RuntimeShader.c b/src/api-impl-jni/graphics/android_graphics_RuntimeShader.c
+new file mode 100644
+index 0000000..6fc5be0
+--- /dev/null
++++ b/src/api-impl-jni/graphics/android_graphics_RuntimeShader.c
+@@ -0,0 +1,363 @@
++#include <cairo.h>
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#define GL_GLES_PROTOTYPES 0
++#include <GLES3/gl31.h>
++#include <gtk/gtk.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "../defines.h"
++#include "../util.h"
++
++#include "../generated_headers/android_graphics_RuntimeShader.h"
++
++/* RuntimeShader: the program (AgslProgram.java makes it GLSL) runs on the graphics card, or in Mesa's software OpenGL,
++ * in a context and a thread of its own, since shaders are drawn in any thread, also in those where the app or GTK has
++ * a context. The picture comes back as a GdkTexture in main memory, so that every renderer can draw it. */
++
++#define GL_FUNCTIONS(F) \
++	F(ACTIVETEXTURE, ActiveTexture) F(ATTACHSHADER, AttachShader) F(BINDFRAMEBUFFER, BindFramebuffer) F(BINDTEXTURE, BindTexture) \
++	F(BINDVERTEXARRAY, BindVertexArray) F(COMPILESHADER, CompileShader) F(CREATEPROGRAM, CreateProgram) F(CREATESHADER, CreateShader) \
++	F(DELETESHADER, DeleteShader) F(DRAWARRAYS, DrawArrays) F(FRAMEBUFFERTEXTURE2D, FramebufferTexture2D) F(GENFRAMEBUFFERS, GenFramebuffers) \
++	F(GENTEXTURES, GenTextures) F(GENVERTEXARRAYS, GenVertexArrays) F(GETACTIVEUNIFORM, GetActiveUniform) F(GETINTEGERV, GetIntegerv) \
++	F(GETPROGRAMINFOLOG, GetProgramInfoLog) F(GETPROGRAMIV, GetProgramiv) F(GETSHADERINFOLOG, GetShaderInfoLog) F(GETSHADERIV, GetShaderiv) \
++	F(GETUNIFORMLOCATION, GetUniformLocation) F(LINKPROGRAM, LinkProgram) F(PIXELSTOREI, PixelStorei) F(READPIXELS, ReadPixels) F(SHADERSOURCE, ShaderSource) \
++	F(TEXIMAGE2D, TexImage2D) F(TEXPARAMETERI, TexParameteri) F(UNIFORM1FV, Uniform1fv) F(UNIFORM1I, Uniform1i) F(UNIFORM1IV, Uniform1iv) \
++	F(UNIFORM2F, Uniform2f) F(UNIFORM2FV, Uniform2fv) F(UNIFORM2IV, Uniform2iv) F(UNIFORM3FV, Uniform3fv) F(UNIFORM3IV, Uniform3iv) \
++	F(UNIFORM4F, Uniform4f) F(UNIFORM4FV, Uniform4fv) F(UNIFORM4IV, Uniform4iv) F(UNIFORMMATRIX2FV, UniformMatrix2fv) F(UNIFORMMATRIX3FV, UniformMatrix3fv) \
++	F(UNIFORMMATRIX4FV, UniformMatrix4fv) F(USEPROGRAM, UseProgram) F(VIEWPORT, Viewport)
++
++#define DECLARE(type, name) static PFNGL##type##PROC gl##name;
++GL_FUNCTIONS(DECLARE)
++
++#define MAX_INPUTS 8
++
++struct uniform {
++	char *name;
++	float *values; // or integers
++	int count;
++	gboolean integers;
++};
++
++struct input {
++	char *name;
++	cairo_surface_t *surface;
++	float matrix[9]; // by columns
++	int tile[2];
++	gboolean linear;
++};
++
++struct job {
++	const char *source;
++	int width, height;
++	float origin[2], scale[2];
++	struct uniform *uniforms;
++	int uniform_count;
++	struct input *inputs;
++	int input_count;
++	guchar *pixels; // the result
++	gboolean done;
++};
++
++static GMutex mutex;
++static GCond cond;
++static struct job *current;
++static GThread *thread;
++static gboolean failed; // no OpenGL here
++
++static const char *const es_header =
++	"#version 310 es\n#extension GL_EXT_shader_implicit_conversions : enable\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n";
++static const char *const gl_header = "#version 330\n#extension GL_ARB_shading_language_420pack : enable\n";
++static const char *const vertex_source =
++	"void main() { gl_Position = vec4(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1., 0., 1.); }\n";
++
++#define EACH_TYPE(definition) \
++	"\n#define T float\n" definition "\n#undef T\n#define T vec2\n" definition "\n#undef T\n#define T vec3\n" definition "\n#undef T\n#define T vec4\n" definition "\n#undef T\n"
++
++/* the functions that AGSL has and GLSL has not. The pixels are cairo's, B G R A in memory */
++static const char *const prelude =
++	"uniform vec2 atl_origin;\nuniform vec2 atl_scale;\nout vec4 atl_color;\n"
++	EACH_TYPE("T atl_saturate(T x) { return clamp(x, 0., 1.); }")
++	"vec4 atl_unpremul(vec4 c) { return vec4(c.rgb / max(c.a, 0.0001), c.a); }\n"
++	"vec3 atl_toLinearSrgb(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }\n"
++	"vec3 atl_fromLinearSrgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(max(c, 0.), vec3(1. / 2.4)) - 0.055, step(0.0031308, c)); }\n"
++	"vec4 atl_eval(sampler2D s, mat3 m, vec4 size, vec2 p) {\n"
++	"	vec2 q = (m * vec3(p, 1.)).xy;\n"
++	"	if (any(bvec2(size.z > 0. && (q.x < 0. || q.x >= size.x), size.w > 0. && (q.y < 0. || q.y >= size.y)))) return vec4(0.);\n"
++	"	return textureLod(s, q / size.xy, 0.).bgra;\n"
++	"}\n#line 1\n";
++static const char *const postlude =
++	"\nvoid main() { atl_color = clamp(atl_main(atl_origin + gl_FragCoord.xy / atl_scale), 0., 1.).bgra; }\n";
++
++static gboolean es;
++
++static GLuint compile(GLenum type, const char *const *parts, int count)
++{
++	GLuint shader = glCreateShader(type);
++	glShaderSource(shader, count, parts, NULL);
++	glCompileShader(shader);
++	GLint ok = 0;
++	glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
++	if (!ok) {
++		char log[2048] = "";
++		glGetShaderInfoLog(shader, sizeof(log), NULL, log);
++		fprintf(stderr, "RuntimeShader: %s\n", log);
++	}
++	return shader;
++}
++
++/* 0 for a program that does not compile */
++static GLuint program_for(const char *source)
++{
++	static GHashTable *programs;
++	gpointer known;
++	if (!programs)
++		programs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
++	if (g_hash_table_lookup_extended(programs, source, NULL, &known))
++		return GPOINTER_TO_UINT(known);
++	const char *header = es ? es_header : gl_header;
++	GLuint vertex = compile(GL_VERTEX_SHADER, (const char *const[]){header, vertex_source}, 2);
++	GLuint fragment = compile(GL_FRAGMENT_SHADER, (const char *const[]){header, prelude, source, postlude}, 4);
++	GLuint program = glCreateProgram();
++	glAttachShader(program, vertex);
++	glAttachShader(program, fragment);
++	glLinkProgram(program);
++	glDeleteShader(vertex);
++	glDeleteShader(fragment);
++	GLint ok = 0;
++	glGetProgramiv(program, GL_LINK_STATUS, &ok);
++	if (!ok)
++		program = 0;
++	g_hash_table_insert(programs, g_strdup(source), GUINT_TO_POINTER(program));
++	return program;
++}
++
++static gboolean start(void)
++{
++	EGLDisplay display = EGL_NO_DISPLAY;
++	if (atl_display_info.is_wayland)
++		display = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR, atl_display_info.wl_display, NULL);
++	else if (atl_display_info.is_x11)
++		display = eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR, atl_display_info.x11_display, NULL);
++	if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL))
++		return FALSE;
++	EGLContext context = EGL_NO_CONTEXT;
++	if (eglBindAPI(EGL_OPENGL_API))
++		context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, (const EGLint[]){EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 3, EGL_NONE});
++	if (context == EGL_NO_CONTEXT && eglBindAPI(EGL_OPENGL_ES_API)) {
++		es = TRUE;
++		context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, (const EGLint[]){EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE});
++	}
++	if (context == EGL_NO_CONTEXT || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context))
++		return FALSE;
++#define LOAD(type, name) if (!(gl##name = (PFNGL##type##PROC)eglGetProcAddress("gl" #name))) return FALSE;
++	GL_FUNCTIONS(LOAD)
++	GLuint object;
++	glGenVertexArrays(1, &object);
++	glBindVertexArray(object);
++	glGenFramebuffers(1, &object);
++	glBindFramebuffer(GL_FRAMEBUFFER, object);
++	return TRUE;
++}
++
++static void set_uniform(GLuint program, const struct uniform *uniform)
++{
++	GLint location = glGetUniformLocation(program, uniform->name);
++	GLint count = 0;
++	if (location < 0) // not used by the program
++		return;
++	glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count);
++	for (int i = 0; i < count; i++) {
++		char name[256];
++		GLint size;
++		GLenum type;
++		glGetActiveUniform(program, i, sizeof(name), NULL, &size, &type, name);
++		if (glGetUniformLocation(program, name) != location)
++			continue;
++		const float *f = uniform->values;
++		const GLint *n = (const GLint *)uniform->values;
++#define SET(gl_type, integer, components, call) \
++		case gl_type: \
++			size = MIN(size, uniform->count / (components)); \
++			if (uniform->integers == integer && size > 0) \
++				call; \
++			break;
++		switch (type) {
++			SET(GL_FLOAT, FALSE, 1, glUniform1fv(location, size, f))
++			SET(GL_FLOAT_VEC2, FALSE, 2, glUniform2fv(location, size, f))
++			SET(GL_FLOAT_VEC3, FALSE, 3, glUniform3fv(location, size, f))
++			SET(GL_FLOAT_VEC4, FALSE, 4, glUniform4fv(location, size, f))
++			SET(GL_FLOAT_MAT2, FALSE, 4, glUniformMatrix2fv(location, size, GL_FALSE, f))
++			SET(GL_FLOAT_MAT3, FALSE, 9, glUniformMatrix3fv(location, size, GL_FALSE, f))
++			SET(GL_FLOAT_MAT4, FALSE, 16, glUniformMatrix4fv(location, size, GL_FALSE, f))
++			SET(GL_INT, TRUE, 1, glUniform1iv(location, size, n))
++			SET(GL_INT_VEC2, TRUE, 2, glUniform2iv(location, size, n))
++			SET(GL_INT_VEC3, TRUE, 3, glUniform3iv(location, size, n))
++			SET(GL_INT_VEC4, TRUE, 4, glUniform4iv(location, size, n))
++		}
++		return;
++	}
++}
++
++static void set_input(GLuint program, int unit, const struct input *input)
++{
++	static const GLint wrap[] = {GL_CLAMP_TO_EDGE, GL_REPEAT, GL_MIRRORED_REPEAT, GL_CLAMP_TO_EDGE}; // GskCanvas.tileModeInt()
++	static GLuint textures[MAX_INPUTS];
++	g_autofree char *matrix = g_strconcat(input->name, "_atl_m", NULL);
++	g_autofree char *size = g_strconcat(input->name, "_atl_s", NULL);
++	cairo_surface_t *surface = input->surface ? cairo_surface_reference(input->surface) : cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
++	int width = cairo_image_surface_get_width(surface), height = cairo_image_surface_get_height(surface);
++	if (cairo_image_surface_get_format(surface) != CAIRO_FORMAT_ARGB32) {
++		cairo_surface_t *converted = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
++		cairo_t *cr = cairo_create(converted);
++		cairo_set_source_surface(cr, surface, 0, 0);
++		cairo_paint(cr);
++		cairo_destroy(cr);
++		cairo_surface_destroy(surface);
++		surface = converted;
++	}
++	cairo_surface_flush(surface);
++	if (!textures[unit])
++		glGenTextures(1, &textures[unit]);
++	glActiveTexture(GL_TEXTURE0 + unit);
++	glBindTexture(GL_TEXTURE_2D, textures[unit]);
++	glPixelStorei(GL_UNPACK_ROW_LENGTH, cairo_image_surface_get_stride(surface) / 4);
++	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, cairo_image_surface_get_data(surface));
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, input->linear ? GL_LINEAR : GL_NEAREST);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, input->linear ? GL_LINEAR : GL_NEAREST);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap[input->tile[0]]);
++	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap[input->tile[1]]);
++	cairo_surface_destroy(surface);
++	glUniform1i(glGetUniformLocation(program, input->name), unit);
++	glUniformMatrix3fv(glGetUniformLocation(program, matrix), 1, GL_FALSE, input->matrix);
++	glUniform4f(glGetUniformLocation(program, size), width, height, input->tile[0] == 3, input->tile[1] == 3);
++}
++
++static void run(struct job *job)
++{
++	static GLuint target;
++	static int target_width, target_height;
++	GLuint program = program_for(job->source);
++	if (!program)
++		return;
++	if (!target)
++		glGenTextures(1, &target);
++	glActiveTexture(GL_TEXTURE0 + MAX_INPUTS);
++	glBindTexture(GL_TEXTURE_2D, target);
++	if (job->width > target_width || job->height > target_height) {
++		target_width = MAX(target_width, job->width);
++		target_height = MAX(target_height, job->height);
++		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, target_width, target_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
++	}
++	glUseProgram(program);
++	glUniform2f(glGetUniformLocation(program, "atl_origin"), job->origin[0], job->origin[1]);
++	glUniform2f(glGetUniformLocation(program, "atl_scale"), job->scale[0], job->scale[1]);
++	for (int i = 0; i < job->uniform_count; i++)
++		set_uniform(program, &job->uniforms[i]);
++	for (int i = 0; i < job->input_count; i++)
++		set_input(program, i, &job->inputs[i]);
++	glViewport(0, 0, job->width, job->height);
++	glDrawArrays(GL_TRIANGLES, 0, 3);
++	job->pixels = g_try_malloc((gsize)job->width * job->height * 4);
++	if (job->pixels)
++		glReadPixels(0, 0, job->width, job->height, GL_RGBA, GL_UNSIGNED_BYTE, job->pixels);
++}
++
++static gpointer work(gpointer data)
++{
++	gboolean works = start();
++	if (!works)
++		fprintf(stderr, "RuntimeShader: no OpenGL 3.3 or OpenGL ES 3.1, the shaders are left out\n");
++	g_mutex_lock(&mutex);
++	failed = !works;
++	while (works) {
++		while (!current || current->done)
++			g_cond_wait(&cond, &mutex);
++		struct job *job = current;
++		g_mutex_unlock(&mutex);
++		run(job);
++		g_mutex_lock(&mutex);
++		job->done = TRUE;
++		g_cond_broadcast(&cond);
++	}
++	g_cond_broadcast(&cond);
++	g_mutex_unlock(&mutex);
++	return NULL;
++}
++
++/* the picture of the shader for width x height pixels from the origin on, 0 if it cannot be drawn */
++JNIEXPORT jlong JNICALL Java_android_graphics_RuntimeShader_native_1render(JNIEnv *env, jclass class, jstring source, jint width, jint height,
++                                                                         jfloat x, jfloat y, jfloat scale_x, jfloat scale_y, jobjectArray names, jobjectArray values,
++                                                                         jobjectArray input_names, jlongArray surfaces, jfloatArray matrices, jintArray tiles)
++{
++	struct uniform uniforms[(*env)->GetArrayLength(env, names) + 1];
++	struct input inputs[MAX_INPUTS] = {0};
++	struct job job = {.width = width, .height = height, .origin = {x, y}, .scale = {scale_x, scale_y}, .uniforms = uniforms, .inputs = inputs,
++	                  .uniform_count = (*env)->GetArrayLength(env, names), .input_count = MIN((*env)->GetArrayLength(env, input_names), MAX_INPUTS)};
++	jclass float_array = (*env)->FindClass(env, "[F");
++	for (int i = 0; i < job.uniform_count; i++) {
++		jstring name = (*env)->GetObjectArrayElement(env, names, i);
++		jarray value = (*env)->GetObjectArrayElement(env, values, i);
++		const char *utf = (*env)->GetStringUTFChars(env, name, NULL);
++		uniforms[i].name = g_strdup(utf);
++		(*env)->ReleaseStringUTFChars(env, name, utf);
++		uniforms[i].count = (*env)->GetArrayLength(env, value);
++		uniforms[i].values = g_new(float, uniforms[i].count);
++		uniforms[i].integers = !(*env)->IsInstanceOf(env, value, float_array);
++		if (uniforms[i].integers)
++			(*env)->GetIntArrayRegion(env, value, 0, uniforms[i].count, (jint *)uniforms[i].values);
++		else
++			(*env)->GetFloatArrayRegion(env, value, 0, uniforms[i].count, uniforms[i].values);
++		(*env)->DeleteLocalRef(env, name);
++		(*env)->DeleteLocalRef(env, value);
++	}
++	for (int i = 0; i < job.input_count; i++) {
++		jstring name = (*env)->GetObjectArrayElement(env, input_names, i);
++		const char *utf = (*env)->GetStringUTFChars(env, name, NULL);
++		jlong surface;
++		jint tile[3];
++		inputs[i].name = g_strdup(utf);
++		(*env)->ReleaseStringUTFChars(env, name, utf);
++		(*env)->DeleteLocalRef(env, name);
++		(*env)->GetLongArrayRegion(env, surfaces, i, 1, &surface);
++		(*env)->GetFloatArrayRegion(env, matrices, 9 * i, 9, inputs[i].matrix);
++		(*env)->GetIntArrayRegion(env, tiles, 3 * i, 3, tile);
++		inputs[i].surface = _PTR(surface);
++		inputs[i].tile[0] = tile[0];
++		inputs[i].tile[1] = tile[1];
++		inputs[i].linear = tile[2];
++	}
++	const char *utf = (*env)->GetStringUTFChars(env, source, NULL);
++	job.source = utf;
++
++	g_mutex_lock(&mutex);
++	if (!thread)
++		thread = g_thread_new("RuntimeShader", work, NULL);
++	while (current && !failed) // another thread's
++		g_cond_wait(&cond, &mutex);
++	if (!failed) {
++		current = &job;
++		g_cond_broadcast(&cond);
++		while (!job.done && !failed)
++			g_cond_wait(&cond, &mutex);
++		current = NULL;
++		g_cond_broadcast(&cond);
++	}
++	g_mutex_unlock(&mutex);
++
++	(*env)->ReleaseStringUTFChars(env, source, utf);
++	for (int i = 0; i < job.uniform_count; i++) {
++		g_free(uniforms[i].name);
++		g_free(uniforms[i].values);
++	}
++	for (int i = 0; i < job.input_count; i++)
++		g_free(inputs[i].name);
++	if (!job.pixels)
++		return 0;
++	g_autoptr(GBytes) bytes = g_bytes_new_take(job.pixels, (gsize)width * height * 4);
++	return _INTPTR(gdk_memory_texture_new(width, height, GDK_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, (gsize)width * 4));
++}
+diff --git a/src/api-impl-jni/graphics/android_view_RenderNode.c b/src/api-impl-jni/graphics/android_view_RenderNode.c
+index 7f2c9f1..e3bc2c8 100644
+--- a/src/api-impl-jni/graphics/android_view_RenderNode.c
++++ b/src/api-impl-jni/graphics/android_view_RenderNode.c
+@@ -5,6 +5,7 @@
+ #include "../util.h"
+ #include "../widgets/WrapperWidget.h"
+ 
++#include "../generated_headers/android_graphics_RenderNode.h"
+ #include "../generated_headers/android_view_RenderNode.h"
+ 
+ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeCreateSnapshot(JNIEnv *env, jobject this)
+@@ -274,3 +275,42 @@ JNIEXPORT jlong JNICALL Java_android_view_RenderNode_nativeCreateEmpyNode(JNIEnv
+ {
+ 	return _INTPTR(gsk_container_node_new(NULL, 0));
+ }
++
++/* android.graphics.RenderEffect draws the effects that GSK has no node for with a canvas */
++
++JNIEXPORT void JNICALL Java_android_graphics_RenderNode_unref(JNIEnv *env, jclass this_class, jlong node_ptr)
++{
++	gsk_render_node_unref(_PTR(node_ptr));
++}
++
++JNIEXPORT jlong JNICALL Java_android_graphics_RenderNode_createSnapshot(JNIEnv *env, jclass this_class)
++{
++	return Java_android_view_RenderNode_nativeCreateSnapshot(env, NULL);
++}
++
++JNIEXPORT jlong JNICALL Java_android_graphics_RenderNode_endSnapshot(JNIEnv *env, jclass this_class, jlong snapshot_ptr)
++{
++	return Java_android_view_RenderNode_nativeCreateNode(env, NULL, snapshot_ptr);
++}
++
++/* by the renderer of a window, else by cairo */
++JNIEXPORT jlong JNICALL Java_android_graphics_RenderNode_renderNode(JNIEnv *env, jclass this_class, jlong node_ptr, jint width, jint height)
++{
++	GListModel *windows = gtk_window_get_toplevels();
++	GskRenderer *renderer = NULL;
++	for (guint i = 0; !renderer && i < g_list_model_get_n_items(windows); i++) {
++		g_autoptr(GtkWindow) window = g_list_model_get_item(windows, i);
++		if (gtk_widget_get_realized(GTK_WIDGET(window)))
++			renderer = gtk_native_get_renderer(GTK_NATIVE(window));
++	}
++	if (renderer)
++		return _INTPTR(gsk_renderer_render_texture(renderer, _PTR(node_ptr), &GRAPHENE_RECT_INIT(0, 0, width, height)));
++	cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
++	cairo_t *cr = cairo_create(surface);
++	gsk_render_node_draw(_PTR(node_ptr), cr);
++	cairo_destroy(cr);
++	cairo_surface_flush(surface);
++	int stride = cairo_image_surface_get_stride(surface);
++	g_autoptr(GBytes) bytes = g_bytes_new_with_free_func(cairo_image_surface_get_data(surface), (gsize)stride * height, (GDestroyNotify)cairo_surface_destroy, surface);
++	return _INTPTR(gdk_memory_texture_new(width, height, GDK_MEMORY_DEFAULT, bytes, stride));
++}
+diff --git a/src/api-impl/android/atl/AgslProgram.java b/src/api-impl/android/atl/AgslProgram.java
+new file mode 100644
+index 0000000..fde6a5c
+--- /dev/null
++++ b/src/api-impl/android/atl/AgslProgram.java
+@@ -0,0 +1,160 @@
++package android.atl;
++
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * The source of an android.graphics.RuntimeShader (AGSL, Skia's shading language) as GLSL, which
++ * RuntimeShader.c compiles and runs. The two languages differ in the names of the types, in the input shaders with
++ * their eval(), and in words that only GLSL reserves.
++ */
++public class AgslProgram {
++
++	/* the uniforms of an input shader NAME, besides its sampler NAME */
++	public static final String MATRIX = "_atl_m"; // from the shader's coordinates to the pixels of the input
++	public static final String SIZE = "_atl_s";   // width, height, 1 where nothing is drawn outside (TileMode.DECAL) in x, y
++
++	private static final Pattern TOKEN = Pattern.compile("//[^\\n]*|/\\*.*?\\*/|[A-Za-z_]\\w*|\\.?\\d[\\w.]*(?:(?<=[eE])[+-]\\d+)?|\\s+|.", Pattern.DOTALL);
++
++	private static final HashMap<String, String> TYPES = new HashMap<>();
++	static {
++		for (String[] type : new String[][] {{"float", "float", "vec", "mat"}, {"half", "float", "vec", "mat"}, {"int", "int", "ivec", null},
++		                                     {"short", "int", "ivec", null}, {"uint", "uint", "uvec", null}, {"ushort", "uint", "uvec", null}, {"bool", "bool", "bvec", null}}) {
++			TYPES.put(type[0], type[1]);
++			for (int i = 2; i <= 4; i++) {
++				TYPES.put(type[0] + i, type[2] + i);
++				if (type[3] != null)
++					for (int j = 2; j <= 4; j++)
++						TYPES.put(type[0] + i + "x" + j, type[3] + i + "x" + j);
++			}
++		}
++	}
++
++	/* words of GLSL that are plain names in AGSL */
++	private static final HashSet<String> RESERVED = new HashSet<>(Arrays.asList(
++	    "input", "output", "sample", "texture", "filter", "common", "partition", "active", "buffer", "shared", "patch", "resource",
++	    "coherent", "volatile", "restrict", "readonly", "writeonly", "subroutine", "centroid", "flat", "smooth", "precise", "varying",
++	    "attribute", "superp", "fixed", "packed", "cast", "namespace", "using", "sizeof", "template", "this", "noperspective", "union",
++	    "enum", "typedef", "class", "external", "interface", "long", "double", "unsigned", "goto", "inline", "noinline", "public",
++	    "static", "extern", "asm", "hvec2", "hvec3", "hvec4", "fvec2", "fvec3", "fvec4", "dvec2", "dvec3", "dvec4", "row_major", "main"));
++
++	/* functions of AGSL that GLSL has not; RuntimeShader.c defines them, unless the shader has one of that name */
++	private static final String[] FUNCTIONS = {"saturate", "unpremul", "toLinearSrgb", "fromLinearSrgb"};
++
++	private static final HashMap<String, AgslProgram> programs = new HashMap<>();
++
++	public final String glsl;
++	/* the input shaders */
++	public final String[] inputs;
++
++	public static synchronized AgslProgram of(String agsl) {
++		AgslProgram program = programs.get(agsl);
++		if (program == null)
++			programs.put(agsl, program = new AgslProgram(agsl));
++		return program;
++	}
++
++	/* the name of a uniform in the GLSL source */
++	public static String rename(String name) {
++		return RESERVED.contains(name) ? "atl_" + name : name;
++	}
++
++	private AgslProgram(String agsl) {
++		ArrayList<String> tokens = new ArrayList<>(); // without comments, white space is one blank or line end
++		Matcher matcher = TOKEN.matcher(agsl);
++		while (matcher.find()) {
++			String token = matcher.group();
++			if (token.startsWith("//") || token.startsWith("/*") || token.trim().isEmpty())
++				token = token.indexOf('\n') >= 0 ? "\n" : " ";
++			tokens.add(token);
++		}
++		HashSet<String> functions = new HashSet<>();
++		for (String function : FUNCTIONS)
++			if (!Pattern.compile("(float|half|vec)\\d?\\s+" + function + "\\s*\\(").matcher(agsl).find())
++				functions.add(function);
++		StringBuilder out = new StringBuilder();
++		ArrayList<String> shaders = new ArrayList<>();
++		String last = ""; // the token before, without white space
++		for (int i = 0; i < tokens.size(); i++) {
++			String token = tokens.get(i);
++			if (token.equals("layout")) { // layout(color): the value is converted when it is set
++				while (i < tokens.size() && !tokens.get(i).equals(")"))
++					i++;
++				continue;
++			}
++			if (last.equals("uniform") && token.equals("shader")) {
++				int name = next(tokens, i);
++				String shader = rename(tokens.get(name));
++				shaders.add(shader);
++				out.append("sampler2D ").append(shader).append("; uniform mat3 ").append(shader).append(MATRIX).append("; uniform vec4 ").append(shader).append(SIZE)
++				    .append("; vec4 ").append(shader).append("_eval(vec2 p) { return atl_eval(").append(shader).append(", ").append(shader).append(MATRIX)
++				    .append(", ").append(shader).append(SIZE).append(", p); }");
++				i = next(tokens, name); // the semicolon
++				last = ";";
++				continue;
++			}
++			if (last.equals(".")) {
++				if (token.equals("eval")) {
++					out.setLength(out.lastIndexOf("."));
++					token = "_eval";
++				} else if (CONSTANT_SWIZZLE.matcher(token).matches()) {
++					int dot = out.lastIndexOf("."), start = operandStart(out, dot);
++					String operand = out.substring(start, dot).trim();
++					out.setLength(start);
++					token = swizzle(operand, token);
++				}
++			} else if (TYPES.containsKey(token)) {
++				token = TYPES.get(token);
++			} else {
++				token = functions.contains(token) ? "atl_" + token : rename(token);
++			}
++			out.append(token);
++			if (!token.trim().isEmpty())
++				last = token;
++		}
++		glsl = out.toString();
++		inputs = shaders.toArray(new String[0]);
++	}
++
++	/* color.rgb1: a vector with constants among the components */
++	private static final Pattern CONSTANT_SWIZZLE = Pattern.compile("(?=.*[01])[xyzwrgbastpq01]{1,4}");
++
++	private static String swizzle(String operand, String mask) {
++		StringBuilder out = new StringBuilder(mask.length() > 1 ? "vec" + mask.length() : "float").append('(');
++		for (int i = 0; i < mask.length(); i++)
++			out.append(i > 0 ? ", " : "").append(mask.charAt(i) <= '1' ? mask.charAt(i) + "." : operand + "." + mask.charAt(i));
++		return out.append(')').toString();
++	}
++
++	/* where the expression that ends before the point begins: names, calls and [] with points between them */
++	private static int operandStart(CharSequence out, int end) {
++		int i = end;
++		while (true) {
++			while (i > 0 && out.charAt(i - 1) <= ' ')
++				i--;
++			while (i > 0 && (out.charAt(i - 1) == ')' || out.charAt(i - 1) == ']')) {
++				int depth = 0;
++				do {
++					char c = out.charAt(--i);
++					depth += c == ')' || c == ']' ? 1 : c == '(' || c == '[' ? -1 : 0;
++				} while (i > 0 && depth > 0);
++			}
++			while (i > 0 && Character.isJavaIdentifierPart(out.charAt(i - 1)))
++				i--;
++			if (i == 0 || out.charAt(i - 1) != '.')
++				return i;
++			i--;
++		}
++	}
++
++	private static int next(ArrayList<String> tokens, int i) {
++		do {
++			i++;
++		} while (i < tokens.size() - 1 && tokens.get(i).trim().isEmpty());
++		return Math.min(i, tokens.size() - 1);
++	}
++}
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index c1574ad..e1308e2 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -618,6 +618,8 @@ public class GskCanvas extends DisplayListCanvas {
+ 			SweepGradient gradient = (SweepGradient)shader;
+ 			native_drawSweepGradient(snapshot, area.left, area.top, area.right, area.bottom, gradient.mCx, gradient.mCy,
+ 			                         gradient.mColors, gradient.mPositions, paint.paint);
++		} else if (shader instanceof RuntimeShader) {
++			fillWithRuntimeShader(area, (RuntimeShader)shader, paint);
+ 		} else {
+ 			fillWithComposeShader(area, (ComposeShader)shader, paint);
+ 		}
+@@ -625,13 +627,41 @@ public class GskCanvas extends DisplayListCanvas {
+ 		return true;
+ 	}
+ 
+-	/* the shaders fillWithShader() draws; a paint with another one (RuntimeShader) draws its color */
++	/* the shaders fillWithShader() draws; a paint with another one draws its color */
+ 	private static boolean draws(Shader shader) {
+ 		if (shader instanceof ComposeShader)
+ 			return draws(((ComposeShader)shader).shaderA) && draws(((ComposeShader)shader).shaderB);
+-		return shader instanceof BitmapShader || shader instanceof LinearGradient || shader instanceof RadialGradient || shader instanceof SweepGradient;
++		return shader instanceof BitmapShader || shader instanceof LinearGradient || shader instanceof RadialGradient || shader instanceof SweepGradient
++		    || shader instanceof RuntimeShader;
+ 	}
+ 
++	/* the shader's picture, as large as the part of the area that can be seen and as sharp as the canvas */
++	private void fillWithRuntimeShader(RectF area, RuntimeShader shader, Paint paint) {
++		updateLocal();
++		if (!area.intersect(local_clip))
++			return;
++		float scale_x = (float)Math.hypot(matrix_values[0], matrix_values[3]), scale_y = (float)Math.hypot(matrix_values[1], matrix_values[4]);
++		scale_x = Math.min(scale_x > 0 ? scale_x : 1, SHADER_PICTURE_SIZE / area.width());
++		scale_y = Math.min(scale_y > 0 ? scale_y : 1, SHADER_PICTURE_SIZE / area.height());
++		int width = Math.max(1, (int)Math.ceil(area.width() * scale_x - 0.01f)), height = Math.max(1, (int)Math.ceil(area.height() * scale_y - 0.01f));
++		Bitmap picture = shader.render(area.left, area.top, scale_x, scale_y, width, height);
++		if (picture == null) {
++			Paint color = new Paint(paint);
++			color.setShader(null);
++			drawRect(area, color);
++			return;
++		}
++		int count = save();
++		translate(area.left, area.top);
++		scale(1 / scale_x, 1 / scale_y);
++		synchronized (picture) {
++			native_fillBitmapShader(snapshot, imageOf(picture), 0, 0, area.width() * scale_x, area.height() * scale_y, 0, 0, paint.paint);
++		}
++		restoreToCount(count);
++	}
++
++	private static final float SHADER_PICTURE_SIZE = 4096;
++
+ 	/* the first shader, and the second on it with the mode, in a layer with the paint's alpha and color filter */
+ 	private void fillWithComposeShader(RectF area, ComposeShader shader, Paint paint) {
+ 		boolean was_compositing = compositing;
+@@ -704,7 +734,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 	}
+ 
+ 	/* AOSP Shader.TileMode.nativeInt */
+-	private static int tileModeInt(Shader.TileMode mode) {
++	public static int tileModeInt(Shader.TileMode mode) {
+ 		switch (mode) {
+ 			case REPEAT:
+ 				return 1;
+@@ -864,6 +894,11 @@ public class GskCanvas extends DisplayListCanvas {
+ 	public RenderNode deferred_children;
+ 	public boolean drew_render_node;
+ 
++	/* a GskRenderNode, for RenderEffect */
++	public void drawNode(long node) {
++		native_drawRenderNode(snapshot, node);
++	}
++
+ 	private void drawRenderNodeOfView(RenderNode node) {
+ 		drew_render_node = true;
+ 		if (defer_render_nodes) {
+diff --git a/src/api-impl/android/graphics/RenderEffect.java b/src/api-impl/android/graphics/RenderEffect.java
+index f37521d..402dd9e 100644
+--- a/src/api-impl/android/graphics/RenderEffect.java
++++ b/src/api-impl/android/graphics/RenderEffect.java
+@@ -1,20 +1,24 @@
+ package android.graphics;
+ 
+-import android.util.Log;
++import android.atl.GskCanvas;
+ 
+-/* ATL: a render effect is applied to an android.graphics.RenderNode by GSK. Blurs and offsets are drawn
+- * (a blur of a blur adds the variances, GSK's blur is the same in x and y and has no edge treatment);
+- * the other effects leave the content as it is. */
++/* ATL: a render effect is applied to the drawing of an android.graphics.RenderNode (a GskRenderNode). A blur of a blur
++ * adds the variances; GSK's blur is the same in x and y and has no edge treatment. */
+ public final class RenderEffect {
+ 	private static final int OFFSET = 0;
+ 	private static final int BLUR = 1;
+-	private static final int OTHER = 2;
++	private static final int COLOR_FILTER = 2;
++	private static final int SHADER = 3;
++	private static final int BLEND = 4; // input2 on input
++	private static final int CHAIN = 5; // input2 on the result of input
+ 
+ 	private final int type;
+ 	private final float x;
+ 	private final float y;
+ 	private final RenderEffect input;
+ 	private final RenderEffect input2;
++	private Paint paint;       // the color filter, the shader or the blend mode
++	private String inputName;  // the content's name in a RuntimeShader
+ 
+ 	private RenderEffect(int type, float x, float y, RenderEffect input, RenderEffect input2) {
+ 		this.type = type;
+@@ -24,6 +28,11 @@ public final class RenderEffect {
+ 		this.input2 = input2;
+ 	}
+ 
++	private RenderEffect(int type, Paint paint, RenderEffect input, RenderEffect input2) {
++		this(type, 0, 0, input, input2);
++		this.paint = paint;
++	}
++
+ 	public static RenderEffect createOffsetEffect(float offsetX, float offsetY) {
+ 		return new RenderEffect(OFFSET, offsetX, offsetY, null, null);
+ 	}
+@@ -41,29 +50,86 @@ public final class RenderEffect {
+ 	}
+ 
+ 	public static RenderEffect createColorFilterEffect(ColorFilter colorFilter) {
+-		return new RenderEffect(OTHER, 0, 0, null, null);
++		return createColorFilterEffect(colorFilter, null);
+ 	}
+ 
+ 	public static RenderEffect createColorFilterEffect(ColorFilter colorFilter, RenderEffect renderEffect) {
+-		return new RenderEffect(OTHER, 0, 0, renderEffect, null);
++		Paint paint = new Paint();
++		paint.setColorFilter(colorFilter);
++		return new RenderEffect(COLOR_FILTER, paint, renderEffect, null);
+ 	}
+ 
+-	/* AOSP RenderEffect.createShaderEffect()/createRuntimeShaderEffect(): the shader replaces the content;
+-	 * ATL draws no shaders per effect, so the content stays as it is (like the other effects) */
+ 	public static RenderEffect createShaderEffect(Shader shader) {
+-		return new RenderEffect(OTHER, 0, 0, null, null);
++		Paint paint = new Paint();
++		paint.setShader(shader instanceof RuntimeShader ? new RuntimeShader((RuntimeShader)shader) : shader);
++		return new RenderEffect(SHADER, paint, null, null);
+ 	}
+ 
++	/* AOSP: the effect keeps the uniforms as they are now */
+ 	public static RenderEffect createRuntimeShaderEffect(RuntimeShader shader, String uniformShaderName) {
+-		return new RenderEffect(OTHER, 0, 0, null, null);
++		RenderEffect effect = createShaderEffect(shader);
++		effect.inputName = uniformShaderName;
++		return effect;
+ 	}
+ 
+ 	public static RenderEffect createBlendModeEffect(RenderEffect dst, RenderEffect src, BlendMode blendMode) {
+-		return new RenderEffect(OTHER, 0, 0, dst, src);
++		Paint paint = new Paint();
++		paint.setBlendMode(blendMode);
++		return new RenderEffect(BLEND, paint, dst, src);
+ 	}
+ 
+ 	public static RenderEffect createChainEffect(RenderEffect outer, RenderEffect inner) {
+-		return new RenderEffect(OTHER, 0, 0, inner, outer);
++		return new RenderEffect(CHAIN, 0, 0, inner, outer);
++	}
++
++	/* only blurs and offsets one after the other: accumulate() has it all */
++	private boolean isSimple() {
++		return (type == OFFSET || type == BLUR || type == CHAIN) && (input == null || input.isSimple()) && (input2 == null || input2.isSimple());
++	}
++
++	/** @hide a new GskRenderNode: the effect on the drawing of width x height */
++	public long apply(long node, int width, int height) {
++		if (isSimple()) {
++			float[] effect = new float[3];
++			accumulate(effect);
++			return RenderNode.applyEffect(node, (float)Math.sqrt(effect[0]), effect[1], effect[2]);
++		}
++		long content = input != null ? input.apply(node, width, height) : RenderNode.applyEffect(node, 0, 0, 0);
++		if (type == CHAIN) {
++			long result = input2.apply(content, width, height);
++			RenderNode.unref(content);
++			return result;
++		}
++		if (type == OFFSET || type == BLUR) {
++			long result = RenderNode.applyEffect(content, type == BLUR ? radiusToSigma(Math.max(x, y)) : 0, type == OFFSET ? x : 0, type == OFFSET ? y : 0);
++			RenderNode.unref(content);
++			return result;
++		}
++		long snapshot = RenderNode.createSnapshot();
++		GskCanvas canvas = new GskCanvas(snapshot);
++		if (type == COLOR_FILTER) {
++			canvas.saveLayer(null, paint);
++			canvas.drawNode(content);
++			canvas.restore();
++		} else if (type == BLEND) {
++			long source = input2 != null ? input2.apply(node, width, height) : RenderNode.applyEffect(node, 0, 0, 0);
++			canvas.drawNode(content);
++			canvas.saveLayer(null, paint);
++			canvas.drawNode(source);
++			canvas.restore();
++			RenderNode.unref(source);
++		} else if (width > 0 && height > 0) {
++			Bitmap picture = null;
++			if (inputName != null) {
++				picture = new Bitmap(RenderNode.renderNode(content, width, height));
++				((RuntimeShader)paint.getShader()).setInputShader(inputName, new BitmapShader(picture, Shader.TileMode.DECAL, Shader.TileMode.DECAL));
++			}
++			canvas.drawRect(0, 0, width, height, paint);
++			if (picture != null)
++				picture.recycle();
++		}
++		RenderNode.unref(content);
++		return RenderNode.endSnapshot(snapshot);
+ 	}
+ 
+ 	/* SkBlurMask::ConvertRadiusToSigma() */
+@@ -71,8 +137,6 @@ public final class RenderEffect {
+ 		return radius > 0 ? 0.57735f * radius + 0.5f : 0.0f;
+ 	}
+ 
+-	private static boolean warned;
+-
+ 	/* the blur variance and offset of this effect and its inputs: {variance, offset x, offset y} */
+ 	public void accumulate(float[] out) {
+ 		if (input != null)
+@@ -85,9 +149,6 @@ public final class RenderEffect {
+ 		} else if (type == OFFSET) {
+ 			out[1] += x;
+ 			out[2] += y;
+-		} else if (!warned) {
+-			warned = true;
+-			Log.w("RenderEffect", "only blur and offset effects are drawn");
+ 		}
+ 	}
+ }
+diff --git a/src/api-impl/android/graphics/RenderNode.java b/src/api-impl/android/graphics/RenderNode.java
+index 2b7a29a..c4829c0 100644
+--- a/src/api-impl/android/graphics/RenderNode.java
++++ b/src/api-impl/android/graphics/RenderNode.java
+@@ -114,6 +114,17 @@ public final class RenderNode extends android.view.RenderNode {
+ 		return hasDisplayList;
+ 	}
+ 
++	/* for RenderEffect; the results are new nodes, unref() gives them back */
++	static long applyEffect(long node, float sigma, float offsetX, float offsetY) {
++		return nativeApplyEffect(node, sigma, offsetX, offsetY);
++	}
++
++	static native void unref(long node);
++	static native long createSnapshot();
++	static native long endSnapshot(long snapshot);
++	/* the texture with the drawing's width x height pixels */
++	static native long renderNode(long node, int width, int height);
++
+ 	/* the property transforms, with hwui's order: the render effect, the clip in local coordinates (a
+ 	 * rounded outline clips round), the elevation shadow outside of it, then translate by the position and
+ 	 * translation and transform around the pivot */
+@@ -121,9 +132,7 @@ public final class RenderNode extends android.view.RenderNode {
+ 	protected long applyProperties(long node) {
+ 		long effected = 0;
+ 		if (renderEffect != null) {
+-			float[] effect = new float[3];
+-			renderEffect.accumulate(effect);
+-			effected = nativeApplyEffect(node, (float)Math.sqrt(effect[0]), effect[1], effect[2]);
++			effected = renderEffect.apply(node, right - left, bottom - top);
+ 			node = effected;
+ 		}
+ 		boolean clipToRect = false;
+diff --git a/src/api-impl/android/graphics/RuntimeShader.java b/src/api-impl/android/graphics/RuntimeShader.java
+index b201158..28dc772 100644
+--- a/src/api-impl/android/graphics/RuntimeShader.java
++++ b/src/api-impl/android/graphics/RuntimeShader.java
+@@ -1,16 +1,25 @@
+ package android.graphics;
+ 
++import java.util.Arrays;
+ import java.util.HashMap;
+ 
++import android.atl.AgslProgram;
++import android.atl.GskCanvas;
++
+ /* AOSP graphics/java/android/graphics/RuntimeShader.java (API 33): an AGSL shader whose uniforms and child shaders are
+- * set by name. AOSP hands the AGSL source to Skia's SkRuntimeEffect (which also rejects unknown uniform names and
+- * wrong sizes); ATL has no SkSL/AGSL compiler, so the program and the values are kept and the shader draws nothing,
+- * like any Shader that Canvas does not know. */
++ * set by name. AOSP hands the AGSL source to Skia's SkRuntimeEffect, which also rejects unknown uniform names and
++ * wrong sizes; here AgslProgram makes it GLSL, RuntimeShader.c runs it with OpenGL, and android.atl.GskCanvas draws the
++ * picture. A program that does not compile is told in the log and leaves the paint's color. */
+ public class RuntimeShader extends Shader {
+ 
+ 	private final String mShader;
+ 	private final HashMap<String, Object> mUniforms = new HashMap<>();
+-	private final HashMap<String, Object> mInputs = new HashMap<>();
++	private final HashMap<String, Shader> mInputs = new HashMap<>();
++	private AgslProgram program;
++	/* the last picture, drawn again while nothing has changed */
++	private Bitmap picture;
++	private float[] pictureArea;
++	private boolean failed;
+ 
+ 	public RuntimeShader(String shader) {
+ 		if (shader == null) {
+@@ -19,12 +28,20 @@ public class RuntimeShader extends Shader {
+ 		mShader = shader;
+ 	}
+ 
++	/** @hide with the same values, for RenderEffect */
++	public RuntimeShader(RuntimeShader shader) {
++		mShader = shader.mShader;
++		mUniforms.putAll(shader.mUniforms);
++		mInputs.putAll(shader.mInputs);
++		shader.copyLocalMatrix(this);
++	}
++
+ 	public void setColorUniform(String uniformName, int color) {
+-		setUniform(uniformName, new int[] {color});
++		setColorUniform(uniformName, Color.valueOf(color));
+ 	}
+ 
+ 	public void setColorUniform(String uniformName, long color) {
+-		setUniform(uniformName, new long[] {color});
++		setColorUniform(uniformName, Color.valueOf(Color.toArgb(color)));
+ 	}
+ 
+ 	public void setColorUniform(String uniformName, Color color) {
+@@ -81,7 +98,7 @@ public class RuntimeShader extends Shader {
+ 		if (shader == null) {
+ 			throw new NullPointerException("The shader parameter must not be null");
+ 		}
+-		mInputs.put(shaderName, shader);
++		setInput(shaderName, shader);
+ 	}
+ 
+ 	public void setInputBuffer(String shaderName, BitmapShader bitmapShader) {
+@@ -91,7 +108,7 @@ public class RuntimeShader extends Shader {
+ 		if (bitmapShader == null) {
+ 			throw new NullPointerException("The bitmapShader parameter must not be null");
+ 		}
+-		mInputs.put(shaderName, bitmapShader);
++		setInput(shaderName, bitmapShader);
+ 	}
+ 
+ 	private void setUniform(String uniformName, Object values) {
+@@ -101,6 +118,83 @@ public class RuntimeShader extends Shader {
+ 		if (values == null) {
+ 			throw new NullPointerException("The uniform values parameter must not be null");
+ 		}
+-		mUniforms.put(uniformName, values);
++		/* the app may change its array afterwards */
++		values = values instanceof float[] ? ((float[])values).clone() : ((int[])values).clone();
++		Object old = mUniforms.put(AgslProgram.rename(uniformName), values);
++		if (!(old instanceof float[] && values instanceof float[] && Arrays.equals((float[])old, (float[])values)))
++			pictureArea = null;
++	}
++
++	private void setInput(String shaderName, Shader shader) {
++		mInputs.put(AgslProgram.rename(shaderName), shader);
++		pictureArea = null;
++	}
++
++	/** @hide the shader's picture of width x height pixels, whose first corner is at (x, y) in the shader's coordinates;
++	 * null if it cannot be drawn */
++	public synchronized Bitmap render(float x, float y, float scaleX, float scaleY, int width, int height) {
++		if (failed)
++			return null;
++		float[] area = {x, y, scaleX, scaleY, width, height};
++		if (picture != null && Arrays.equals(area, pictureArea))
++			return picture;
++		if (program == null)
++			program = AgslProgram.of(mShader);
++		String[] names = mUniforms.keySet().toArray(new String[0]);
++		Object[] values = new Object[names.length];
++		for (int i = 0; i < names.length; i++)
++			values[i] = mUniforms.get(names[i]);
++		int count = program.inputs.length;
++		Bitmap[] bitmaps = new Bitmap[count];
++		long[] surfaces = new long[count];
++		float[] matrices = new float[9 * count];
++		int[] tiles = new int[3 * count];
++		boolean fixed = true; // the inputs are pictures that nobody draws into
++		for (int i = 0; i < count; i++) {
++			Shader input = mInputs.get(program.inputs[i]);
++			Matrix matrix = new Matrix();
++			Shader.TileMode tileX = Shader.TileMode.CLAMP, tileY = Shader.TileMode.CLAMP;
++			if (input instanceof BitmapShader) {
++				BitmapShader shader = (BitmapShader)input;
++				Matrix local = new Matrix();
++				if (shader.getLocalMatrix(local))
++					local.invert(matrix);
++				bitmaps[i] = shader.bitmap;
++				tileX = shader.tileX;
++				tileY = shader.tileY;
++				tiles[3 * i + 2] = shader.getFilterMode() == BitmapShader.FILTER_MODE_NEAREST ? 0 : 1;
++				fixed &= !shader.bitmap.isMutable();
++			} else if (input != null) {
++				/* any other shader is drawn for the same area first */
++				matrix.setTranslate(-x, -y);
++				matrix.postScale(scaleX, scaleY);
++				bitmaps[i] = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
++				Canvas canvas = new Canvas(bitmaps[i]);
++				canvas.concat(matrix);
++				Paint paint = new Paint();
++				paint.setShader(input);
++				canvas.drawRect(x, y, x + width / scaleX, y + height / scaleY, paint);
++				tiles[3 * i + 2] = 1;
++				fixed = false;
++			}
++			float[] m = new float[9];
++			matrix.getValues(m);
++			for (int j = 0; j < 9; j++)
++				matrices[9 * i + j] = m[j % 3 * 3 + j / 3]; // GLSL has the columns first
++			tiles[3 * i] = GskCanvas.tileModeInt(tileX);
++			tiles[3 * i + 1] = GskCanvas.tileModeInt(tileY);
++			if (bitmaps[i] != null)
++				surfaces[i] = bitmaps[i].getSurface();
++		}
++		long texture = native_render(program.glsl, width, height, x, y, scaleX, scaleY, names, values, program.inputs, surfaces, matrices, tiles);
++		if (picture != null)
++			picture.recycle();
++		picture = texture != 0 ? new Bitmap(texture) : null;
++		pictureArea = fixed ? area : null;
++		failed = texture == 0;
++		return picture;
+ 	}
++
++	private static native long native_render(String glsl, int width, int height, float x, float y, float scaleX, float scaleY, String[] names, Object[] values,
++	                                         String[] inputs, long[] surfaces, float[] matrices, int[] tiles);
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index e57ba3a..6eb6bd3 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -503,6 +503,7 @@ srcs = [
+ 	'android/atl/crypto/OpenSSLProvider.java',
+ 	'android/atl/crypto/OpenSSLRandom.java',
+ 	'android/atl/CairoCanvas.java',
++	'android/atl/AgslProgram.java',
+ 	'android/atl/GskCanvas.java',
+ 	'android/atl/GtkDrawing.java',
+ 	'android/atl/GVariantBuilderParcel.java',

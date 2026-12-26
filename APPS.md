@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 178 of 179 on x86 and 175 of 176 on ARM.
+Working now: 180 of 180 on x86 and 177 of 177 on ARM.
 
 ## Tools
 
@@ -197,11 +197,12 @@ Working now: 178 of 179 on x86 and 175 of 176 on ARM.
 | Andropolis | 0.1.7 | works | works |
 | Antimine | 17.6.3 F | works | works |
 | Baby Dots | 1.10.0 | works | works |
+| Bouncy |  | not tested | not tested |
 | Braincup | 3.9.0 | works | works |
 | Chess | v2.7.0 | works | works |
 | Collective Club Maze | first | works | works |
 | Cube Run | 2.9-beta1 | works | works |
-| DartsTrainer | 1.0.0 | **fails**: “Double out/Add player” did not appear | **fails**: “Double out/Add player” did not appear |
+| DartsTrainer | 1.0.0 | works | works |
 | Destination Sol | 2.1.0 | works | works |
 | Dolphin | 2603a | works | works |
 | DroidFish | 1.90 | works | works |
@@ -217,7 +218,7 @@ Working now: 178 of 179 on x86 and 175 of 176 on ARM.
 | Lichess | 0.32.4 | works | works |
 | Luanti | 5.18.1 | works | works |
 | Mindustry | 8-fdroid-160.8 | works | works |
-| Minos |  | not tested | not tested |
+| Minos | 1.0.4 | works | works |
 | mobapp-game | v0.9.8 | works | works |
 | Moonlight | 12.2 | works | works |
 | Open Golf | 1.0 | works | works |

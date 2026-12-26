@@ -1,0 +1,28 @@
+From 0fdac6ca381495cf910c3cea1b2760f88ef21c04 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 11:40:38 +0000
+Subject: [PATCH] Colors as a drawable: by the resource's type, not its folder
+ (Sapio)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/content/res/Resources.java | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/content/res/Resources.java b/src/api-impl/android/content/res/Resources.java
+index 3c86694..362ae31 100644
+--- a/src/api-impl/android/content/res/Resources.java
++++ b/src/api-impl/android/content/res/Resources.java
+@@ -2521,8 +2521,9 @@ public class Resources {
+ 						XmlResourceParser rp = loadXmlResourceParser(
+ 						    file, id, value.assetCookie, "drawable");
+ 						try {
+-							// the colors of a state list may be used as a drawable (sgtpuzzles)
+-							if (file.startsWith("res/color/"))
++							// AOSP ResourcesImpl.loadDrawableForCookie(): the colors of a state list may be used as a
++							// drawable (sgtpuzzles); the file may be in res/color-v31 or have a shortened name
++							if (id != 0 && "color".equals(getResourceTypeName(id)))
+ 								dr = new ColorStateListDrawable(ColorStateList.createFromXml(this, rp, theme));
+ 						} catch (Exception e) {
+ 							rp.close();

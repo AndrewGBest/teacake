@@ -1113,3 +1113,15 @@ name = "Minos"
 package = "de.tcrass.minos"
 kind = "game"
 steps = ["wait 2", "changes drag 91 19 70 45"]
+
+[[app]]
+name = "Bouncy"
+package = "io.github.ebraminio.bouncy"
+kind = "game"
+steps = ["wait 2", "changes drag 50 52 65 35"]
+
+[[app]]
+name = "IITC Mobile"
+package = "org.exarhteam.iitc_mobile"
+kind = "game"
+steps = ["see helper for the Ingress"]

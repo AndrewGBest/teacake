@@ -1,0 +1,25 @@
+From 4e6f4326c53804247c31c27d0ef4adcfb226516f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 10:53:50 +0000
+Subject: [PATCH] Variables of a shader start at 0, as with phones' drivers
+ (SkinBread)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/launch.py | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/apk_starter/launch.py b/src/apk_starter/launch.py
+index 7366f75..1b8be76 100644
+--- a/src/apk_starter/launch.py
++++ b/src/apk_starter/launch.py
+@@ -123,6 +123,8 @@ def build_env(paths: Paths, pkg: str, base: Mapping[str, str]) -> dict[str, str]
+     data = paths.data(pkg)
+     data.mkdir(parents=True, exist_ok=True)
+     env["ANDROID_APP_DATA_DIR"] = str(data)
++    # Phones' drivers start the variables of a shader at 0, and some shaders count on it (SkinBread). An option of Mesa
++    env.setdefault("glsl_zero_init", "true")
+     microg.link_into(paths, pkg)                    # microG: Play Services for every app
+     env["ATL_UGLY_ENABLE_WEBVIEW"] = "1"
+     env.pop("ATL_SYSTEM_TITLEBAR", None)

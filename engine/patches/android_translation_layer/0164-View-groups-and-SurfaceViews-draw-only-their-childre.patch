@@ -1,0 +1,130 @@
+From 9a9191b1289289b710c608ea8e0ab1f80abcc45e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 11:22:31 +0000
+Subject: [PATCH] View groups and SurfaceViews draw only their children by
+ default (Poleidoscope); apps start in touch mode
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/view/View.java           | 21 +++++++++++++++++--
+ src/api-impl/android/view/ViewGroup.java      |  1 +
+ src/api-impl/android/webkit/WebView.java      |  1 +
+ .../android/widget/HorizontalScrollView.java  |  1 +
+ src/api-impl/android/widget/ScrollView.java   |  1 +
+ src/main-executable/main.c                    |  2 ++
+ 6 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 9868dbb..ebd9bda 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -7869,20 +7869,33 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		if (mLayerType != LAYER_TYPE_NONE && (mLayerBlends || layerPaintShows())) {
+ 			int count = canvas.saveLayer(0, 0, getWidth(), getHeight(), mLayerPaint);
+ 			try {
+-				draw(canvas);
++				drawUnlessSkipped(canvas);
+ 			} finally {
+ 				canvas.restoreToCount(count);
+ 			}
+ 			return;
+ 		}
+ 		gsk.blend_without_layer = false;
+-		draw(canvas);
++		drawUnlessSkipped(canvas);
+ 		if (gsk.blend_without_layer && mLayerType != LAYER_TYPE_NONE) {
+ 			mLayerBlends = true; // from the next frame on
+ 			post(this::invalidate);
+ 		}
+ 	}
+ 
++	/* AOSP updateDisplayListIfDirty(): a view with setWillNotDraw(true), which view groups and SurfaceViews start with,
++	 * and without background, foreground and focus highlight (PFLAG_SKIP_DRAW) draws only its children; its onDraw() and
++	 * draw() are not called */
++	private void drawUnlessSkipped(Canvas canvas) {
++		if (!mWillNotDraw || background != null || mDefaultFocusHighlight != null || (mForegroundInfo != null && mForegroundInfo.mDrawable != null)) {
++			draw(canvas);
++			return;
++		}
++		dispatchDraw(canvas);
++		if (mOverlay != null && !mOverlay.isEmpty())
++			mOverlay.draw(canvas);
++	}
++
+ 	public int getLayerType() {
+ 		return mLayerType;
+ 	}
+@@ -7915,7 +7928,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	private boolean mWillNotDraw;
+ 
+ 	public void setWillNotDraw(boolean willNotDraw) {
++		if (mWillNotDraw == willNotDraw)
++			return;
+ 		mWillNotDraw = willNotDraw;
++		if (isAttachedToWindow())
++			invalidate();
+ 	}
+ 
+ 	public boolean willNotDraw() {
+diff --git a/src/api-impl/android/view/ViewGroup.java b/src/api-impl/android/view/ViewGroup.java
+index 13215a4..7933b06 100644
+--- a/src/api-impl/android/view/ViewGroup.java
++++ b/src/api-impl/android/view/ViewGroup.java
+@@ -91,6 +91,7 @@ public class ViewGroup extends View implements ViewParent, ViewManager {
+ 		children = new ArrayList<View>();
+ 		detachedChildren = new ArrayList<View>();
+ 
++		super.setWillNotDraw(true); // AOSP initViewGroup(): "ViewGroup doesn't draw by default"
+ 		setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
+ 
+ 		TypedArray a = context.obtainStyledAttributes(attrs, com.android.internal.R.styleable.ViewGroup, defStyleAttr, defStyleRes);
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index 666a89b..7295265 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -127,6 +127,7 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 		super(context, attrs, defStyleAttr, defStyleRes);
+ 		if (context == null)
+ 			throw new IllegalArgumentException("Invalid context argument");
++		setWillNotDraw(false); // WebViewChromium does: apps draw on the page in onDraw()
+ 		// AOSP WebView constructor: ensureProviderCreated(), then the provider's init()
+ 		getFactory();
+ 		if (privateBrowsing) {
+diff --git a/src/api-impl/android/widget/HorizontalScrollView.java b/src/api-impl/android/widget/HorizontalScrollView.java
+index 68e9813..40b272d 100644
+--- a/src/api-impl/android/widget/HorizontalScrollView.java
++++ b/src/api-impl/android/widget/HorizontalScrollView.java
+@@ -247,6 +247,7 @@ public class HorizontalScrollView extends FrameLayout {
+ 		mScroller = new OverScroller(getContext());
+ 		setFocusable(true);
+ 		setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
++		setWillNotDraw(false);
+ 		final ViewConfiguration configuration = ViewConfiguration.get(getContext());
+ 		mTouchSlop = configuration.getScaledTouchSlop();
+ 		mMinimumVelocity = configuration.getScaledMinimumFlingVelocity();
+diff --git a/src/api-impl/android/widget/ScrollView.java b/src/api-impl/android/widget/ScrollView.java
+index 43c9bb7..ca5b606 100644
+--- a/src/api-impl/android/widget/ScrollView.java
++++ b/src/api-impl/android/widget/ScrollView.java
+@@ -258,6 +258,7 @@ public class ScrollView extends FrameLayout {
+ 		mScroller = new OverScroller(getContext());
+ 		setFocusable(true);
+ 		setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
++		setWillNotDraw(false);
+ 		final ViewConfiguration configuration = ViewConfiguration.get(getContext());
+ 		mTouchSlop = configuration.getScaledTouchSlop();
+ 		mMinimumVelocity = configuration.getScaledMinimumFlingVelocity();
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index 78b6069..e07e5dd 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -1027,6 +1027,8 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 	/* -- misc -- */
+ 
+ 	window = gtk_application_window_new(app);
++	/* AOSP: apps start in touch mode (config_defaultInTouchMode) and show no focus until a key moves it; GTK shows it at first */
++	gtk_window_set_focus_visible(GTK_WINDOW(window), FALSE);
+ 	atl_display_info_init(window);
+ 	GtkWidget *navigation_bar = NULL;
+ 	if (titlebar_kind() == TITLEBAR_SYSTEM_NAVIGATION) {
