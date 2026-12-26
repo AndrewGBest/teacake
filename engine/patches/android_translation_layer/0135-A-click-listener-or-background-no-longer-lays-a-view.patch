@@ -1,0 +1,42 @@
+From f2474d09e2b9dd557af33e28b9ca732415c7fec9 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 02:04:22 +0000
+Subject: [PATCH] A click listener or background no longer lays a view out
+ before its pending layout
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/views/AndroidLayout.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl-jni/views/AndroidLayout.c b/src/api-impl-jni/views/AndroidLayout.c
+index 9b87b79..d9cba83 100644
+--- a/src/api-impl-jni/views/AndroidLayout.c
++++ b/src/api-impl-jni/views/AndroidLayout.c
+@@ -122,6 +122,8 @@ static GtkSizeRequestMode android_layout_get_request_mode(GtkLayoutManager *layo
+ 	}
+ }
+ 
++#define PFLAG_FORCE_LAYOUT 0x00001000 /* View.java */
++
+ static void android_layout_class_init(AndroidLayoutClass *klass)
+ {
+ 	klass->parent_class.measure = android_layout_measure;
+@@ -156,7 +158,15 @@ void widget_set_needs_allocation(GtkWidget *widget)
+ 		/* set before allocating: the allocation runs View.onLayout(), which may come back here
+ 		 * (setBackgroundColor() in onLayout(): Amaze GestureExclusionView) */
+ 		layout->needs_allocation = true;
+-		if (layout->real_width || layout->real_height)
++		/* a view that waits for a layout gets it from its root. Laying it out here would be done with the old
++		 * measure and count as that layout, so new children would stay without a size: Tomato Potato Clock sets
++		 * a click listener on its content view after setContentView() */
++		JNIEnv *env = get_jni_env();
++		jobject view = get_view(env, widget);
++		bool layout_pending = view && (_GET_INT_FIELD(view, "mPrivateFlags") & PFLAG_FORCE_LAYOUT) && !_GET_BOOL_FIELD(view, "in_layout");
++		if (view)
++			(*env)->DeleteLocalRef(env, view);
++		if (!layout_pending && (layout->real_width || layout->real_height))
+ 			gtk_widget_size_allocate(widget, &(GtkAllocation){.x = 0, .y = 0, .width = layout->real_width, .height = layout->real_height}, 0);
+ 	}
+ }

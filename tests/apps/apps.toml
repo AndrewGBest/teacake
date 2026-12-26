@@ -409,7 +409,7 @@ steps = ["tap 93.5 9.7", "wait 3", "type music", "see music"]
 name = "GitNex"
 package = "org.mian.gitnex"
 kind = "tool"
-steps = ["see Token", "tap 40 45.5", "type git.example.com", "see git.example.com"]
+steps = ["see Token", "tap 40 42", "type git.example.com", "see git.example.com"]
 
 [[app]]
 name = "Baby Dots"
@@ -917,3 +917,27 @@ name = "PassVault"
 package = "com.jksalcedo.passvault"
 kind = "tool"
 steps = ["see Set Master PIN", "tap 45 34", "type 2468", "tap 45 42", "type 2468", "tap 50 50.5", "see Your secrets|Enter PIN"]
+
+[[app]]
+name = "Valet"
+package = "finance.valet"
+kind = "tool"
+steps = ["see Wallet setup", "see Restore existing wallet"]
+
+[[app]]
+name = "LimeLog"
+package = "com.limecore.workouttracker"
+kind = "tool"
+steps = ["see CONTINUE AS GUEST"]
+
+[[app]]
+name = "Jamfish"
+package = "org.adrianvictor.geleia"
+kind = "tool"
+steps = ["see Username", "tap 40 17.5", "type ginger", "see ginger"]
+
+[[app]]
+name = "DataBackup"
+package = "com.xayah.databackup.foss"
+kind = "tool"
+steps = ["see Welcome to DataBackup"]

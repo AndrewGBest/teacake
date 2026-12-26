@@ -1,0 +1,94 @@
+From 7334ae4163bd0a5843f2bc0f2323914d46b10bdb Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 01:58:46 +0000
+Subject: [PATCH] REGEXP in databases, SystemProperties' limits
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android_database_SQLiteConnection.c       | 43 +++++++++++++++++++
+ src/api-impl/android/os/SystemProperties.java |  3 ++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/src/api-impl-jni/database/android_database_SQLiteConnection.c b/src/api-impl-jni/database/android_database_SQLiteConnection.c
+index beeb8a6..311a780 100644
+--- a/src/api-impl-jni/database/android_database_SQLiteConnection.c
++++ b/src/api-impl-jni/database/android_database_SQLiteConnection.c
+@@ -34,6 +34,7 @@
+ #include <sqlite3.h>
+ #include <unicode/ucol.h>
+ #include <unicode/uiter.h>
++#include <unicode/uregex.h>
+ #include <unicode/utypes.h>
+ 
+ #include "../defines.h"
+@@ -135,6 +136,45 @@ static int register_localized_collators(sqlite3 *handle, const char *systemLocal
+ 	return SQLITE_OK;
+ }
+ 
++static void close_regexp(void *regexp)
++{
++	uregex_close(regexp);
++}
++
++/* text REGEXP pattern: the whole text matches, NULL gives NULL. Android's SQLite has it from SQLite's ICU extension
++ * (icu.c, icuRegexpFunc()); the compiled pattern stays with the statement. */
++static void icu_regexp(sqlite3_context *context, int argc, sqlite3_value **argv)
++{
++	UErrorCode status = U_ZERO_ERROR;
++	const UChar *text = sqlite3_value_text16(argv[1]);
++	if (!text)
++		return;
++	int text_length = sqlite3_value_bytes16(argv[1]) / sizeof(UChar);
++	URegularExpression *regexp = sqlite3_get_auxdata(context, 0);
++	if (!regexp) {
++		const UChar *pattern = sqlite3_value_text16(argv[0]);
++		if (!pattern)
++			return;
++		regexp = uregex_open(pattern, sqlite3_value_bytes16(argv[0]) / sizeof(UChar), 0, NULL, &status);
++		if (U_SUCCESS(status)) {
++			sqlite3_set_auxdata(context, 0, regexp, close_regexp);
++			regexp = sqlite3_get_auxdata(context, 0);
++		}
++		if (!regexp) {
++			sqlite3_result_error(context, "ICU error: uregex_open()", -1);
++			return;
++		}
++	}
++	uregex_setText(regexp, text, text_length, &status);
++	UBool matches = uregex_matches(regexp, 0, &status);
++	if (U_FAILURE(status)) {
++		sqlite3_result_error(context, "ICU error: uregex_matches()", -1);
++		return;
++	}
++	uregex_setText(regexp, NULL, 0, &status);
++	sqlite3_result_int(context, matches ? 1 : 0);
++}
++
+ static int register_android_functions(sqlite3 *handle)
+ {
+ 	UErrorCode status = U_ZERO_ERROR;
+@@ -145,6 +185,9 @@ static int register_android_functions(sqlite3 *handle)
+ 	}
+ 
+ 	int err = sqlite3_create_collation_v2(handle, "UNICODE", SQLITE_UTF8, collator, collate8, localized_collator_dtor);
++	if (err != SQLITE_OK)
++		return err;
++	err = sqlite3_create_function(handle, "regexp", 2, SQLITE_ANY | SQLITE_DETERMINISTIC, NULL, icu_regexp, NULL, NULL);
+ 	if (err != SQLITE_OK)
+ 		return err;
+ 	/* sqlite3_android.cpp: PHONE_NUMBERS_EQUAL (telephony and contacts providers) */
+diff --git a/src/api-impl/android/os/SystemProperties.java b/src/api-impl/android/os/SystemProperties.java
+index 6e83801..de106d6 100644
+--- a/src/api-impl/android/os/SystemProperties.java
++++ b/src/api-impl/android/os/SystemProperties.java
+@@ -8,6 +8,9 @@ import java.util.Properties;
+ import libcore.io.IoUtils;
+ 
+ public class SystemProperties {
++	public static final int PROP_NAME_MAX = Integer.MAX_VALUE; // AOSP: no limit since Android 8
++	public static final int PROP_VALUE_MAX = 91;
++
+ 	private static final Properties properties = new Properties();
+ 	/* fillers of board makers for fields they leave unset (before the static block, which uses it) */
+ 	private static final java.util.Set<String> DMI_PLACEHOLDERS = new java.util.HashSet<>(java.util.Arrays.asList(

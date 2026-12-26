@@ -1,0 +1,199 @@
+From 07210eff1502083d9518c43b198221d89804f1b9 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 02:23:11 +0000
+Subject: [PATCH] Cursor errors, entities in page policies, device policy
+ texts, status bar strips
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_webkit_WebView.c          | 13 +++++-
+ .../app/admin/DevicePolicyManager.java        |  6 +++
+ .../admin/DevicePolicyResourcesManager.java   | 44 +++++++++++++++++++
+ .../app/admin/ManagedSubscriptionsPolicy.java | 41 +++++++++++++++++
+ .../android/database/AbstractCursor.java      |  3 +-
+ src/api-impl/android/view/View.java           |  5 +++
+ src/api-impl/meson.build                      |  2 +
+ 7 files changed, 110 insertions(+), 4 deletions(-)
+ create mode 100644 src/api-impl/android/app/admin/DevicePolicyResourcesManager.java
+ create mode 100644 src/api-impl/android/app/admin/ManagedSubscriptionsPolicy.java
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index a5d56df..3d365c1 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -580,8 +580,17 @@ static gboolean intercept_policy_meta(const GMatchInfo *match, GString *result,
+ 	g_autofree char *before = g_match_info_fetch_named(match, "before");
+ 	g_autofree char *policy = g_match_info_fetch_named(match, "policy");
+ 	g_autofree char *quote = g_match_info_fetch_named(match, "quote");
+-	g_autofree char *extended = intercept_policy(policy);
+-	g_string_append_printf(result, "%s%s%s", before, extended, quote);
++	// 'self' may be written as &#39;self&#39; there, whose semicolons end no directive
++	GString *plain = g_string_new(policy);
++	const char *apostrophes[] = {"&#39;", "&#x27;", "&apos;"};
++	for (int i = 0; i < G_N_ELEMENTS(apostrophes); i++)
++		g_string_replace(plain, apostrophes[i], "'", 0);
++	GString *extended = g_string_new_take(intercept_policy(plain->str));
++	if (!strcmp(quote, "'"))
++		g_string_replace(extended, "'", "&#39;", 0);
++	g_string_append_printf(result, "%s%s%s", before, extended->str, quote);
++	g_string_free(plain, TRUE);
++	g_string_free(extended, TRUE);
+ 	return FALSE;
+ }
+ 
+diff --git a/src/api-impl/android/app/admin/DevicePolicyManager.java b/src/api-impl/android/app/admin/DevicePolicyManager.java
+index c5c02a0..f98788f 100644
+--- a/src/api-impl/android/app/admin/DevicePolicyManager.java
++++ b/src/api-impl/android/app/admin/DevicePolicyManager.java
+@@ -835,4 +835,10 @@ public class DevicePolicyManager {
+     public boolean isDeviceManaged() {
+         return false;
+     }
++
++	private final DevicePolicyResourcesManager resources = new DevicePolicyResourcesManager();
++	public DevicePolicyResourcesManager getResources() { return resources; }
++	public ManagedSubscriptionsPolicy getManagedSubscriptionsPolicy() {
++		return new ManagedSubscriptionsPolicy(ManagedSubscriptionsPolicy.TYPE_ALL_PERSONAL_SUBSCRIPTIONS);
++	}
+ }
+diff --git a/src/api-impl/android/app/admin/DevicePolicyResourcesManager.java b/src/api-impl/android/app/admin/DevicePolicyResourcesManager.java
+new file mode 100644
+index 0000000..a7f904b
+--- /dev/null
++++ b/src/api-impl/android/app/admin/DevicePolicyResourcesManager.java
+@@ -0,0 +1,44 @@
++package android.app.admin;
++
++import android.graphics.drawable.Drawable;
++import android.graphics.drawable.Icon;
++import java.util.function.Supplier;
++
++/** The texts and pictures a device owner can replace (API 33): nobody owns this device, so the app's own are used. */
++public class DevicePolicyResourcesManager {
++	DevicePolicyResourcesManager() {}
++
++	private static <T> T own(String id, Supplier<T> defaultLoader) {
++		if (id == null)
++			throw new NullPointerException("id can't be null");
++		if (defaultLoader == null)
++			throw new NullPointerException("defaultLoader can't be null");
++		return defaultLoader.get();
++	}
++
++	public Drawable getDrawable(String drawableId, String drawableStyle, Supplier<Drawable> defaultDrawableLoader) {
++		return own(drawableId, defaultDrawableLoader);
++	}
++	public Drawable getDrawable(String drawableId, String drawableStyle, String drawableSource, Supplier<Drawable> defaultDrawableLoader) {
++		return own(drawableId, defaultDrawableLoader);
++	}
++	public Drawable getDrawableForDensity(String drawableId, String drawableStyle, int density, Supplier<Drawable> defaultDrawableLoader) {
++		return own(drawableId, defaultDrawableLoader);
++	}
++	public Drawable getDrawableForDensity(String drawableId, String drawableStyle, String drawableSource, int density, Supplier<Drawable> defaultDrawableLoader) {
++		return own(drawableId, defaultDrawableLoader);
++	}
++	public Icon getDrawableAsIcon(String drawableId, String drawableStyle, Icon defaultIcon) {
++		return defaultIcon;
++	}
++	public Icon getDrawableAsIcon(String drawableId, String drawableStyle, String drawableSource, Icon defaultIcon) {
++		return defaultIcon;
++	}
++	public String getString(String stringId, Supplier<String> defaultStringLoader) {
++		return own(stringId, defaultStringLoader);
++	}
++	/* AOSP formats only texts of the device owner; the app's supplier formats its own */
++	public String getString(String stringId, Supplier<String> defaultStringLoader, Object... formatArgs) {
++		return own(stringId, defaultStringLoader);
++	}
++}
+diff --git a/src/api-impl/android/app/admin/ManagedSubscriptionsPolicy.java b/src/api-impl/android/app/admin/ManagedSubscriptionsPolicy.java
+new file mode 100644
+index 0000000..b947552
+--- /dev/null
++++ b/src/api-impl/android/app/admin/ManagedSubscriptionsPolicy.java
+@@ -0,0 +1,41 @@
++package android.app.admin;
++
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/** Which phone contracts a work profile manages (API 34). */
++public final class ManagedSubscriptionsPolicy implements Parcelable {
++	public static final int TYPE_ALL_PERSONAL_SUBSCRIPTIONS = 0;
++	public static final int TYPE_ALL_MANAGED_SUBSCRIPTIONS = 1;
++
++	private final int policyType;
++
++	public ManagedSubscriptionsPolicy(int policyType) {
++		if (policyType != TYPE_ALL_PERSONAL_SUBSCRIPTIONS && policyType != TYPE_ALL_MANAGED_SUBSCRIPTIONS)
++			throw new IllegalArgumentException("Invalid policy type");
++		this.policyType = policyType;
++	}
++
++	public int getPolicyType() { return policyType; }
++
++	@Override
++	public boolean equals(Object other) {
++		return other instanceof ManagedSubscriptionsPolicy && ((ManagedSubscriptionsPolicy)other).policyType == policyType;
++	}
++	@Override
++	public int hashCode() { return policyType + 31; }
++	@Override
++	public String toString() { return "ManagedSubscriptionsPolicy (type: " + policyType + ")"; }
++
++	@Override
++	public int describeContents() { return 0; }
++	@Override
++	public void writeToParcel(Parcel dest, int flags) { dest.writeInt(policyType); }
++
++	public static final Parcelable.Creator<ManagedSubscriptionsPolicy> CREATOR = new Parcelable.Creator<ManagedSubscriptionsPolicy>() {
++		@Override
++		public ManagedSubscriptionsPolicy createFromParcel(Parcel source) { return new ManagedSubscriptionsPolicy(source.readInt()); }
++		@Override
++		public ManagedSubscriptionsPolicy[] newArray(int size) { return new ManagedSubscriptionsPolicy[size]; }
++	};
++}
+diff --git a/src/api-impl/android/database/AbstractCursor.java b/src/api-impl/android/database/AbstractCursor.java
+index 7f0c2aa..5af756d 100644
+--- a/src/api-impl/android/database/AbstractCursor.java
++++ b/src/api-impl/android/database/AbstractCursor.java
+@@ -446,8 +446,7 @@ public abstract class AbstractCursor implements CrossProcessCursor {
+ 	 */
+ 	protected void checkPosition() {
+ 		if (-1 == mPos || getCount() == mPos) {
+-			// throw new CursorIndexOutOfBoundsException(mPos, getCount());
+-			throw new IndexOutOfBoundsException("index = " + mPos + " count = " + getCount());
++			throw new CursorIndexOutOfBoundsException(mPos, getCount());
+ 		}
+ 	}
+ 	@Override
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 448a158..a8b9250 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1802,6 +1802,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	@Export
+ 	public void setLayoutParams(ViewGroup.LayoutParams params) {
++		/* a strip that takes the height of the status bar (Jellyfin player Jamfish): there is always one on a phone, and
++		 * the 0 of this window is no height but "as high as possible" for a ConstraintLayout */
++		if ((mPrivateFlags3 & PFLAG3_APPLYING_INSETS) != 0 && params.height == 0 && !(this instanceof ViewGroup) && parent != null
++		    && parent.getClass().getName().equals("androidx.constraintlayout.widget.ConstraintLayout"))
++			params.height = 1;
+ 		applyLayoutParams(params);
+ 		if (parent instanceof ViewGroup) {
+ 			((ViewGroup)parent).onSetLayoutParams(this, params);
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 5666e05..1f797fb 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -431,6 +431,8 @@ srcs = [
+ 	'android/app/LocalActivityManager.java',
+ 	'android/app/TaskInfo.java',
+ 	'android/app/admin/DevicePolicyManager.java',
++	'android/app/admin/DevicePolicyResourcesManager.java',
++	'android/app/admin/ManagedSubscriptionsPolicy.java',
+ 	'android/app/assist/ActivityId.java',
+ 	'android/app/assist/AssistContent.java',
+ 	'android/app/assist/AssistStructure.java',
