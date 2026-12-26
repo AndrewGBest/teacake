@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 143 of 144 on x86 and 139 of 141 on ARM.
+Working now: 143 of 144 on x86 and 140 of 141 on ARM.
 
 ## Tools
 
@@ -24,7 +24,7 @@ Working now: 143 of 144 on x86 and 139 of 141 on ARM.
 | Breathly | 2.2.0 | works | works |
 | Breezy Weather | 6.2.3_freenet | works | works |
 | CajuScan | 1.0.11 | works | works |
-| Chord Reader 2 | 2.4.2 | works | **fails**: “bluetooth page” did not appear |
+| Chord Reader 2 | 2.4.2 | works | works |
 | ConnectBot | 1.12.1-oss | works | works |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |

@@ -1,0 +1,432 @@
+From be3b45ef9785eedd20382ce64e3c97bc882ce7f2 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 00:20:17 +0000
+Subject: [PATCH] Chromium's pages without a graphics card: buffers and fences
+ of software OpenGL; a view's own start and end padding survives its
+ background
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/view/View.java |  11 +-
+ src/libandroid/egl.c                | 198 +++++++++++++++++++++++++++-
+ src/libandroid/hardware_buffer.c    |  19 ++-
+ src/libandroid/hardware_buffer.h    |   6 +
+ src/libandroid/surface_control.c    |   9 +-
+ 5 files changed, 227 insertions(+), 16 deletions(-)
+
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 0bd4e15..411b401 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3454,11 +3454,11 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 			applyBackgroundTint();
+ 			/* View.setBackgroundDrawable() of android-14: the padding of the background (the insets of an
+ 			 * InsetDrawable, a nine-patch's padding) becomes the view's padding, so that a window or view
+-			 * with such a background is measured and laid out with room for it */
++			 * with such a background is measured and laid out with room for it. A start and end padding of the
++			 * view stay: AOSP's resolvePadding() puts them over the background's (buttons of Chromium) */
+ 			Rect bgPadding = new Rect();
+ 			if (backgroundDrawable.getPadding(bgPadding)) {
+-				userPaddingStart = UNDEFINED_PADDING;
+-				userPaddingEnd = UNDEFINED_PADDING;
++				int oldLeft = paddingLeft, oldRight = paddingRight;
+ 				if (layoutRtl) {
+ 					userPaddingLeftInitial = bgPadding.right;
+ 					userPaddingRightInitial = bgPadding.left;
+@@ -3467,10 +3467,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 					userPaddingRightInitial = bgPadding.right;
+ 				}
+ 				/* AOSP View.setBackgroundDrawable(): a background that brings another padding needs a new measure */
+-				boolean bgPaddingChanged = paddingLeft != userPaddingLeftInitial || paddingRight != userPaddingRightInitial
++				resolvePaddingValues();
++				boolean bgPaddingChanged = paddingLeft != oldLeft || paddingRight != oldRight
+ 				                           || paddingTop != bgPadding.top || paddingBottom != bgPadding.bottom;
+-				paddingLeft = userPaddingLeftInitial;
+-				paddingRight = userPaddingRightInitial;
+ 				paddingTop = bgPadding.top;
+ 				paddingBottom = bgPadding.bottom;
+ 				applyNativePadding();
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 16537c7..e09ce2a 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -13,7 +13,10 @@
+ #include <GLES2/gl2.h>
+ 
+ #include <drm/drm_fourcc.h>
++#include <errno.h>
++#include <poll.h>
+ #include <stdbool.h>
++#include <sys/eventfd.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ 
+@@ -141,6 +144,10 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface);
+ EGLSurface bionic_eglGetCurrentSurface(EGLint readdraw);
+ EGLImage bionic_eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib *attrib_list);
+ EGLImage bionic_eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
++EGLBoolean bionic_eglDestroyImageKHR(EGLDisplay dpy, EGLImage image);
++EGLSync bionic_eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib *attrib_list);
++EGLSync bionic_eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint *attrib_list);
++EGLint bionic_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSync sync);
+ 
+ /* EGL_ANDROID_get_native_client_buffer (eglGetNativeClientBufferANDROIDImpl()): the EGLClientBuffer of an
+  * AHardwareBuffer, for eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID); AOSP gives NULL for a NULL buffer (with
+@@ -202,6 +209,14 @@ void (*bionic_eglGetProcAddress(char const *procname))(void)
+ 		return (void (*)(void))bionic_eglCreateImageKHR;
+ 	if (!strcmp(procname, "eglCreateImage"))
+ 		return (void (*)(void))bionic_eglCreateImage;
++	if (!strcmp(procname, "eglDestroyImageKHR") || !strcmp(procname, "eglDestroyImage"))
++		return (void (*)(void))bionic_eglDestroyImageKHR;
++	if (!strcmp(procname, "eglCreateSyncKHR"))
++		return (void (*)(void))bionic_eglCreateSyncKHR;
++	if (!strcmp(procname, "eglCreateSync"))
++		return (void (*)(void))bionic_eglCreateSync;
++	if (!strcmp(procname, "eglDupNativeFenceFDANDROID"))
++		return (void (*)(void))bionic_eglDupNativeFenceFDANDROID;
+ 	if (!getenv("ATL_DIRECT_EGL")) {
+ 		if (!strcmp(procname, "eglSetDamageRegionKHR"))
+ 			return (void (*)(void))bionic_eglSetDamageRegionKHR;
+@@ -580,13 +595,56 @@ G_DEFINE_TYPE(ATLSurface, atl_surface, G_TYPE_OBJECT)
+ #define EGL_NATIVE_BUFFER_ANDROID 0x3140
+ #endif
+ 
+-/* the image of a buffer in the CPU's memory (no render node): a copy of its pixels in a texture of the current context */
++/* the images that stand for a buffer (AHardwareBuffer.egl_image) and the number of their users */
++struct shared_image {
++	EGLDisplay display;
++	int users;
++};
++static GHashTable *shared_images;
++static GMutex shared_images_lock;
++
++static EGLBoolean shared_image_unref(EGLImage image)
++{
++	EGLBoolean shared = EGL_FALSE;
++	EGLDisplay display = EGL_NO_DISPLAY;
++	g_mutex_lock(&shared_images_lock);
++	struct shared_image *entry = shared_images ? g_hash_table_lookup(shared_images, image) : NULL;
++	if (entry) {
++		shared = EGL_TRUE;
++		if (--entry->users == 0) {
++			display = entry->display;
++			g_hash_table_remove(shared_images, image);
++		}
++	}
++	g_mutex_unlock(&shared_images_lock);
++	if (display != EGL_NO_DISPLAY)
++		eglDestroyImage(display, image);
++	return shared;
++}
++
++void egl_image_unref(void *image)
++{
++	shared_image_unref(image);
++}
++
++/* The image of a buffer in the CPU's memory (no render node): a copy of its pixels in a texture of the current context.
++ * A buffer that only the GPU uses is this texture, so all its images are the same one. */
+ static EGLImage image_of_pixels(EGLDisplay dpy, struct AHardwareBuffer *ahb)
+ {
+ 	EGLContext context = eglGetCurrentContext();
+-	void *pixels;
++	void *pixels = NULL;
++	bool gpu_only = !(ahb->desc.usage & 0xff /* AHARDWAREBUFFER_USAGE_CPU_READ_MASK, _WRITE_MASK */);
++	if (gpu_only) {
++		g_mutex_lock(&shared_images_lock);
++		EGLImage image = ahb->egl_image;
++		if (image)
++			((struct shared_image *)g_hash_table_lookup(shared_images, image))->users++;
++		g_mutex_unlock(&shared_images_lock);
++		if (image)
++			return image;
++	}
+ 	if (context == EGL_NO_CONTEXT || (ahb->desc.format != 1 && ahb->desc.format != 2) /* RGBA, RGBX */ ||
+-	    AHardwareBuffer_lock(ahb, 3 /* AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN */, -1, NULL, &pixels))
++	    (!gpu_only && AHardwareBuffer_lock(ahb, 3 /* AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN */, -1, NULL, &pixels)))
+ 		return EGL_NO_IMAGE;
+ 	GLuint texture;
+ 	GLint bound, row_length, alignment, skip_pixels, skip_rows, unpack_buffer;
+@@ -604,19 +662,87 @@ static EGLImage image_of_pixels(EGLDisplay dpy, struct AHardwareBuffer *ahb)
+ 	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+ 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+ 	glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ahb->desc.width, ahb->desc.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++	GLenum format = gpu_only && ahb->desc.format == 2 /* RGBX */ ? GL_RGB : GL_RGBA;
++	glTexImage2D(GL_TEXTURE_2D, 0, format, ahb->desc.width, ahb->desc.height, 0, format, GL_UNSIGNED_BYTE, pixels);
+ 	glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
+ 	glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+ 	glPixelStorei(GL_UNPACK_SKIP_PIXELS, skip_pixels);
+ 	glPixelStorei(GL_UNPACK_SKIP_ROWS, skip_rows);
+ 	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack_buffer);
+ 	glBindTexture(GL_TEXTURE_2D, bound);
+-	AHardwareBuffer_unlock(ahb, NULL);
++	if (!gpu_only)
++		AHardwareBuffer_unlock(ahb, NULL);
+ 	EGLImage image = eglCreateImage(dpy, context, EGL_GL_TEXTURE_2D, (EGLClientBuffer)(uintptr_t)texture, NULL);
+ 	glDeleteTextures(1, &texture); /* the image keeps the pixels */
++	if (gpu_only && image != EGL_NO_IMAGE) {
++		struct shared_image *entry = g_new(struct shared_image, 1);
++		entry->display = dpy;
++		entry->users = 2; /* the buffer and the caller */
++		g_mutex_lock(&shared_images_lock);
++		if (!shared_images)
++			shared_images = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++		g_hash_table_insert(shared_images, image, entry);
++		ahb->egl_image = image;
++		g_mutex_unlock(&shared_images_lock);
++	}
+ 	return image;
+ }
+ 
++/* The drawing in a buffer that is a texture of this process goes into its memory, where another process can read it. In
++ * a context of its own, so that nothing changes in the one the app uses. */
++void egl_image_read_back(struct AHardwareBuffer *ahb)
++{
++	static GMutex context_lock;
++	static EGLDisplay display = EGL_NO_DISPLAY;
++	static EGLContext context;
++	static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_texture;
++	EGLDisplay image_display = EGL_NO_DISPLAY;
++	g_mutex_lock(&shared_images_lock);
++	EGLImage image = ahb->egl_image;
++	if (image)
++		image_display = ((struct shared_image *)g_hash_table_lookup(shared_images, image))->display;
++	g_mutex_unlock(&shared_images_lock);
++	if (!image)
++		return;
++
++	EGLenum api = eglQueryAPI();
++	EGLDisplay previous_display = eglGetCurrentDisplay();
++	EGLContext previous_context = eglGetCurrentContext();
++	EGLSurface draw = eglGetCurrentSurface(EGL_DRAW), read = eglGetCurrentSurface(EGL_READ);
++	eglBindAPI(EGL_OPENGL_ES_API);
++	g_mutex_lock(&context_lock);
++	if (display != image_display) {
++		display = image_display;
++		context = eglCreateContext(display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, (EGLint[]){EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE});
++		image_target_texture = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
++	}
++	if (!ahb->map) {
++		ahb->map = mmap(NULL, ahb->size, PROT_READ | PROT_WRITE, MAP_SHARED, ahb->fd, 0);
++		if (ahb->map == MAP_FAILED)
++			ahb->map = NULL;
++	}
++	if (ahb->map && context != EGL_NO_CONTEXT && eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
++		GLuint texture, framebuffer;
++		glGenTextures(1, &texture);
++		glBindTexture(GL_TEXTURE_2D, texture);
++		image_target_texture(GL_TEXTURE_2D, image);
++		glGenFramebuffers(1, &framebuffer);
++		glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++		glPixelStorei(GL_PACK_ROW_LENGTH, ahb->strides[0] / 4);
++		glReadPixels(0, 0, ahb->desc.width, ahb->desc.height, GL_RGBA, GL_UNSIGNED_BYTE, ahb->map);
++		glDeleteFramebuffers(1, &framebuffer);
++		glDeleteTextures(1, &texture);
++		eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
++	} else {
++		fprintf(stderr, "ASurfaceTransaction: the picture of a buffer can't be read (EGL error 0x%x)\n", eglGetError());
++	}
++	g_mutex_unlock(&context_lock);
++	eglBindAPI(api);
++	if (previous_context != EGL_NO_CONTEXT)
++		eglMakeCurrent(previous_display, draw, read, previous_context);
++}
++
+ EGLImage bionic_eglCreateImage(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib *attrib_list)
+ {
+ 	EGLAttrib attribs[64];
+@@ -681,9 +807,65 @@ EGLImage bionic_eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx, EGLenum target
+ 
+ EGLBoolean bionic_eglDestroyImageKHR(EGLDisplay dpy, EGLImage image)
+ {
++	if (shared_image_unref(image))
++		return EGL_TRUE;
+ 	return eglDestroyImage(dpy, image);
+ }
+ 
++/* EGL_ANDROID_native_fence_sync, which every Android device has and Chromium takes for granted, where the desktop's EGL
++ * lacks it (Mesa's software OpenGL): the drawing is finished at once, so the fence is an ordinary one that has been
++ * passed, and its file descriptor one that is always ready (an eventfd with a value; fences are waited for with poll()) */
++static bool has_native_fences(EGLDisplay dpy)
++{
++	const char *extensions = eglQueryString(dpy, EGL_EXTENSIONS);
++	return extensions && strstr(extensions, "EGL_ANDROID_native_fence_sync");
++}
++
++EGLSync bionic_eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib *attrib_list)
++{
++	if (type != EGL_SYNC_NATIVE_FENCE_ANDROID || has_native_fences(dpy))
++		return eglCreateSync(dpy, type, attrib_list);
++	int fd = EGL_NO_NATIVE_FENCE_FD_ANDROID;
++	for (const EGLAttrib *a = attrib_list; a && a[0] != EGL_NONE; a += 2)
++		if (a[0] == EGL_SYNC_NATIVE_FENCE_FD_ANDROID)
++			fd = a[1];
++	if (fd == EGL_NO_NATIVE_FENCE_FD_ANDROID)
++		glFinish();
++	EGLSync sync = eglCreateSync(dpy, EGL_SYNC_FENCE, NULL);
++	if (sync != EGL_NO_SYNC && fd != EGL_NO_NATIVE_FENCE_FD_ANDROID) {
++		struct pollfd pfd = {.fd = fd, .events = POLLIN};
++		while (poll(&pfd, 1, -1) < 0 && errno == EINTR)
++			;
++		close(fd); /* the sync takes it over */
++	}
++	return sync;
++}
++
++EGLSync bionic_eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint *attrib_list)
++{
++	EGLAttrib attribs[16];
++	int n = 0;
++	for (; attrib_list && attrib_list[0] != EGL_NONE && n < 14; attrib_list += 2) {
++		attribs[n++] = attrib_list[0];
++		attribs[n++] = attrib_list[1];
++	}
++	attribs[n] = EGL_NONE;
++	return bionic_eglCreateSync(dpy, type, attribs);
++}
++
++EGLint bionic_eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSync sync)
++{
++	if (!has_native_fences(dpy))
++		return eventfd(1, EFD_CLOEXEC);
++	PFNEGLDUPNATIVEFENCEFDANDROIDPROC host = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
++	return host ? host(dpy, sync) : EGL_NO_NATIVE_FENCE_FD_ANDROID;
++}
++
++EGLBoolean bionic_eglDestroyImage(EGLDisplay dpy, EGLImage image)
++{
++	return bionic_eglDestroyImageKHR(dpy, image);
++}
++
+ EGLSurface bionic_eglCreateWindowSurface(EGLDisplay display, EGLConfig config, struct ANativeWindow *native_window, EGLint const *attrib_list)
+ {
+ 	// better than crashing (TODO: check if apps try to use the NULL value anyway)
+@@ -1036,6 +1218,10 @@ static struct consumer_slot *consumer_dequeue(ATLSurface *atl_surface, int width
+ 	slot->ahb = NULL;
+ 	AHardwareBuffer_Desc desc = {.width = width, .height = height, .layers = 1, .format = atl_surface->consumer_format, .usage = atl_surface->consumer_usage};
+ 	int error = AHardwareBuffer_allocate(&desc, &slot->ahb);
++	if (!error && !slot->ahb->dmabuf) {
++		AHardwareBuffer_release(slot->ahb);
++		error = -1;
++	}
+ 	if (error && (desc.format == 1 || desc.format == 2) /* RGBA, RGBX */) {
+ 		/* without a render node the consumer gets a buffer in the CPU's memory, see consumer_read_back() */
+ 		desc.usage = 0x33; /* AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | CPU_WRITE_OFTEN */
+@@ -1063,7 +1249,7 @@ static struct consumer_slot *consumer_dequeue(ATLSurface *atl_surface, int width
+ 	glBindTexture(GL_TEXTURE_2D, slot->gl_texture);
+ 	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+ 	glBindTexture(GL_TEXTURE_2D, previous_texture);
+-	eglDestroyImage(eglGetCurrentDisplay(), image); /* the texture keeps the buffer */
++	bionic_eglDestroyImageKHR(eglGetCurrentDisplay(), image); /* the texture keeps the buffer */
+ 	glGenFramebuffers(1, &slot->gl_framebuffer);
+ 	glBindFramebuffer(GL_FRAMEBUFFER, slot->gl_framebuffer);
+ 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, slot->gl_texture, 0);
+diff --git a/src/libandroid/hardware_buffer.c b/src/libandroid/hardware_buffer.c
+index 1c9f8da..71fe572 100644
+--- a/src/libandroid/hardware_buffer.c
++++ b/src/libandroid/hardware_buffer.c
+@@ -30,6 +30,7 @@
+ #include <drm/drm_fourcc.h>
+ #include <linux/dma-buf.h>
+ 
++#include <EGL/egl.h>
+ #include <jni.h>
+ 
+ #include "hardware_buffer.h"
+@@ -343,6 +344,18 @@ static struct AHardwareBuffer *buffer_new(const AHardwareBuffer_Desc *desc)
+ 	return buffer;
+ }
+ 
++/* Without a render node there is no memory that the GPU's users share, but Mesa's software OpenGL can draw into a
++ * texture and read it: enough for a program that hands buffers around in its own OpenGL contexts (Chromium). Others,
++ * like users of Vulkan, are told that there is no such buffer and take another way. */
++static bool texture_will_do(const AHardwareBuffer_Desc *desc)
++{
++	return !gbm_device() && desc->layers == 1 &&
++	       (desc->format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM || desc->format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM) &&
++	       !(desc->usage & (USAGE_GPU_DATA_BUFFER | USAGE_PROTECTED_CONTENT | USAGE_GPU_CUBE_MAP | USAGE_GPU_MIPMAP_COMPLETE)) &&
++	       !((desc->usage & USAGE_GPU_FRAMEBUFFER) && (desc->usage & (USAGE_CPU_READ_MASK | USAGE_CPU_WRITE_MASK))) &&
++	       eglGetCurrentContext() != EGL_NO_CONTEXT;
++}
++
+ static int allocate(const AHardwareBuffer_Desc *desc, struct AHardwareBuffer **out)
+ {
+ 	const struct format_info *fi = format_info(desc->format);
+@@ -372,7 +385,7 @@ static int allocate(const AHardwareBuffer_Desc *desc, struct AHardwareBuffer **o
+ 		buffer->dmabuf = true;
+ 		buffer->desc.stride = buffer->strides[0] / fi->bpp;
+ 		buffer->size = lseek(buffer->fd, 0, SEEK_END);
+-	} else if (gpu) {
++	} else if (gpu && !texture_will_do(desc)) {
+ 		free(buffer);
+ 		return gbm_possible ? NO_MEMORY : INVALID_OPERATION;
+ 	} else {
+@@ -456,6 +469,8 @@ int AHardwareBuffer_isSupported(const AHardwareBuffer_Desc *desc)
+ 		return 0;
+ 	if (!(desc->usage & USAGE_GPU_ANY))
+ 		return 1;
++	if (texture_will_do(desc))
++		return 1;
+ 	if (desc->layers != 1 || (desc->usage & (USAGE_GPU_DATA_BUFFER | USAGE_PROTECTED_CONTENT | USAGE_GPU_CUBE_MAP)) || !gbm_device())
+ 		return 0;
+ 	return gbm.is_format_supported(gbm.dev, fi->drm_format, gbm_flags(desc->usage)) ? 1 : 0;
+@@ -471,6 +486,8 @@ void AHardwareBuffer_release(struct AHardwareBuffer *buffer)
+ {
+ 	if (!buffer || atomic_fetch_sub(&buffer->refcount, 1) != 1)
+ 		return;
++	if (buffer->egl_image)
++		egl_image_unref(buffer->egl_image);
+ 	if (buffer->map)
+ 		munmap(buffer->map, buffer->size);
+ 	if (buffer->fd >= 0)
+diff --git a/src/libandroid/hardware_buffer.h b/src/libandroid/hardware_buffer.h
+index d95b3e9..43f2f8c 100644
+--- a/src/libandroid/hardware_buffer.h
++++ b/src/libandroid/hardware_buffer.h
+@@ -91,8 +91,14 @@ struct AHardwareBuffer {
+ 	struct native_handle *native_handle;
+ 	void (*destroy)(void *data); /* ahb_from_dmabuf(): frees what keeps the memory (a decoder's frame) */
+ 	void *destroy_data;
++	void *egl_image; /* where there is no render node: the texture that only the GPU uses, see image_of_pixels() */
+ };
+ 
++/* egl.c: the buffer is gone, its image goes with the last user */
++void egl_image_unref(void *image);
++/* egl.c: what was drawn into the buffer's image goes into the buffer's memory (no effect on other buffers) */
++void egl_image_read_back(struct AHardwareBuffer *buffer);
++
+ void AHardwareBuffer_acquire(struct AHardwareBuffer *buffer);
+ void AHardwareBuffer_release(struct AHardwareBuffer *buffer);
+ int AHardwareBuffer_lock(struct AHardwareBuffer *buffer, uint64_t usage, int32_t fence, const ARect *rect, void **outVirtualAddress);
+diff --git a/src/libandroid/surface_control.c b/src/libandroid/surface_control.c
+index 52dcc36..6bf87ae 100644
+--- a/src/libandroid/surface_control.c
++++ b/src/libandroid/surface_control.c
+@@ -832,9 +832,9 @@ static void show_frame(struct display *display, struct ASurfaceControl **all, si
+ 			AHardwareBuffer_acquire(buffer);
+ 			s->buffer = buffer;
+ 			struct atl_surface_msg msg = {.type = ATL_SURFACE_MSG_BUFFER, .index = slot, .width = buffer->desc.width, .height = buffer->desc.height,
+-			                              .stride = buffer->strides[0], .offset = buffer->offsets[0], .fourcc = buffer->drm_format,
++			                              .stride = buffer->strides[0], .offset = buffer->offsets[0], .fourcc = buffer->dmabuf ? buffer->drm_format : 0,
+ 			                              .modifier = buffer->modifier, .top_first = 1};
+-			if (buffer->drm_format == DRM_FORMAT_NV12 || buffer->drm_format == DRM_FORMAT_P010) {
++			if (buffer->dmabuf && (buffer->drm_format == DRM_FORMAT_NV12 || buffer->drm_format == DRM_FORMAT_P010)) {
+ 				/* a video frame (MediaCodec through an ImageReader): both planes and the YUV matrix and range
+ 				 * of the data space (ADataSpace STANDARD_*, RANGE_FULL; BT.709 limited without one) */
+ 				int standard = (sc->dataspace >> 16) & 63;
+@@ -910,8 +910,11 @@ void ASurfaceTransaction_apply(struct ASurfaceTransaction *t)
+ 	CHECK_NOT_NULL(t);
+ 	int64_t latch = now_ns();
+ 	/* the buffers are shown once the GPU finished them (AOSP latches a buffer when its acquire fence signals) */
+-	for (size_t i = 0; i < t->n_changes; i++)
++	for (size_t i = 0; i < t->n_changes; i++) {
+ 		wait_fence(t->changes[i].fence);
++		if (t->changes[i].buffer)
++			egl_image_read_back(t->changes[i].buffer);
++	}
+ 
+ 	g_mutex_lock(&lock);
+ 	struct pending *replaced = NULL; /* waits for the buffers this transaction replaces */
