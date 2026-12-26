@@ -1,0 +1,1248 @@
+From 0ca91417c49f592d488c811358e32367d0afdc56 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 08:08:10 +0000
+Subject: [PATCH] Tiles: one picture in memory, only what shows, exact places;
+ lambdas as real classes
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../graphics/android_atl_CairoCanvas.c        |   6 +-
+ .../graphics/android_atl_GskCanvas.c          |  35 +-
+ src/api-impl-jni/util.c                       | 141 +++++++-
+ src/api-impl-jni/util.h                       |   2 +
+ src/api-impl-jni/widgets/WrapperWidget.c      |   3 +
+ src/api-impl/android/atl/CairoCanvas.java     |   4 +-
+ src/api-impl/android/atl/GskCanvas.java       | 196 ++++++++++-
+ src/api-impl/android/graphics/Canvas.java     |  41 ++-
+ src/api-impl/android/graphics/Paint.java      |   5 +
+ src/api-impl/android/view/Surface.java        |   1 +
+ src/api-impl/android/view/SurfaceView.java    |   1 +
+ tools/jni_upcall_gen/build.py                 |   1 +
+ tools/jni_upcall_gen/meson.build              |   4 +-
+ tools/jni_upcall_gen/src/LambdaClasses.java   | 312 ++++++++++++++++++
+ .../src/StubHitsInstrumenter.java             |  33 +-
+ 15 files changed, 712 insertions(+), 73 deletions(-)
+ create mode 100644 tools/jni_upcall_gen/src/LambdaClasses.java
+
+diff --git a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+index 1472f1b..ef1ec16 100644
+--- a/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_CairoCanvas.c
+@@ -538,7 +538,7 @@ static void paint_image(cairo_t *cr, cairo_pattern_t *pattern, cairo_surface_t *
+ /* drawBitmap(): the source rectangle of the image scaled into the destination rectangle, sampled like hwui
+  * (Paint.sampling(): bilinear with FILTER_BITMAP_FLAG, else nearest; SkCanvas::kFast_SrcRectConstraint, so the
+  * filter may read pixels around the source rectangle) */
+-static void draw_image(struct canvas *c, cairo_surface_t *image, int x, int y, int width, int height, int src_x, int src_y, int src_width, int src_height, struct AndroidPaint *paint)
++static void draw_image(struct canvas *c, cairo_surface_t *image, float x, float y, float width, float height, int src_x, int src_y, int src_width, int src_height, struct AndroidPaint *paint)
+ {
+ 	cairo_t *cr = c->cr;
+ 	if (src_width <= 0 || src_height <= 0 || width <= 0 || height <= 0)
+@@ -563,13 +563,13 @@ static void draw_image(struct canvas *c, cairo_surface_t *image, int x, int y, i
+ 	end_draw(c, paint, group, false);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawBitmap__JJIIIIJ(JNIEnv *env, jobject this, jlong canvas_ptr, jlong surface_ptr, jint x, jint y, jint width, jint height, jlong paint_ptr)
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawBitmap__JJFFFFJ(JNIEnv *env, jobject this, jlong canvas_ptr, jlong surface_ptr, jfloat x, jfloat y, jfloat width, jfloat height, jlong paint_ptr)
+ {
+ 	cairo_surface_t *image = _PTR(surface_ptr);
+ 	draw_image(_PTR(canvas_ptr), image, x, y, width, height, 0, 0, cairo_image_surface_get_width(image), cairo_image_surface_get_height(image), _PTR(paint_ptr));
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawBitmap__JJIIIIIIIIJ(JNIEnv *env, jobject this, jlong canvas_ptr, jlong surface_ptr, jint x, jint y, jint width, jint height, jint src_x, jint src_y, jint src_width, jint src_height, jlong paint_ptr)
++JNIEXPORT void JNICALL Java_android_atl_CairoCanvas_native_1drawBitmap__JJFFFFIIIIJ(JNIEnv *env, jobject this, jlong canvas_ptr, jlong surface_ptr, jfloat x, jfloat y, jfloat width, jfloat height, jint src_x, jint src_y, jint src_width, jint src_height, jlong paint_ptr)
+ {
+ 	draw_image(_PTR(canvas_ptr), _PTR(surface_ptr), x, y, width, height, src_x, src_y, src_width, src_height, _PTR(paint_ptr));
+ }
+diff --git a/src/api-impl-jni/graphics/android_atl_GskCanvas.c b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+index 7222311..c66074a 100644
+--- a/src/api-impl-jni/graphics/android_atl_GskCanvas.c
++++ b/src/api-impl-jni/graphics/android_atl_GskCanvas.c
+@@ -32,7 +32,12 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1set_1bitmap_1scale(JNI
+ 	atl_snapshot_texture_scale(scale_x, scale_y);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawBitmap__JJIIIIJ(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong texture_ptr, jint x, jint y, jint width, jint height, jlong paint_ptr)
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1set_1bitmap_1nearest(JNIEnv *env, jclass this_class)
++{
++	atl_snapshot_texture_nearest();
++}
++
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawBitmap__JJFFFFJ(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong texture_ptr, jfloat x, jfloat y, jfloat width, jfloat height, jlong paint_ptr)
+ {
+ 	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
+ 	GdkTexture *texture = GDK_TEXTURE(_PTR(texture_ptr));
+@@ -47,7 +52,7 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawBitmap__JJIIIIJ(JN
+ 		gtk_snapshot_pop(snapshot);
+ }
+ 
+-JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawBitmap__JJIIIIIIIIJ(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong texture_ptr, jint x, jint y, jint width, jint height, jint src_x, jint src_y, jint src_width, jint src_height, jlong paint_ptr)
++JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawBitmap__JJFFFFIIIIJ(JNIEnv *env, jclass this_class, jlong snapshot_ptr, jlong texture_ptr, jfloat x, jfloat y, jfloat width, jfloat height, jint src_x, jint src_y, jint src_width, jint src_height, jlong paint_ptr)
+ {
+ 	GdkSnapshot *snapshot = (GdkSnapshot *)_PTR(snapshot_ptr);
+ 	GdkTexture *texture = GDK_TEXTURE(_PTR(texture_ptr));
+@@ -55,15 +60,23 @@ JNIEXPORT void JNICALL Java_android_atl_GskCanvas_native_1drawBitmap__JJIIIIIIII
+ 	if (paint->use_color_filter) {
+ 		gtk_snapshot_push_color_matrix(snapshot, &paint->color_matrix, &paint->color_offset);
+ 	}
+-	gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(x, y, width, height));
+-	float xscale = width / (float)src_width;
+-	float yscale = height / (float)src_height;
+-	float scaled_width = gdk_texture_get_width(texture) * xscale;
+-	float scaled_height = gdk_texture_get_height(texture) * yscale;
+-	push_paint_alpha(snapshot, paint);
+-	atl_snapshot_append_texture(snapshot, texture, &GRAPHENE_RECT_INIT(x - src_x * xscale, y - src_y * yscale, scaled_width, scaled_height));
+-	pop_paint_alpha(snapshot, paint);
+-	gtk_snapshot_pop(snapshot);
++	GdkTexture *part = atl_texture_part(texture, src_x, src_y, src_width, src_height);
++	if (part) {
++		push_paint_alpha(snapshot, paint);
++		atl_snapshot_append_texture(snapshot, part, &GRAPHENE_RECT_INIT(x, y, width, height));
++		pop_paint_alpha(snapshot, paint);
++		g_object_unref(part);
++	} else {
++		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(x, y, width, height));
++		float xscale = width / (float)src_width;
++		float yscale = height / (float)src_height;
++		float scaled_width = gdk_texture_get_width(texture) * xscale;
++		float scaled_height = gdk_texture_get_height(texture) * yscale;
++		push_paint_alpha(snapshot, paint);
++		atl_snapshot_append_texture(snapshot, texture, &GRAPHENE_RECT_INIT(x - src_x * xscale, y - src_y * yscale, scaled_width, scaled_height));
++		pop_paint_alpha(snapshot, paint);
++		gtk_snapshot_pop(snapshot);
++	}
+ 	if (paint->use_color_filter)
+ 		gtk_snapshot_pop(snapshot);
+ }
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index ee23a39..afdc28b 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -451,6 +451,14 @@ void atl_snapshot_texture_scale(float scale_x, float scale_y)
+ 	next_texture_scale[1] = scale_y * MAX(atl_display_info.scale_factor, 1);
+ }
+ 
++/* the next atl_snapshot_append_texture() in this thread enlarges pixels to squares (a Paint without FILTER_BITMAP_FLAG) */
++static __thread gboolean next_texture_nearest;
++
++void atl_snapshot_texture_nearest(void)
++{
++	next_texture_nearest = TRUE;
++}
++
+ gboolean atl_snapshot_wants_texture_scale(void)
+ {
+ 	return draws_with_cairo();
+@@ -467,6 +475,24 @@ cairo_t *atl_snapshot_append_cairo(GtkSnapshot *snapshot, const graphene_rect_t
+ 	return cr;
+ }
+ 
++/* the pixels of a texture in one of cairo's formats as a surface */
++static cairo_surface_t *texture_surface(GdkTexture *texture)
++{
++	/* the downloader hands out the texture's own bytes when no conversion is needed */
++	GdkMemoryFormat format = gdk_texture_get_format(texture);
++	GdkTextureDownloader *downloader = gdk_texture_downloader_new(texture);
++	gdk_texture_downloader_set_format(downloader, format);
++	gsize stride;
++	GBytes *bytes = gdk_texture_downloader_download_bytes(downloader, &stride);
++	gdk_texture_downloader_free(downloader);
++	cairo_surface_t *surface = cairo_image_surface_create_for_data((guchar *)g_bytes_get_data(bytes, NULL),
++	                                                               format == GDK_MEMORY_B8G8R8X8 ? CAIRO_FORMAT_RGB24 : CAIRO_FORMAT_ARGB32,
++	                                                               gdk_texture_get_width(texture), gdk_texture_get_height(texture), stride);
++	static const cairo_user_data_key_t bytes_key;
++	cairo_surface_set_user_data(surface, &bytes_key, bytes, (cairo_destroy_func_t)g_bytes_unref);
++	return surface;
++}
++
+ /* gtk_snapshot_append_texture(), which draws nothing for a rectangle without a size (cairo stops drawing the whole
+  * window for such a one). GSK's cairo renderer copies and converts all pixels of a texture each time it draws a part
+  * of it; a picture of some size is drawn from its pixels instead. */
+@@ -475,14 +501,19 @@ void atl_snapshot_append_texture(GtkSnapshot *snapshot, GdkTexture *texture, con
+ 	float w = bounds->size.width, h = bounds->size.height;
+ 	float scale_x = next_texture_scale[0], scale_y = next_texture_scale[1];
+ 	next_texture_scale[0] = next_texture_scale[1] = 0;
++	gboolean nearest = next_texture_nearest;
++	next_texture_nearest = FALSE;
+ 	int width = gdk_texture_get_width(texture), height = gdk_texture_get_height(texture);
+ 	if (!(w > 0 && h > 0 && isfinite(w) && isfinite(h) && isfinite(bounds->origin.x) && isfinite(bounds->origin.y)))
+ 		return;
+ 	if (scale_x > 0 && scale_y > 0 && MIN(w * scale_x, h * scale_y) < 0.01f) // nor for such a small one: cairo's number format overflows
+ 		return;
+-	if (!draws_with_cairo() || !GDK_IS_MEMORY_TEXTURE(texture) || (gint64)width * height < CAIRO_SURFACE_MIN_PIXELS
++	if (!draws_with_cairo() || !GDK_IS_MEMORY_TEXTURE(texture) || ((gint64)width * height < CAIRO_SURFACE_MIN_PIXELS && !nearest)
+ 	    || width > G_MAXSHORT || height > G_MAXSHORT || G_BYTE_ORDER != G_LITTLE_ENDIAN) {
+-		gtk_snapshot_append_texture(snapshot, texture, bounds);
++		if (nearest)
++			gtk_snapshot_append_scaled_texture(snapshot, texture, GSK_SCALING_FILTER_NEAREST, bounds);
++		else
++			gtk_snapshot_append_texture(snapshot, texture, bounds);
+ 		return;
+ 	}
+ 
+@@ -519,26 +550,27 @@ void atl_snapshot_append_texture(GtkSnapshot *snapshot, GdkTexture *texture, con
+ 	}
+ 	g_mutex_unlock(&mutex);
+ 
+-	/* the downloader hands out the texture's own bytes when no conversion is needed */
+-	GdkMemoryFormat format = gdk_texture_get_format(pixels);
+-	GdkTextureDownloader *downloader = gdk_texture_downloader_new(pixels);
+-	gdk_texture_downloader_set_format(downloader, format);
+-	gsize stride;
+-	GBytes *bytes = gdk_texture_downloader_download_bytes(downloader, &stride);
+-	gdk_texture_downloader_free(downloader);
+-	cairo_surface_t *surface = cairo_image_surface_create_for_data((guchar *)g_bytes_get_data(bytes, NULL),
+-	                                                               format == GDK_MEMORY_B8G8R8X8 ? CAIRO_FORMAT_RGB24 : CAIRO_FORMAT_ARGB32,
+-	                                                               gdk_texture_get_width(pixels), gdk_texture_get_height(pixels), stride);
+-	static const cairo_user_data_key_t bytes_key, texture_key;
+-	cairo_surface_set_user_data(surface, &bytes_key, bytes, (cairo_destroy_func_t)g_bytes_unref);
+-	cairo_surface_set_user_data(surface, &texture_key, pixels, g_object_unref);
+-
+ 	cairo_t *cr = atl_snapshot_append_cairo(snapshot, bounds);
++	static const cairo_user_data_key_t pixels_key;
++	cairo_surface_set_user_data(cairo_get_target(cr), &pixels_key, g_object_ref(pixels), g_object_unref);
++	/* The node records a snapshot of the surface, and cairo copies all pixels for its snapshots once the surface goes
++	 * away. So the texture keeps one surface for all places that show it, in every frame. */
++	static GMutex surface_mutex;
++	const GQuark surface_quark = g_quark_from_static_string("atl-cairo-surface");
++	g_mutex_lock(&surface_mutex);
++	cairo_surface_t *surface = g_object_get_qdata(G_OBJECT(pixels), surface_quark);
++	if (!surface) {
++		surface = texture_surface(pixels);
++		g_object_set_qdata_full(G_OBJECT(pixels), surface_quark, surface, (GDestroyNotify)cairo_surface_destroy);
++	}
+ 	cairo_pattern_t *pattern = cairo_pattern_create_for_surface(surface);
+-	cairo_surface_destroy(surface);
+ 	cairo_pattern_set_extend(pattern, CAIRO_EXTEND_PAD);
+-	if (scale_x > 0) // the default looks at more pixels to make a picture smaller, which the copy has done
++	if (nearest) {
++		cairo_pattern_set_filter(pattern, CAIRO_FILTER_NEAREST);
++		cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE); // else lines show between tiles that do not end at whole pixels
++	} else if (scale_x > 0) { // the default looks at more pixels to make a picture smaller, which the copy has done
+ 		cairo_pattern_set_filter(pattern, CAIRO_FILTER_BILINEAR);
++	}
+ 	cairo_matrix_t matrix;
+ 	cairo_matrix_init_scale(&matrix, gdk_texture_get_width(pixels) / w, gdk_texture_get_height(pixels) / h);
+ 	cairo_matrix_translate(&matrix, -bounds->origin.x, -bounds->origin.y);
+@@ -548,6 +580,79 @@ void atl_snapshot_append_texture(GtkSnapshot *snapshot, GdkTexture *texture, con
+ 	cairo_rectangle(cr, bounds->origin.x, bounds->origin.y, w, h);
+ 	cairo_fill(cr);
+ 	cairo_destroy(cr);
++	g_mutex_unlock(&surface_mutex);
++	g_object_unref(pixels);
++}
++
++struct texture_part {
++	int x, y, width, height;
++};
++
++static guint texture_part_hash(gconstpointer key)
++{
++	const struct texture_part *part = key;
++	return ((part->x * 31u + part->y) * 31u + part->width) * 31u + part->height;
++}
++
++static gboolean texture_part_equal(gconstpointer a, gconstpointer b)
++{
++	return !memcmp(a, b, sizeof(struct texture_part));
++}
++
++#define MAX_TEXTURE_PARTS 4096
++
++/* A small part of a texture as a texture of its own on the same pixels, for maps of tiles from one picture: GSK's
++ * cairo renderer goes through all pixels of a texture for each place that shows a part of it. The same part is the
++ * same texture in the next frame, so GSK sees what has not changed. NULL: draw the whole texture under a clip. A new
++ * reference. */
++GdkTexture *atl_texture_part(GdkTexture *texture, int x, int y, int width, int height)
++{
++	if (!draws_with_cairo() || !GDK_IS_MEMORY_TEXTURE(texture) || width <= 0 || height <= 0
++	    || (gint64)width * height >= CAIRO_SURFACE_MIN_PIXELS || x < 0 || y < 0
++	    || x > gdk_texture_get_width(texture) - width || y > gdk_texture_get_height(texture) - height)
++		return NULL;
++	GdkMemoryFormat format = gdk_texture_get_format(texture);
++	switch (format) {
++		case GDK_MEMORY_B8G8R8A8_PREMULTIPLIED:
++		case GDK_MEMORY_R8G8B8A8_PREMULTIPLIED:
++		case GDK_MEMORY_B8G8R8A8:
++		case GDK_MEMORY_R8G8B8A8:
++		case GDK_MEMORY_B8G8R8X8:
++		case GDK_MEMORY_R8G8B8X8:
++			break;
++		default:
++			return NULL;
++	}
++
++	static GMutex mutex;
++	const GQuark quark = g_quark_from_static_string("atl-texture-parts");
++	const struct texture_part key = {x, y, width, height};
++	g_mutex_lock(&mutex);
++	GHashTable *parts = g_object_get_qdata(G_OBJECT(texture), quark);
++	if (!parts) {
++		parts = g_hash_table_new_full(texture_part_hash, texture_part_equal, g_free, g_object_unref);
++		g_object_set_qdata_full(G_OBJECT(texture), quark, parts, (GDestroyNotify)g_hash_table_unref);
++	}
++	GdkTexture *part = g_hash_table_lookup(parts, &key);
++	if (part) {
++		g_object_ref(part);
++	} else {
++		/* the downloader hands out the texture's own bytes when no conversion is needed */
++		GdkTextureDownloader *downloader = gdk_texture_downloader_new(texture);
++		gdk_texture_downloader_set_format(downloader, format);
++		gsize stride;
++		GBytes *bytes = gdk_texture_downloader_download_bytes(downloader, &stride);
++		gdk_texture_downloader_free(downloader);
++		GBytes *part_bytes = g_bytes_new_from_bytes(bytes, y * stride + x * 4, (height - 1) * stride + width * 4);
++		g_bytes_unref(bytes);
++		part = gdk_memory_texture_new(width, height, format, part_bytes, stride);
++		g_bytes_unref(part_bytes);
++		if (g_hash_table_size(parts) >= MAX_TEXTURE_PARTS)
++			g_hash_table_remove_all(parts);
++		g_hash_table_insert(parts, g_memdup2(&key, sizeof(key)), g_object_ref(part));
++	}
++	g_mutex_unlock(&mutex);
++	return part;
+ }
+ 
+ /* The PangoContext for text in the current thread. Pango font maps are not thread-safe: only the main thread uses
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 4c3f136..e2420d2 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -78,6 +78,8 @@ cairo_t *atl_snapshot_append_cairo(GtkSnapshot *snapshot, const graphene_rect_t
+ void atl_snapshot_append_texture(GtkSnapshot *snapshot, GdkTexture *texture, const graphene_rect_t *bounds);
+ void atl_snapshot_texture_scale(float scale_x, float scale_y);
+ gboolean atl_snapshot_wants_texture_scale(void);
++void atl_snapshot_texture_nearest(void);
++GdkTexture *atl_texture_part(GdkTexture *texture, int x, int y, int width, int height);
+ GdkTexture *atl_texture_for_renderer(GdkTexture *texture);
+ /* the factor of a scaling: with NaN or infinity cairo stops drawing the whole window */
+ static inline float atl_scale(float factor)
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 0a1d9d1..e5de0c6 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -568,6 +568,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 	}
+ 	/* AOSP order: the bounds (if the parent clips its children), the clip bounds, the outline */
+ 	int clips = 0;
++	gboolean clips_bounds = FALSE;
+ 	gboolean effect_moves = wrapper->effect_offset.x != 0 || wrapper->effect_offset.y != 0;
+ 	if (effect_moves) {
+ 		gtk_snapshot_save(snapshot);
+@@ -582,6 +583,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 	if ((wrapper->laid_out || (wrapper->real_height > 0 && wrapper->real_width > 0)) && parent_clips_children(widget)) {
+ 		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(0, 0, wrapper->real_width, wrapper->real_height));
+ 		clips++;
++		clips_bounds = TRUE;
+ 	}
+ 	if (wrapper->has_clip_bounds) {
+ 		gtk_snapshot_push_clip(snapshot, &wrapper->clip_bounds);
+@@ -610,6 +612,7 @@ static void wrapper_widget_snapshot(GtkWidget *widget, GdkSnapshot *snapshot)
+ 		/* AOSP: the view records into a canvas of its own size (Canvas.getWidth()/getHeight()) */
+ 		_SET_INT_FIELD(wrapper->canvas, "width", wrapper->real_width);
+ 		_SET_INT_FIELD(wrapper->canvas, "height", wrapper->real_height);
++		_SET_BOOL_FIELD(wrapper->canvas, "clipped", clips_bounds);
+ 		_SET_BOOL_FIELD(wrapper->canvas, "drew_render_node", FALSE);
+ 		J__View__drawWithLayer(env, wrapper->jobj, wrapper->canvas);
+ 		if ((*env)->ExceptionCheck(env)) {
+diff --git a/src/api-impl/android/atl/CairoCanvas.java b/src/api-impl/android/atl/CairoCanvas.java
+index 0a08cfe..b36a846 100644
+--- a/src/api-impl/android/atl/CairoCanvas.java
++++ b/src/api-impl/android/atl/CairoCanvas.java
+@@ -78,8 +78,8 @@ public class CairoCanvas extends GskCanvas {
+ 	private static native void native_destroy(long canvas);
+ 	private static native void native_setPaint(long canvas, int mode, boolean antialias, boolean filter);
+ 
+-	@Override protected native void native_drawBitmap(long canvas, long surface, int x, int y, int width, int height, long paint);
+-	@Override protected native void native_drawBitmap(long canvas, long surface, int x, int y, int width, int height, int src_x, int src_y, int src_width, int src_height, long paint);
++	@Override protected native void native_drawBitmap(long canvas, long surface, float x, float y, float width, float height, long paint);
++	@Override protected native void native_drawBitmap(long canvas, long surface, float x, float y, float width, float height, int src_x, int src_y, int src_width, int src_height, long paint);
+ 	@Override protected native void native_drawRect(long canvas, float left, float top, float right, float bottom, long paint);
+ 	@Override protected native void native_strokeRect(long canvas, float left, float top, float right, float bottom, long paint);
+ 	@Override protected native void native_drawPath(long canvas, long path, int fill_rule, boolean inverse, long paint);
+diff --git a/src/api-impl/android/atl/GskCanvas.java b/src/api-impl/android/atl/GskCanvas.java
+index 6c4e0f4..c1574ad 100644
+--- a/src/api-impl/android/atl/GskCanvas.java
++++ b/src/api-impl/android/atl/GskCanvas.java
+@@ -27,6 +27,14 @@ public class GskCanvas extends DisplayListCanvas {
+ 	/* AOSP RecordingCanvas: the size of what is recorded (the view or render node), set before drawing */
+ 	public int width = 0;
+ 	public int height = 0;
++	/* nothing that is drawn outside of that size shows: the parent clips its children, or it is a surface */
++	public boolean clipped = false;
++	/* the clip of each save level in the coordinates of the view, null for the size above */
++	private final java.util.ArrayList<RectF> clip_stack = new java.util.ArrayList<>();
++	/* the current matrix and the clip seen through it; valid until one of the two changes */
++	private final float[] matrix_values = new float[9];
++	private final RectF local_clip = new RectF();
++	private boolean local_valid;
+ 	private static Boolean can_composite;
+ 
+ 	/* GTK >= 4.22: Porter-Duff modes are drawn with GSK composite nodes */
+@@ -47,6 +55,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 	public GskCanvas(long snapshot) {
+ 		this.snapshot = snapshot;
+ 		state_stack.push(new Matrix());
++		clip_stack.add(null);
+ 		/* the unit of a GTK snapshot is a logical pixel, which ATL gives the device density */
+ 		setDensity(android.util.DisplayMetrics.DENSITY_DEVICE);
+ 	}
+@@ -66,6 +75,16 @@ public class GskCanvas extends DisplayListCanvas {
+ 	 * that draws with this canvas has drawn. */
+ 	@Export
+ 	public void finishRecording(Object owner) {
++		try {
++			closeRecording(owner);
++		} finally {
++			state_stack.peek().reset();
++			clip_stack.set(clip_stack.size() - 1, null);
++			local_valid = false;
++		}
++	}
++
++	private void closeRecording(Object owner) {
+ 		int saves = getSaveCount() - 1;
+ 		int clips = (push_history != null && push_history.length > 1) ? push_history[1] : 0;
+ 		if (saves == 0 && clips == 0)
+@@ -97,6 +116,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 	public int save() {
+ 		native_save(snapshot);
+ 		state_stack.push(new Matrix(state_stack.peek()));
++		clip_stack.add(clip_stack.get(clip_stack.size() - 1));
+ 		return getSaveCount() - 1;
+ 	}
+ 
+@@ -114,6 +134,8 @@ public class GskCanvas extends DisplayListCanvas {
+ 			layers--;
+ 		}
+ 		state_stack.pop();
++		clip_stack.remove(clip_stack.size() - 1);
++		local_valid = false;
+ 		native_restore(snapshot);
+ 	}
+ 
+@@ -299,12 +321,14 @@ public class GskCanvas extends DisplayListCanvas {
+ 	public void translate(float dx, float dy) {
+ 		native_translate(snapshot, dx, dy);
+ 		state_stack.peek().preTranslate(dx, dy);
++		local_valid = false;
+ 	}
+ 
+ 	@Override
+ 	public void rotate(float degrees) {
+ 		native_rotate(snapshot, degrees);
+ 		state_stack.peek().preRotate(degrees);
++		local_valid = false;
+ 	}
+ 
+ 	@Override
+@@ -316,6 +340,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 			native_scale(snapshot, sx, sy);
+ 		}
+ 		state_stack.peek().preScale(sx, sy);
++		local_valid = false;
+ 	}
+ 
+ 	@Override
+@@ -329,6 +354,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 			else
+ 				native_concat(snapshot, matrix.native_instance);
+ 			state_stack.peek().preConcat(matrix);
++			local_valid = false;
+ 		}
+ 	}
+ 
+@@ -346,7 +372,7 @@ public class GskCanvas extends DisplayListCanvas {
+ 		else if (push_history.length <= save_count)
+ 			push_history = Arrays.copyOf(push_history, save_count + 1);
+ 		push_history[save_count]++;
+-		return right > left && bottom > top;
++		return narrowClip(new RectF(left, top, right, bottom));
+ 	}
+ 
+ 	@Override
+@@ -360,22 +386,155 @@ public class GskCanvas extends DisplayListCanvas {
+ 		push_history[save_count]++;
+ 		RectF bounds = new RectF();
+ 		path.computeBounds(bounds, true);
+-		return path.isInverseFillType() || !bounds.isEmpty();
++		return path.isInverseFillType() || narrowClip(bounds);
++	}
++
++	/* keeps the bounds of what the clip leaves; false if that is nothing */
++	private boolean narrowClip(RectF rect) {
++		int top = clip_stack.size() - 1;
++		RectF clip = clip_stack.get(top);
++		if (clip == null && width > 0 && height > 0)
++			clip = new RectF(0, 0, width, height);
++		boolean empty = !(rect.right > rect.left && rect.bottom > rect.top);
++		if (!empty) {
++			state_stack.peek().mapRect(rect);
++			empty = clip != null && !rect.intersect(clip);
++		}
++		if (empty)
++			rect.set(0, 0, 0, 0);
++		clip_stack.set(top, rect);
++		local_valid = false;
++		return !empty;
++	}
++
++	/* fills matrix_values and local_clip; without a known size the clip has no bounds */
++	private void updateLocal() {
++		if (local_valid)
++			return;
++		Matrix matrix = state_stack.peek();
++		matrix.getValues(matrix_values);
++		RectF clip = clip_stack.get(clip_stack.size() - 1);
++		if (clip != null)
++			local_clip.set(clip);
++		else if (width > 0 && height > 0)
++			local_clip.set(0, 0, width, height);
++		else
++			local_clip.set(-1e9f, -1e9f, 1e9f, 1e9f);
++		if (!local_clip.isEmpty()) {
++			Matrix inverse = new Matrix();
++			if (matrix_values[6] != 0 || matrix_values[7] != 0) // perspective
++				local_clip.set(-1e9f, -1e9f, 1e9f, 1e9f);
++			else if (matrix.invert(inverse))
++				inverse.mapRect(local_clip);
++			else
++				local_clip.setEmpty();
++		}
++		local_valid = true;
++	}
++
++	/* AOSP SkiaCanvas::getClipBounds() */
++	@Override
++	public boolean getClipBounds(Rect outRect) {
++		if (clip_stack.get(clip_stack.size() - 1) == null && (width <= 0 || height <= 0))
++			return super.getClipBounds(outRect);
++		updateLocal();
++		if (outRect != null)
++			outRect.set(Math.round(local_clip.left), Math.round(local_clip.top), Math.round(local_clip.right), Math.round(local_clip.bottom));
++		return !local_clip.isEmpty();
++	}
++
++	/* AOSP SkCanvas::quickReject(): surely nothing of the area is inside of the clip */
++	@Override
++	public boolean quickReject(float left, float top, float right, float bottom) {
++		updateLocal();
++		return !(left < local_clip.right && right > local_clip.left && top < local_clip.bottom && bottom > local_clip.top);
++	}
++
++	@Override
++	public boolean quickReject(float left, float top, float right, float bottom, EdgeType type) {
++		return quickReject(left, top, right, bottom);
++	}
++
++	@Override
++	public boolean quickReject(RectF rect) {
++		return quickReject(rect.left, rect.top, rect.right, rect.bottom);
++	}
++
++	@Override
++	public boolean quickReject(RectF rect, EdgeType type) {
++		return quickReject(rect);
++	}
++
++	@Override
++	public boolean quickReject(Path path) {
++		if (path.isInverseFillType())
++			return false;
++		RectF bounds = new RectF();
++		path.computeBounds(bounds, true);
++		return quickReject(bounds);
++	}
++
++	@Override
++	public boolean quickReject(Path path, EdgeType type) {
++		return quickReject(path);
++	}
++
++	/* whether a drawing that covers just this area can be left out. A game may draw its whole map and leave it to
++	 * the canvas to find the tiles in the window (Andropolis: 12000 for each picture) */
++	private boolean unseen(float left, float top, float right, float bottom, Paint paint) {
++		if (!clipped || (paint != null && (paint.getMaskFilter() != null || paint.atl_hasShadowLayer())))
++			return false;
++		return quickReject(left - 1, top - 1, right + 1, bottom + 1);
+ 	}
+ 
+ 	@Override
+ 	public void drawBitmap(Bitmap bitmap, Rect src, Rect dst, Paint paint) {
++		drawBitmap(bitmap, src, dst.left, dst.top, dst.right, dst.bottom, paint);
++	}
++
++	@Override
++	public void drawBitmap(Bitmap bitmap, Rect src, RectF dst, Paint paint) {
++		drawBitmap(bitmap, src, dst.left, dst.top, dst.right, dst.bottom, paint);
++	}
++
++	/* Skia without antialiasing fills the pixels whose centers are inside, so tiles that share an edge leave no line
++	 * between them wherever that edge falls: v, moved to the nearest edge of a pixel.
++	 * Unfiltered pictures are laid out in squares as well and get the same with antialiasing */
++	private static float snap(float v, float scale, float translate) {
++		return (Math.round(v * scale + translate) - translate) / scale;
++	}
++
++	@Override
++	protected void drawBitmap(Bitmap bitmap, Rect src, float dst_left, float dst_top, float dst_right, float dst_bottom, Paint paint) {
+ 		/* AOSP BaseCanvas.throwIfCannotDraw() (its recycled check is left out: ATL's own code may still draw
+ 		 * bitmaps it has recycled internally) */
+ 		if (!bitmap.isPremultiplied() && bitmap.getConfig() == Bitmap.Config.ARGB_8888 && bitmap.hasAlpha())
+ 			throw new RuntimeException("Canvas: trying to use a non-premultiplied bitmap " + bitmap);
++		if (unseen(dst_left, dst_top, dst_right, dst_bottom, paint))
++			return;
++		final float left, top, right, bottom;
++		updateLocal();
++		if ((paint == null || !paint.isAntiAlias() || !paint.isFilterBitmap()) && matrix_values[1] == 0 && matrix_values[3] == 0 && matrix_values[0] != 0 && matrix_values[4] != 0
++		    && matrix_values[6] == 0 && matrix_values[7] == 0) {
++			left = snap(dst_left, matrix_values[0], matrix_values[2]);
++			top = snap(dst_top, matrix_values[4], matrix_values[5]);
++			right = snap(dst_right, matrix_values[0], matrix_values[2]);
++			bottom = snap(dst_bottom, matrix_values[4], matrix_values[5]);
++		} else {
++			left = dst_left;
++			top = dst_top;
++			right = dst_right;
++			bottom = dst_bottom;
++		}
++		if (!(right > left && bottom > top))
++			return;
+ 		/* Skia draws an alpha-only bitmap as a mask, any other one as its rectangle with the bitmap as shader */
+ 		if (drawComposited(paint, p -> {
+ 			if (bitmap.getConfig() == Bitmap.Config.ALPHA_8)
+-				drawBitmap(bitmap, src, dst, p);
++				drawBitmap(bitmap, src, left, top, right, bottom, p);
+ 			else
+-				native_drawRect(snapshot, dst.left, dst.top, dst.right, dst.bottom, p.paint);
+-		}, p -> drawBitmap(bitmap, src, dst, p)))
++				native_drawRect(snapshot, left, top, right, bottom, p.paint);
++		}, p -> drawBitmap(bitmap, src, left, top, right, bottom, p)))
+ 			return;
+ 		/* an alpha-only bitmap is a mask for the paint's color or shader (the native cairo drawing does the color itself) */
+ 		if (bitmap.getConfig() == Bitmap.Config.ALPHA_8 && paint != null && !drawing_mask && (draws(paint.getShader()) || !drawsBlendMode())) {
+@@ -386,27 +545,31 @@ public class GskCanvas extends DisplayListCanvas {
+ 			native_pushMask(snapshot, false);
+ 			drawing_mask = true;
+ 			try {
+-				drawBitmap(bitmap, src, dst, coverageOf(paint));
++				drawBitmap(bitmap, src, left, top, right, bottom, coverageOf(paint));
+ 			} finally {
+ 				drawing_mask = false;
+ 			}
+ 			native_pop(snapshot, 1);
+-			if (!fillWithShader(dst.left, dst.top, dst.right, dst.bottom, fill))
+-				native_drawRect(snapshot, dst.left, dst.top, dst.right, dst.bottom, fill.paint);
++			if (!fillWithShader(left, top, right, bottom, fill))
++				native_drawRect(snapshot, left, top, right, bottom, fill.paint);
+ 			native_pop(snapshot, 1);
+ 			return;
+ 		}
+ 		/* under the bitmap's lock: another thread may change its pixels meanwhile (see Bitmap) */
+ 		synchronized (bitmap) {
+ 			if (WANTS_BITMAP_SCALE && !(this instanceof CairoCanvas)) {
+-				float[] m = new float[9];
+-				state_stack.peek().getValues(m);
+-				native_set_bitmap_scale((float)Math.hypot(m[0], m[3]), (float)Math.hypot(m[1], m[4]));
++				native_set_bitmap_scale((float)Math.hypot(matrix_values[0], matrix_values[3]), (float)Math.hypot(matrix_values[1], matrix_values[4]));
++			}
++			/* a picture without FILTER_BITMAP_FLAG is enlarged to squares; made smaller, it is filtered all the same */
++			if (paint != null && !paint.isFilterBitmap() && !(this instanceof CairoCanvas)) {
++				int src_width = src == null ? bitmap.getWidth() : src.width(), src_height = src == null ? bitmap.getHeight() : src.height();
++				if (Math.hypot(matrix_values[0], matrix_values[3]) * (right - left) >= src_width && Math.hypot(matrix_values[1], matrix_values[4]) * (bottom - top) >= src_height)
++					native_set_bitmap_nearest();
+ 			}
+ 			if (src == null)
+-				native_drawBitmap(snapshot, imageOf(bitmap), dst.left, dst.top, dst.width(), dst.height(), paint != null ? paint.paint : default_paint.paint);
++				native_drawBitmap(snapshot, imageOf(bitmap), left, top, right - left, bottom - top, paint != null ? paint.paint : default_paint.paint);
+ 			else
+-				native_drawBitmap(snapshot, imageOf(bitmap), dst.left, dst.top, dst.width(), dst.height(), src.left, src.top, src.width(), src.height(), paint != null ? paint.paint : default_paint.paint);
++				native_drawBitmap(snapshot, imageOf(bitmap), left, top, right - left, bottom - top, src.left, src.top, src.width(), src.height(), paint != null ? paint.paint : default_paint.paint);
+ 		}
+ 	}
+ 
+@@ -580,6 +743,8 @@ public class GskCanvas extends DisplayListCanvas {
+ 
+ 	@Override
+ 	public void drawRect(float left, float top, float right, float bottom, Paint paint) {
++		if (paint != null && paint.getStyle() == Paint.Style.FILL && unseen(Math.min(left, right), Math.min(top, bottom), Math.max(left, right), Math.max(top, bottom), paint))
++			return;
+ 		if (drawComposited(paint, p -> drawRect(left, top, right, bottom, p), p -> drawRect(left, top, right, bottom, p)))
+ 			return;
+ 		/* without a layer (or GTK < 4.22) a Porter-Duff mode is left out, see drawComposited() */
+@@ -761,9 +926,10 @@ public class GskCanvas extends DisplayListCanvas {
+ 	/* without a graphics card the size in which a bitmap appears is needed to draw it quickly */
+ 	private static final boolean WANTS_BITMAP_SCALE = native_wants_bitmap_scale();
+ 	private static native boolean native_wants_bitmap_scale();
++	private static native void native_set_bitmap_nearest();
+ 	private static native void native_set_bitmap_scale(float scale_x, float scale_y);
+-	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, long paint);
+-	protected native void native_drawBitmap(long snapshot, long texture, int x, int y, int width, int height, int src_x, int src_y, int src_width, int src_height, long paint);
++	protected native void native_drawBitmap(long snapshot, long texture, float x, float y, float width, float height, long paint);
++	protected native void native_drawBitmap(long snapshot, long texture, float x, float y, float width, float height, int src_x, int src_y, int src_width, int src_height, long paint);
+ 	protected native void native_strokeRect(long snapshot, float left, float top, float right, float bottom, long paint);
+ 	protected native void native_drawRect(long snapshot, float left, float top, float right, float bottom, long paint);
+ 	protected native void native_drawPath(long snapshot, long path, int fill_rule, boolean inverse, long paint);
+diff --git a/src/api-impl/android/graphics/Canvas.java b/src/api-impl/android/graphics/Canvas.java
+index 20939fd..ae38a25 100644
+--- a/src/api-impl/android/graphics/Canvas.java
++++ b/src/api-impl/android/graphics/Canvas.java
+@@ -39,6 +39,9 @@ public class Canvas {
+ 		long surface = bitmap.getSurfaceForWrite();
+ 		if (surface != this.surface) {
+ 			gsk_canvas = new android.atl.CairoCanvas(surface);
++			gsk_canvas.width = bitmap.getWidth();
++			gsk_canvas.height = bitmap.getHeight();
++			gsk_canvas.clipped = true;
+ 			this.surface = surface;
+ 		}
+ 	}
+@@ -418,8 +421,7 @@ public class Canvas {
+ 	 * @param paint  The paint used to draw the bitmap (may be null)
+ 	 */
+ 	public void drawBitmap(Bitmap bitmap, float left, float top, Paint paint) {
+-		Rect dst = new Rect((int)left, (int)top, (int)left + bitmap.getScaledWidth(this), (int)top + bitmap.getScaledHeight(this));
+-		drawBitmap(bitmap, null, dst, paint);
++		drawBitmap(bitmap, null, left, top, left + bitmap.getScaledWidth(this), top + bitmap.getScaledHeight(this), paint);
+ 	}
+ 
+ 	/**
+@@ -445,7 +447,15 @@ public class Canvas {
+ 	 * @param paint  May be null. The paint used to draw the bitmap
+ 	 */
+ 	public void drawBitmap(Bitmap bitmap, Rect src, RectF dst, Paint paint) {
+-		drawBitmap(bitmap, src, new Rect((int)dst.left, (int)dst.top, (int)dst.right, (int)dst.bottom), paint);
++		drawBitmap(bitmap, src, dst.left, dst.top, dst.right, dst.bottom, paint);
++	}
++
++	/** @hide all others end here */
++	protected void drawBitmap(Bitmap bitmap, Rect src, float left, float top, float right, float bottom, Paint paint) {
++		synchronized (this.bitmap) {
++			bind();
++			gsk_canvas.drawBitmap(bitmap, src, new RectF(left, top, right, bottom), paint);
++		}
+ 	}
+ 
+ 	/**
+@@ -471,10 +481,7 @@ public class Canvas {
+ 	 * @param paint  May be null. The paint used to draw the bitmap
+ 	 */
+ 	public void drawBitmap(Bitmap bitmap, Rect src, Rect dst, Paint paint) {
+-		synchronized (this.bitmap) {
+-			bind();
+-			gsk_canvas.drawBitmap(bitmap, src, dst, paint);
+-		}
++		drawBitmap(bitmap, src, dst.left, dst.top, dst.right, dst.bottom, paint);
+ 	}
+ 
+ 	/**
+@@ -882,6 +889,12 @@ public class Canvas {
+ 	}
+ 
+ 	public boolean getClipBounds(Rect outRect) {
++		if (bitmap != null) {
++			synchronized (bitmap) {
++				bind();
++				return gsk_canvas.getClipBounds(outRect);
++			}
++		}
+ 		/* UGLY HACK */
+ 		outRect.set(0, 0, Resources.getSystem().getDisplayMetrics().widthPixels, Resources.getSystem().getDisplayMetrics().heightPixels);
+ 		return true;
+@@ -932,7 +945,7 @@ public class Canvas {
+ 	}
+ 
+ 	public boolean quickReject(float left, float top, float right, float bottom, EdgeType edgeType) {
+-		return false;
++		return quickReject(left, top, right, bottom);
+ 	}
+ 
+ 	/* API 29/30 */
+@@ -994,17 +1007,21 @@ public class Canvas {
+ 		drawPath(path, paint);
+ 	}
+ 
+-	/* never rejecting is always correct, it only skips an optimization */
+ 	public boolean quickReject(float left, float top, float right, float bottom) {
+-		return false;
++		if (bitmap == null)
++			return false;
++		synchronized (bitmap) {
++			bind();
++			return gsk_canvas.quickReject(left, top, right, bottom);
++		}
+ 	}
+ 
+ 	public boolean quickReject(RectF rect) {
+-		return false;
++		return quickReject(rect.left, rect.top, rect.right, rect.bottom);
+ 	}
+ 
+ 	public boolean quickReject(RectF rect, EdgeType type) {
+-		return false;
++		return quickReject(rect);
+ 	}
+ 
+ 	public boolean quickReject(Path path, EdgeType type) {
+diff --git a/src/api-impl/android/graphics/Paint.java b/src/api-impl/android/graphics/Paint.java
+index 96c44ec..62db63c 100644
+--- a/src/api-impl/android/graphics/Paint.java
++++ b/src/api-impl/android/graphics/Paint.java
+@@ -873,6 +873,11 @@ public class Paint {
+ 		return native_get_font_metrics_int(paint, fmi);
+ 	}
+ 
++	/** @hide */
++	public boolean atl_hasShadowLayer() {
++		return shadow_layer_radius > 0;
++	}
++
+ 	public void setShadowLayer(float radius, float dx, float dy, int shadowColor) {
+ 		setShadowLayer(radius, dx, dy, Color.pack(shadowColor));
+ 	}
+diff --git a/src/api-impl/android/view/Surface.java b/src/api-impl/android/view/Surface.java
+index 781d1e4..6f6701f 100644
+--- a/src/api-impl/android/view/Surface.java
++++ b/src/api-impl/android/view/Surface.java
+@@ -192,6 +192,7 @@ public class Surface implements android.os.Parcelable {
+ 		android.atl.GskCanvas canvas = new android.atl.GskCanvas(SurfaceView.native_createSnapshot());
+ 		canvas.width = atl_width;
+ 		canvas.height = atl_height;
++		canvas.clipped = true;
+ 		canvas.offscreen = true; // its picture is rendered on its own: Porter-Duff modes see only the surface
+ 		return canvas;
+ 	}
+diff --git a/src/api-impl/android/view/SurfaceView.java b/src/api-impl/android/view/SurfaceView.java
+index 99fadfe..9f881b0 100644
+--- a/src/api-impl/android/view/SurfaceView.java
++++ b/src/api-impl/android/view/SurfaceView.java
+@@ -305,6 +305,7 @@ public class SurfaceView extends View {
+ 			GskCanvas canvas = new GskCanvas(native_createSnapshot());
+ 			canvas.width = surfaceWidth();
+ 			canvas.height = surfaceHeight();
++			canvas.clipped = true;
+ 			canvas.offscreen = true; // as in Surface.lockCanvas()
+ 			return canvas;
+ 		}
+diff --git a/tools/jni_upcall_gen/build.py b/tools/jni_upcall_gen/build.py
+index 1d254ba..49666b7 100755
+--- a/tools/jni_upcall_gen/build.py
++++ b/tools/jni_upcall_gen/build.py
+@@ -11,6 +11,7 @@ MVN_TMP_DIR = "/dev/shm/junk"
+ srcs = [
+ 	"JNIUpcallWrapperGenerator.java",
+ 	"StubHitsInstrumenter.java",
++	"LambdaClasses.java",
+ ]
+ 
+ deps = [
+diff --git a/tools/jni_upcall_gen/meson.build b/tools/jni_upcall_gen/meson.build
+index 2b62090..dcad66f 100644
+--- a/tools/jni_upcall_gen/meson.build
++++ b/tools/jni_upcall_gen/meson.build
+@@ -4,8 +4,8 @@ getopt_jar_path = get_option('getopt_jar_path')
+ 
+ download_tool_deps = get_option('download_tool_deps')
+ 
+-srcs = ['src/JNIUpcallWrapperGenerator.java', 'src/StubHitsInstrumenter.java']
+-out = ['jni_upcall_gen', 'JNIUpcallWrapperGenerator.class', 'stub_hits_instr', 'StubHitsInstrumenter.class']
++srcs = ['src/JNIUpcallWrapperGenerator.java', 'src/StubHitsInstrumenter.java', 'src/LambdaClasses.java']
++out = ['jni_upcall_gen', 'JNIUpcallWrapperGenerator.class', 'stub_hits_instr', 'StubHitsInstrumenter.class', 'LambdaClasses.class']
+ cmd = ['build.py', '--outdir', meson.current_build_dir()]
+ 
+ xmvn_resolve = find_program('xmvn5-resolve', required: (not download_tool_deps) and (asm_jar_path == '' or asm_tree_jar_path == '' or getopt_jar_path == ''))
+diff --git a/tools/jni_upcall_gen/src/LambdaClasses.java b/tools/jni_upcall_gen/src/LambdaClasses.java
+new file mode 100644
+index 0000000..224aa1f
+--- /dev/null
++++ b/tools/jni_upcall_gen/src/LambdaClasses.java
+@@ -0,0 +1,312 @@
++// SPDX-License-Identifier: GPL-3.0-only
++import java.util.ArrayList;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.TreeMap;
++import org.objectweb.asm.ClassWriter;
++import org.objectweb.asm.Handle;
++import org.objectweb.asm.MethodVisitor;
++import org.objectweb.asm.Opcodes;
++import org.objectweb.asm.Type;
++import org.objectweb.asm.tree.AbstractInsnNode;
++import org.objectweb.asm.tree.ClassNode;
++import org.objectweb.asm.tree.FieldInsnNode;
++import org.objectweb.asm.tree.InvokeDynamicInsnNode;
++import org.objectweb.asm.tree.MethodInsnNode;
++import org.objectweb.asm.tree.MethodNode;
++
++/**
++ * Turns the lambdas and method references of a class into classes of their own, as D8 does for apps.
++ *
++ * dx leaves javac's invokedynamic alone, and the runtime then makes a java.lang.reflect.Proxy for each lambda: both
++ * creating one and calling it go through reflection and take microseconds instead of nanoseconds. That is
++ * noticeable in methods that run for each view or each drawing operation.
++ */
++class LambdaClasses {
++	private static final String METAFACTORY = "java/lang/invoke/LambdaMetafactory";
++	private static final int FLAG_SERIALIZABLE = 1, FLAG_MARKERS = 2, FLAG_BRIDGES = 4; // LambdaMetafactory
++
++	private final ClassNode cn;
++	private final Map<String, byte[]> classes = new TreeMap<>();
++	private final List<MethodNode> accessors = new ArrayList<>();
++	private final Set<MethodNode> opened = new LinkedHashSet<>();
++	private int next = 0;
++
++	private LambdaClasses(ClassNode cn) {
++		this.cn = cn;
++	}
++
++	/** changes cn and returns the new classes by their internal names; empty if there was nothing to do */
++	static Map<String, byte[]> convert(ClassNode cn) {
++		LambdaClasses c = new LambdaClasses(cn);
++		for (MethodNode m : cn.methods)
++			for (AbstractInsnNode i : m.instructions.toArray())
++				if (i instanceof InvokeDynamicInsnNode && ((InvokeDynamicInsnNode)i).bsm.getOwner().equals(METAFACTORY))
++					m.instructions.set(i, c.lambda((InvokeDynamicInsnNode)i));
++		cn.methods.addAll(c.accessors);
++		for (MethodNode m : c.opened)
++			c.open(m);
++		return c.classes;
++	}
++
++	private boolean isInterface() {
++		return (cn.access & Opcodes.ACC_INTERFACE) != 0;
++	}
++
++	/* A lambda's body is private, and its name (lambda$method$0) can occur in a subclass too: once it is not private
++	 * any more, the subclass must not override it. */
++	private void open(MethodNode m) {
++		m.name = openName(m);
++		m.access = m.access & ~Opcodes.ACC_PRIVATE | (isInterface() ? Opcodes.ACC_PUBLIC : 0);
++	}
++
++	private String openName(MethodNode m) {
++		return m.name + "$" + cn.name.replace('/', '_');
++	}
++
++	private MethodNode method(String name, String desc) {
++		for (MethodNode m : cn.methods)
++			if (m.name.equals(name) && m.desc.equals(desc))
++				return m;
++		return null;
++	}
++
++	/** a method the new class may call in place of the one the lambda names */
++	private Handle accessible(Handle impl) {
++		if (!impl.getOwner().equals(cn.name))
++			return impl;
++		MethodNode m = method(impl.getName(), impl.getDesc());
++		if (m == null || (m.access & Opcodes.ACC_PRIVATE) == 0)
++			return impl;
++		boolean isStatic = (m.access & Opcodes.ACC_STATIC) != 0;
++		if (m.name.startsWith("lambda$") && (m.access & Opcodes.ACC_SYNTHETIC) != 0) {
++			opened.add(m); // renamed at the end: other lambdas are looked up by the old name
++			int tag = isStatic ? Opcodes.H_INVOKESTATIC : isInterface() ? Opcodes.H_INVOKEINTERFACE : Opcodes.H_INVOKEVIRTUAL;
++			return new Handle(tag, cn.name, openName(m), m.desc, isInterface());
++		}
++		/* a private method or constructor of the class itself: through a static method beside it */
++		List<Type> args = new ArrayList<>();
++		if (impl.getTag() != Opcodes.H_INVOKESTATIC && impl.getTag() != Opcodes.H_NEWINVOKESPECIAL)
++			args.add(Type.getObjectType(cn.name));
++		args.addAll(List.of(Type.getArgumentTypes(impl.getDesc())));
++		Type ret = impl.getTag() == Opcodes.H_NEWINVOKESPECIAL ? Type.getObjectType(cn.name) : Type.getReturnType(impl.getDesc());
++		String desc = Type.getMethodDescriptor(ret, args.toArray(new Type[0]));
++		MethodNode a = new MethodNode(Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC | (isInterface() ? Opcodes.ACC_PUBLIC : 0),
++		                              "lambda$access$" + accessors.size(), desc, null, null);
++		a.visitCode();
++		if (impl.getTag() == Opcodes.H_NEWINVOKESPECIAL) {
++			a.visitTypeInsn(Opcodes.NEW, cn.name);
++			a.visitInsn(Opcodes.DUP);
++		}
++		int slot = 0;
++		for (Type t : args) {
++			a.visitVarInsn(t.getOpcode(Opcodes.ILOAD), slot);
++			slot += t.getSize();
++		}
++		a.visitMethodInsn(isStatic ? Opcodes.INVOKESTATIC : Opcodes.INVOKESPECIAL, cn.name, impl.getName(), impl.getDesc(), isInterface());
++		a.visitInsn(ret.getOpcode(Opcodes.IRETURN));
++		a.visitMaxs(0, 0);
++		a.visitEnd();
++		accessors.add(a);
++		return new Handle(Opcodes.H_INVOKESTATIC, cn.name, a.name, desc, isInterface());
++	}
++
++	private AbstractInsnNode lambda(InvokeDynamicInsnNode indy) {
++		String name = cn.name + "$$Lambda$" + next++;
++		Type[] captured = Type.getArgumentTypes(indy.desc);
++		Type iface = Type.getReturnType(indy.desc);
++		Type sam = (Type)indy.bsmArgs[0], instantiated = (Type)indy.bsmArgs[2];
++		Handle impl = accessible((Handle)indy.bsmArgs[1]);
++
++		Set<String> interfaces = new LinkedHashSet<>();
++		interfaces.add(iface.getInternalName());
++		Set<String> descs = new LinkedHashSet<>();
++		descs.add(sam.getDescriptor());
++		if (indy.bsm.getName().equals("altMetafactory")) {
++			int at = 3, flags = (Integer)indy.bsmArgs[at++];
++			if ((flags & FLAG_SERIALIZABLE) != 0)
++				interfaces.add("java/io/Serializable");
++			if ((flags & FLAG_MARKERS) != 0)
++				for (int n = (Integer)indy.bsmArgs[at++]; n > 0; n--)
++					interfaces.add(((Type)indy.bsmArgs[at++]).getInternalName());
++			if ((flags & FLAG_BRIDGES) != 0)
++				for (int n = (Integer)indy.bsmArgs[at++]; n > 0; n--)
++					descs.add(((Type)indy.bsmArgs[at++]).getDescriptor());
++		}
++
++		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
++		cw.visit(Opcodes.V1_8, Opcodes.ACC_FINAL | Opcodes.ACC_SUPER | Opcodes.ACC_SYNTHETIC, name, null, "java/lang/Object",
++		         interfaces.toArray(new String[0]));
++		for (int i = 0; i < captured.length; i++)
++			cw.visitField(Opcodes.ACC_PRIVATE | Opcodes.ACC_FINAL, "f" + i, captured[i].getDescriptor(), null, null).visitEnd();
++		String init = Type.getMethodDescriptor(Type.VOID_TYPE, captured);
++		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PRIVATE, "<init>", init, null, null);
++		mv.visitCode();
++		mv.visitVarInsn(Opcodes.ALOAD, 0);
++		mv.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
++		int slot = 1;
++		for (int i = 0; i < captured.length; i++) {
++			mv.visitVarInsn(Opcodes.ALOAD, 0);
++			mv.visitVarInsn(captured[i].getOpcode(Opcodes.ILOAD), slot);
++			mv.visitFieldInsn(Opcodes.PUTFIELD, name, "f" + i, captured[i].getDescriptor());
++			slot += captured[i].getSize();
++		}
++		mv.visitInsn(Opcodes.RETURN);
++		mv.visitMaxs(0, 0);
++		mv.visitEnd();
++		AbstractInsnNode use;
++		if (captured.length == 0) { // one object for all
++			cw.visitField(Opcodes.ACC_STATIC | Opcodes.ACC_FINAL, "INSTANCE", iface.getDescriptor(), null, null).visitEnd();
++			mv = cw.visitMethod(Opcodes.ACC_STATIC, "<clinit>", "()V", null, null);
++			mv.visitCode();
++			mv.visitTypeInsn(Opcodes.NEW, name);
++			mv.visitInsn(Opcodes.DUP);
++			mv.visitMethodInsn(Opcodes.INVOKESPECIAL, name, "<init>", "()V", false);
++			mv.visitFieldInsn(Opcodes.PUTSTATIC, name, "INSTANCE", iface.getDescriptor());
++			mv.visitInsn(Opcodes.RETURN);
++			use = new FieldInsnNode(Opcodes.GETSTATIC, name, "INSTANCE", iface.getDescriptor());
++		} else { // what it captures is on the stack already
++			mv = cw.visitMethod(Opcodes.ACC_STATIC, "create", indy.desc, null, null);
++			mv.visitCode();
++			mv.visitTypeInsn(Opcodes.NEW, name);
++			mv.visitInsn(Opcodes.DUP);
++			slot = 0;
++			for (Type t : captured) {
++				mv.visitVarInsn(t.getOpcode(Opcodes.ILOAD), slot);
++				slot += t.getSize();
++			}
++			mv.visitMethodInsn(Opcodes.INVOKESPECIAL, name, "<init>", init, false);
++			mv.visitInsn(Opcodes.ARETURN);
++			use = new MethodInsnNode(Opcodes.INVOKESTATIC, name, "create", indy.desc, false);
++		}
++		mv.visitMaxs(0, 0);
++		mv.visitEnd();
++		for (String desc : descs)
++			call(cw, name, indy.name, desc, instantiated, captured, impl);
++		cw.visitEnd();
++		classes.put(name, cw.toByteArray());
++		return use;
++	}
++
++	/** the interface's method: calls impl with what was captured and then its own arguments */
++	private static void call(ClassWriter cw, String name, String samName, String samDesc, Type instantiated, Type[] captured, Handle impl) {
++		MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL, samName, samDesc, null, null);
++		mv.visitCode();
++		Type owner = Type.getObjectType(impl.getOwner());
++		boolean isNew = impl.getTag() == Opcodes.H_NEWINVOKESPECIAL;
++		List<Type> params = new ArrayList<>();
++		if (impl.getTag() != Opcodes.H_INVOKESTATIC && !isNew)
++			params.add(owner);
++		params.addAll(List.of(Type.getArgumentTypes(impl.getDesc())));
++		if (isNew) {
++			mv.visitTypeInsn(Opcodes.NEW, impl.getOwner());
++			mv.visitInsn(Opcodes.DUP);
++		}
++		int p = 0;
++		for (int i = 0; i < captured.length; i++) {
++			mv.visitVarInsn(Opcodes.ALOAD, 0);
++			mv.visitFieldInsn(Opcodes.GETFIELD, name, "f" + i, captured[i].getDescriptor());
++			adapt(mv, captured[i], params.get(p++));
++		}
++		Type[] args = Type.getArgumentTypes(samDesc), real = instantiated.getArgumentTypes();
++		int slot = 1;
++		for (int i = 0; i < args.length; i++) {
++			mv.visitVarInsn(args[i].getOpcode(Opcodes.ILOAD), slot);
++			slot += args[i].getSize();
++			adapt(mv, args[i], real[i]);
++			adapt(mv, real[i], params.get(p++));
++		}
++		if (p != params.size())
++			throw new IllegalStateException(name + ": " + impl + " takes " + params.size() + " values, not " + p);
++		int op;
++		switch (impl.getTag()) {
++			case Opcodes.H_INVOKESTATIC:
++				op = Opcodes.INVOKESTATIC;
++				break;
++			case Opcodes.H_INVOKEINTERFACE:
++				op = Opcodes.INVOKEINTERFACE;
++				break;
++			case Opcodes.H_INVOKEVIRTUAL:
++				op = Opcodes.INVOKEVIRTUAL;
++				break;
++			case Opcodes.H_NEWINVOKESPECIAL:
++				op = Opcodes.INVOKESPECIAL;
++				break;
++			default:
++				throw new IllegalStateException(name + ": cannot call " + impl);
++		}
++		mv.visitMethodInsn(op, impl.getOwner(), impl.getName(), impl.getDesc(), impl.isInterface());
++		Type result = isNew ? owner : Type.getReturnType(impl.getDesc()), wanted = Type.getReturnType(samDesc);
++		if (wanted == Type.VOID_TYPE) {
++			if (result != Type.VOID_TYPE)
++				mv.visitInsn(result.getSize() == 2 ? Opcodes.POP2 : Opcodes.POP);
++		} else {
++			adapt(mv, result, instantiated.getReturnType());
++			adapt(mv, instantiated.getReturnType(), wanted);
++		}
++		mv.visitInsn(wanted.getOpcode(Opcodes.IRETURN));
++		mv.visitMaxs(0, 0);
++		mv.visitEnd();
++	}
++
++	private static boolean isPrimitive(Type t) {
++		return t.getSort() < Type.ARRAY;
++	}
++
++	/** the conversions LambdaMetafactory allows: casts, boxing, unboxing and widening */
++	private static void adapt(MethodVisitor mv, Type from, Type to) {
++		if (from.equals(to))
++			return;
++		if (isPrimitive(from) && isPrimitive(to)) {
++			widen(mv, from, to);
++		} else if (isPrimitive(from)) {
++			Type box = box(from);
++			mv.visitMethodInsn(Opcodes.INVOKESTATIC, box.getInternalName(), "valueOf", Type.getMethodDescriptor(box, from), false);
++		} else if (isPrimitive(to)) {
++			Type value = unboxed(from);
++			if (value == null) { // Object, Number, Comparable ...
++				value = to;
++				mv.visitTypeInsn(Opcodes.CHECKCAST, box(to).getInternalName());
++			}
++			mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, box(value).getInternalName(), value.getClassName() + "Value",
++			                   Type.getMethodDescriptor(value), false);
++			widen(mv, value, to);
++		} else if (!to.getInternalName().equals("java/lang/Object")) {
++			mv.visitTypeInsn(Opcodes.CHECKCAST, to.getInternalName());
++		}
++	}
++
++	private static void widen(MethodVisitor mv, Type from, Type to) {
++		boolean isInt = from.getSort() < Type.INT; // boolean, char, byte, short are ints on the stack
++		int source = isInt ? Type.INT : from.getSort(), target = to.getSort() < Type.INT ? Type.INT : to.getSort();
++		if (source == target)
++			return;
++		// INT, FLOAT, LONG, DOUBLE in the order of Type's sorts
++		int[][] ops = {
++			{0, Opcodes.I2F, Opcodes.I2L, Opcodes.I2D},
++			{0, 0, 0, Opcodes.F2D},
++			{0, Opcodes.L2F, 0, Opcodes.L2D},
++		};
++		int op = source <= Type.LONG ? ops[source - Type.INT][target - Type.INT] : 0;
++		if (op == 0)
++			throw new IllegalStateException("no widening from " + from + " to " + to);
++		mv.visitInsn(op);
++	}
++
++	private static final Type[] PRIMITIVES = {Type.BOOLEAN_TYPE, Type.CHAR_TYPE, Type.BYTE_TYPE, Type.SHORT_TYPE,
++	                                          Type.INT_TYPE, Type.FLOAT_TYPE, Type.LONG_TYPE, Type.DOUBLE_TYPE};
++	private static final String[] BOXES = {"Boolean", "Character", "Byte", "Short", "Integer", "Float", "Long", "Double"};
++
++	private static Type box(Type primitive) {
++		return Type.getObjectType("java/lang/" + BOXES[primitive.getSort() - Type.BOOLEAN]);
++	}
++
++	private static Type unboxed(Type box) {
++		for (int i = 0; i < BOXES.length; i++)
++			if (box.getInternalName().equals("java/lang/" + BOXES[i]))
++				return PRIMITIVES[i];
++		return null;
++	}
++}
+diff --git a/tools/jni_upcall_gen/src/StubHitsInstrumenter.java b/tools/jni_upcall_gen/src/StubHitsInstrumenter.java
+index 1b84127..d33003d 100644
+--- a/tools/jni_upcall_gen/src/StubHitsInstrumenter.java
++++ b/tools/jni_upcall_gen/src/StubHitsInstrumenter.java
+@@ -5,6 +5,8 @@ import java.io.IOException;
+ import java.io.InputStream;
+ import java.io.PrintWriter;
+ import java.util.Enumeration;
++import java.util.Map;
++import java.util.TreeMap;
+ import java.util.regex.Pattern;
+ import java.util.zip.ZipEntry;
+ import java.util.zip.ZipFile;
+@@ -41,12 +43,14 @@ import org.objectweb.asm.tree.VarInsnNode;
+  *   logs       short body with a stub text (stub, not implemented, unimplemented, TODO, FIXME)
+  * Constructors, static initializers, abstract, native, bridge and synthetic methods are left alone. TABLE gets one
+  * line per stub: id, class, method, signature, kind.
++ *
++ * The lambdas of all classes become classes of their own on the way (see LambdaClasses).
+  */
+ public class StubHitsInstrumenter {
+ 	static final String HITS = "android/atl/ATLStubHits";
+ 	static final Pattern STUBTEXT = Pattern.compile("stub|not implemented|unimplemented|\\btodo\\b|fixme", Pattern.CASE_INSENSITIVE);
+ 	static final int SHORT = 24; // instructions of a "short" body (atl-doctor: at most 3 statements, no loop)
+-	static int next = 0;
++	static int next = 0, lambdaCount = 0;
+ 
+ 	public static void main(String[] args) throws IOException {
+ 		if (args.length != 3) {
+@@ -59,16 +63,24 @@ public class StubHitsInstrumenter {
+ 			for (Enumeration<? extends ZipEntry> e = in.entries(); e.hasMoreElements();) {
+ 				ZipEntry ze = e.nextElement();
+ 				byte[] data = read(in.getInputStream(ze));
++				Map<String, byte[]> lambdas = new TreeMap<>();
+ 				if (ze.getName().endsWith(".class"))
+-					data = instrument(data, table);
+-				ZipEntry oe = new ZipEntry(ze.getName());
+-				oe.setTime(ze.getTime()); // reproducible like the input
+-				out.putNextEntry(oe);
+-				out.write(data);
+-				out.closeEntry();
++					data = instrument(data, table, lambdas);
++				write(out, ze.getName(), ze.getTime(), data);
++				for (Map.Entry<String, byte[]> lambda : lambdas.entrySet())
++					write(out, lambda.getKey() + ".class", ze.getTime(), lambda.getValue());
++				lambdaCount += lambdas.size();
+ 			}
+ 		}
+-		System.err.println("stub hits: " + next + " stub methods instrumented");
++		System.err.println("stub hits: " + next + " stub methods instrumented, " + lambdaCount + " lambdas made classes");
++	}
++
++	static void write(ZipOutputStream out, String name, long time, byte[] data) throws IOException {
++		ZipEntry e = new ZipEntry(name);
++		e.setTime(time); // reproducible like the input
++		out.putNextEntry(e);
++		out.write(data);
++		out.closeEntry();
+ 	}
+ 
+ 	static byte[] read(InputStream is) throws IOException {
+@@ -79,12 +91,13 @@ public class StubHitsInstrumenter {
+ 		return b.toByteArray();
+ 	}
+ 
+-	static byte[] instrument(byte[] data, PrintWriter table) {
++	static byte[] instrument(byte[] data, PrintWriter table, Map<String, byte[]> lambdas) {
+ 		ClassNode cn = new ClassNode();
+ 		new ClassReader(data).accept(cn, 0);
+ 		if (cn.name.equals(HITS) || (cn.access & Opcodes.ACC_INTERFACE) != 0 && cn.methods.isEmpty())
+ 			return data;
+-		boolean changed = false;
++		lambdas.putAll(LambdaClasses.convert(cn));
++		boolean changed = !lambdas.isEmpty();
+ 		for (MethodNode m : cn.methods) {
+ 			String kind = kind(m);
+ 			if (kind == null)

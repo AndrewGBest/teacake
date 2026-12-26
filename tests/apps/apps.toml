@@ -1081,3 +1081,10 @@ name = "Lexica"
 package = "com.serwylo.lexica"
 kind = "game"
 steps = ["see New Game", "tap 40 82", "see Words|Score|Time|0/\\d"]
+
+# draws its whole map, 12000 tiles of one picture, for each frame
+[[app]]
+name = "Andropolis"
+package = "io.github.ds17f.andropolis"
+kind = "game"
+steps = ["see Name your city", "tap 47 51", "type Baker", "tap 68 58", "gone Name your city", "see Baker"]

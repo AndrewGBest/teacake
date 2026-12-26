@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 172 of 172 on x86 and 169 of 169 on ARM.
+Working now: 175 of 175 on x86 and 172 of 172 on ARM.
 
 ## Tools
 
@@ -70,6 +70,7 @@ Working now: 172 of 172 on x86 and 169 of 169 on ARM.
 | Midistrum | 0.2.11 | works | works |
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
+| Nomad | 0.8.16 | works | works |
 | Obtainium | 1.7.4 | works | works |
 | OpenCalc | 3.2.0 | works | works |
 | Openreads | 2.13.0 | works | works |
@@ -84,6 +85,7 @@ Working now: 172 of 172 on x86 and 169 of 169 on ARM.
 | SatDump | 1.2.2 | works | works |
 | Spartathlon | 0.8.2 | works | works |
 | Super Productivity | 20.4.0 | works | works |
+| Syncthing-Lite | 2.0.0.1 | works | works |
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
 | Tuta | 373.261126.0 | works | works |
@@ -206,6 +208,7 @@ Working now: 172 of 172 on x86 and 169 of 169 on ARM.
 | GCompris | 26.2 | works | works |
 | Godot Dice Roller | 1.5.3 | works | works |
 | Jigsaw | 1.3.0 | works | works |
+| Lexica | 3.13.1 | works | works |
 | Lexica | 3.13.1 | works | works |
 | Lichess | 0.32.4 | works | works |
 | Luanti | 5.18.1 | works | works |
