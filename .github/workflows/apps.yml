@@ -40,6 +40,10 @@ jobs:
           # these machines have no graphics card, for which the engine draws with cairo; on x86 it draws as with a card
           [ "$RUNNER_ARCH" = ARM64 ] || flatpak override --user --env=GSK_RENDERER=gl io.github.Jimbambuli.ApkStarter
           tests/apps/media.sh
+      - name: Teacake knows this engine
+        run: |
+          target/debug/teacake --json engines | tee engines.json
+          jq -e '.data[] | select(.id == "apk-starter") | .installed and .fixes and .version and .build' engines.json
       - name: Use the apps
         env:
           NAMES: ${{ inputs.names }}

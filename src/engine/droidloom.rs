@@ -13,7 +13,7 @@ use std::{
 
 use serde_json::Value;
 
-use super::{Engine, Installed, abis, output, program, said};
+use super::{Engine, Installed, State, abis, output, program, said};
 use crate::app::AppFile;
 use crate::desktop;
 use crate::error::{Code, Error, Result};
@@ -101,6 +101,12 @@ impl Adb {
 
 /// Android's own reasons, as `INSTALL_FAILED_NO_MATCHING_ABIS`.
 fn sort_install_error(error: Error) -> Error {
+    if error.message.contains("UPDATE_INCOMPATIBLE") {
+        return Error {
+            code: Code::OtherSigner,
+            ..error
+        };
+    }
     let incompatible = [
         "NO_MATCHING_ABIS",
         "OLDER_SDK",
@@ -213,6 +219,21 @@ impl Engine for Droidloom {
             c.arg("applications");
         })?;
         Ok(applications(&answer))
+    }
+
+    /// Droidloom updates itself with the system's packages.
+    fn state(&self) -> State {
+        let answer = output(Command::new(&self.ctl).arg("--version"), Code::General).ok();
+        State {
+            // "droidloomctl 0.3.1"
+            version: answer
+                .filter(|answer| answer.status.success())
+                .and_then(|answer| {
+                    let text = String::from_utf8_lossy(&answer.stdout).into_owned();
+                    text.split_whitespace().nth(1).map(str::to_owned)
+                }),
+            ..State::default()
+        }
     }
 }
 

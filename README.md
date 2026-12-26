@@ -26,6 +26,9 @@ moves it to the other. You can also choose for each app.
   starts the app, and a newer file updates it.
 - Starts Droidloom when an app needs it.
 - Puts each app into the desktop's menu, without asking.
+- Checks each app's signature before it installs it, as Android does. It refuses
+  apps that were changed after their maker signed them, and updates that come
+  from someone else than the installed app.
 - Says in plain words why an app cannot run, such as code for 32-bit
   processors only.
 
@@ -47,9 +50,13 @@ a double-click on an app opens it with Teacake (`install.sh` does it for you):
     teacake register
 
 On the first double-click without an engine, Teacake offers to install APK
-Starter. It takes the build with [Teacake's fixes](engine/README.md), and the
-official one if a release has none. For Droidloom, run
+Starter. It takes the build with [Teacake's fixes](engine/README.md) that belongs
+to your version, and checks it. After an update of Teacake, run `teacake setup` to
+get the new one; `teacake engines` tells whether you have it. For Droidloom, run
 `teacake setup droidloom` in a terminal.
+
+Each release has the checksums of its files in `SHA256SUMS`. To check what you
+downloaded: `sha256sum --check --ignore-missing SHA256SUMS`
 
 ## Commands
 
@@ -115,7 +122,7 @@ Known not to work:
   window managers, start it once you have opened the app again.
 - In APK Starter, apps find printers, players and other devices in your network by
   themselves. A firewall that blocks multicast DNS (UDP port 5353) hides them.
-- Teacake does not check apps for bad intentions. The next section says what
+- Teacake checks who signed an app, but not whether it has bad intentions. The next section says what
   they can and cannot reach.
 
 ## Security and privacy

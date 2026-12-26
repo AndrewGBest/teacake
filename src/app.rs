@@ -15,6 +15,7 @@ use zip::ZipArchive;
 use crate::bundle;
 use crate::error::{Code, Error, Result};
 use crate::res::{self, Text};
+use crate::signature::{self, Signature};
 
 /// Manifests and string tables far above what apps ship are refused.
 const MAX_MANIFEST: u64 = 16 << 20;
@@ -166,6 +167,33 @@ impl AppFile {
             game_data,
             _unpacked: unpacked,
         })
+    }
+
+    /// Who signed the app. Fails when any of its files is not as it was signed,
+    /// or has another signer than the rest. Reads all of them, which takes a
+    /// moment for a big app.
+    pub fn signature(&self) -> Result<Signature> {
+        let bad = |reason: &str| {
+            Error::new(
+                Code::BadSignature,
+                format!(
+                    "{} cannot be trusted: {reason}. Get it again from its maker",
+                    self.app.label
+                ),
+            )
+        };
+        let mut found: Option<Signature> = None;
+        for part in &self.parts {
+            let signature = signature::verify(&part.path).map_err(|reason| bad(&reason))?;
+            match &found {
+                Some(first) if first.signers != signature.signers => {
+                    return Err(bad("its parts have different signers"));
+                }
+                Some(_) => {}
+                None => found = Some(signature),
+            }
+        }
+        found.ok_or_else(|| bad("it has no files"))
     }
 
     /// The files to install for a computer that runs `abis`, best first: the

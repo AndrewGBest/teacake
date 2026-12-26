@@ -9,6 +9,7 @@ use crate::app::{App, AppFile};
 use crate::desktop;
 use crate::engine::{self, Engine, EngineId};
 use crate::error::{Code, Error, Result};
+use crate::signature;
 use crate::store::{Config, Record, Records, Store};
 
 #[derive(Debug, Serialize)]
@@ -102,11 +103,18 @@ pub fn open(
     }
 
     installing(&file.app);
+    let signature = file.signature()?;
     let mut failures: Vec<(EngineId, Error)> = Vec::new();
     for (index, (id, engine)) in engines.iter().enumerate() {
         let last = index + 1 == engines.len();
         // Asked before the installation: an app that was there has data.
         let was_there = !last && has(engine.as_ref(), package);
+        // Android does this itself in Droidloom.
+        if let Some(there) = engine.installed_file(package)
+            && signature::signer(&there).map(|there| there.signers) != Ok(signature.signers.clone())
+        {
+            return Err(other_signer(&file.app));
+        }
         match engine.install(file, launch) {
             Ok(()) => {
                 let record = Record::new(*id, file)?;
@@ -151,6 +159,7 @@ pub fn open(
                 }
                 return Ok(opened(*id, true));
             }
+            Err(error) if error.code == Code::OtherSigner => return Err(other_signer(&file.app)),
             // Another engine can do better at these; the rest is about the
             // file or the computer.
             Err(error) if matches!(error.code, Code::Incompatible | Code::EngineStart) => {
@@ -182,6 +191,22 @@ pub fn open(
             reasons.join("\n")
         ),
     ))
+}
+
+/// Whoever signed the update did not sign the app that is there, and would get
+/// its data.
+fn other_signer(app: &App) -> Error {
+    Error::new(
+        Code::OtherSigner,
+        format!(
+            "{} is installed from another signer, so this file cannot update it. It can be a \
+             copy that someone changed, or come from another store. If you trust it, remove the \
+             installed app and its data first: {} uninstall {}",
+            app.label,
+            crate::brand::COMMAND,
+            app.package
+        ),
+    )
 }
 
 fn has(engine: &dyn Engine, package: &str) -> bool {

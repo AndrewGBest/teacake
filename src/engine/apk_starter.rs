@@ -13,18 +13,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{Engine, Installed, MenuEntry, abis, output, program, said};
+use super::{Engine, Installed, MenuEntry, State, abis, output, program, said};
 use crate::app::AppFile;
+use crate::brand;
 use crate::desktop::{Progress, has_new_entry_for_window};
 use crate::error::{Code, Error, Result};
 
 const FLATPAK: &str = "io.github.Jimbambuli.ApkStarter";
-/// Without Teacake's own build, the official one.
+/// The official build, for those who ask for it.
 const FLATPAK_REF: &str =
     "https://jimbambuli.github.io/apk-starter/io.github.Jimbambuli.ApkStarter.flatpakref";
 /// The branch of the build with Teacake's fixes (`engine/`), preferred when it
 /// is installed. The other one can stay next to it.
 const BRANCH: &str = "teacake";
+/// The commit in Flatpak of the build that belongs to this version, and the
+/// checksum of its file. Only a release knows them (`packaging/build.sh`).
+const COMMIT: Option<&str> = known(option_env!("TEACAKE_ENGINE_COMMIT"));
+const SHA256: Option<&str> = known(option_env!("TEACAKE_ENGINE_SHA256"));
 /// An app that ends with an error this soon after its start did not start.
 const EARLY: Duration = Duration::from_secs(3);
 
@@ -34,13 +39,27 @@ pub struct ApkStarter {
     own: bool,
 }
 
-pub fn find() -> Option<ApkStarter> {
-    if program("apk-starter").is_some() {
-        return Some(ApkStarter {
-            flatpak: false,
-            own: false,
-        });
+const fn known(value: Option<&'static str>) -> Option<&'static str> {
+    match value {
+        Some(value) if !value.is_empty() => Some(value),
+        _ => None,
     }
+}
+
+/// Teacake's own build comes first, then one that the user put on `PATH`.
+pub fn find() -> Option<ApkStarter> {
+    let flatpak = flatpak();
+    let native = program("apk-starter").map(|_| ApkStarter {
+        flatpak: false,
+        own: false,
+    });
+    match flatpak {
+        Some(flatpak) if flatpak.own => Some(flatpak),
+        flatpak => native.or(flatpak),
+    }
+}
+
+fn flatpak() -> Option<ApkStarter> {
     program("flatpak")?;
     // Not `flatpak info`: it refuses to answer when two branches are installed.
     let list = output(
@@ -230,6 +249,42 @@ impl Engine for ApkStarter {
         })?;
         Ok(parse_list(&list))
     }
+
+    /// The engine compares the signers itself, but does not notice when a file
+    /// only claims to be from one. A native build keeps its apps elsewhere.
+    fn installed_file(&self, package: &str) -> Option<PathBuf> {
+        if !self.flatpak {
+            return None;
+        }
+        Some(data()?.join(format!("apps/{package}.apk"))).filter(|file| file.is_file())
+    }
+
+    fn state(&self) -> State {
+        let build = self.flatpak.then(|| self.commit()).flatten();
+        State {
+            version: self
+                .run(&[], Code::General, |c| {
+                    c.arg("--version");
+                })
+                .ok()
+                // "apk-starter 0.9.6 (ATL ..., ART ...)"
+                .and_then(|text| text.split_whitespace().nth(1).map(str::to_owned)),
+            fixes: Some(self.own),
+            matches: COMMIT.map(|commit| self.own && build.as_deref() == Some(commit)),
+            build,
+        }
+    }
+}
+
+impl ApkStarter {
+    fn commit(&self) -> Option<String> {
+        let branch = if self.own { BRANCH } else { "" };
+        let mut command = Command::new("flatpak");
+        command.args(["info", "--show-commit", &format!("{FLATPAK}//{branch}")]);
+        let output = output(&mut command, Code::General).ok()?;
+        let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (output.status.success() && !commit.is_empty()).then_some(commit)
+    }
 }
 
 /// Where the Flatpak keeps the apps and their data.
@@ -275,24 +330,30 @@ fn parse_list(list: &str) -> Vec<Installed> {
         .collect()
 }
 
-/// Installs the build with Teacake's fixes that belongs to this version, or the
-/// official one when there is none.
-pub fn setup() -> Result<()> {
+/// Installs the build with Teacake's fixes that belongs to this version, also
+/// over an older or newer one. Never the official one unless asked: that lacks
+/// the fixes and does not keep the apps apart.
+pub fn setup(official: bool) -> Result<()> {
     if program("flatpak").is_none() {
         return Err(Error::new(
             Code::NoEngine,
             "APK Starter needs Flatpak. Install the package flatpak first",
         ));
     }
+    if official {
+        return install(&[FLATPAK_REF.as_ref()]);
+    }
+    if COMMIT.is_some()
+        && flatpak().is_some_and(|engine| engine.own && engine.commit().as_deref() == COMMIT)
+    {
+        return Ok(());
+    }
     let folder =
         tempfile::tempdir().map_err(Error::with(Code::NoEngine, "cannot make a folder"))?;
     let bundle = folder.path().join("engine.flatpak");
-    if download(&own_build(), &bundle) {
-        check(&bundle)?;
-        install(&["--bundle".as_ref(), bundle.as_os_str()])
-    } else {
-        install(&[FLATPAK_REF.as_ref()])
-    }
+    download(&own_build(), &bundle)?;
+    check(&bundle)?;
+    install(&["--bundle".as_ref(), bundle.as_os_str()])
 }
 
 fn own_build() -> String {
@@ -307,10 +368,9 @@ fn own_build() -> String {
 /// Flatpak does not check a bundle's origin, so a release knows the checksum of
 /// the one that belongs to it.
 fn check(bundle: &Path) -> Result<()> {
-    let expected = option_env!("TEACAKE_ENGINE_SHA256").unwrap_or_default();
-    if expected.is_empty() {
+    let Some(expected) = SHA256 else {
         return Ok(()); // not a release
-    }
+    };
     let sum = output(Command::new("sha256sum").arg(bundle), Code::NoEngine)?;
     if String::from_utf8_lossy(&sum.stdout)
         .split_whitespace()
@@ -326,8 +386,7 @@ fn check(bundle: &Path) -> Result<()> {
     ))
 }
 
-/// Whether the file could be downloaded.
-fn download(url: &str, path: &Path) -> bool {
+fn download(url: &str, path: &Path) -> Result<()> {
     let mut command = if program("curl").is_some() {
         let mut curl = Command::new("curl");
         curl.args(["-fsSL", "--retry", "3", "-o"]);
@@ -337,7 +396,18 @@ fn download(url: &str, path: &Path) -> bool {
         wget.args(["-q", "-O"]);
         wget
     };
-    output(command.arg(path).arg(url), Code::NoEngine).is_ok_and(|output| output.status.success())
+    let output = output(command.arg(path).arg(url), Code::NoEngine)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(Error::new(
+        Code::NoEngine,
+        format!(
+            "APK Starter with {}'s fixes could not be downloaded from {url}: {}",
+            brand::NAME,
+            said(&output)
+        ),
+    ))
 }
 
 fn install(what: &[&OsStr]) -> Result<()> {

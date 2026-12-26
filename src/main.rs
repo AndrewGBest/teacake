@@ -8,6 +8,7 @@ mod engine;
 mod error;
 mod open;
 mod res;
+mod signature;
 mod store;
 
 use std::{
@@ -22,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::app::{App, valid_package};
 use crate::desktop::Progress;
-use crate::engine::EngineId;
+use crate::engine::{EngineId, State};
 use crate::error::{Code, Error, Result};
 use crate::store::Store;
 
@@ -78,6 +79,10 @@ enum Command {
     Setup {
         #[arg(default_value = "apk-starter")]
         engine: EngineId,
+        /// The engine as its makers publish it. For APK Starter that is one
+        /// without Teacake's fixes, which does not keep apps apart as well.
+        #[arg(long)]
+        official: bool,
     },
     /// Make a double-click on an app file open it with this program.
     Register,
@@ -212,6 +217,17 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
             let mut data = json!(file.app);
             data["compatible"] = json!(runs.is_ok());
             let mut text = describe(&file.app);
+            data["signature"] = match file.signature() {
+                Ok(signature) => {
+                    let signers: Vec<&str> = signature.signers.iter().map(String::as_str).collect();
+                    text.push_str(&format!("\nSigned by: {}", signers.join(", ")));
+                    json!({"valid": true, "scheme": signature.scheme, "signers": signature.signers})
+                }
+                Err(error) => {
+                    text.push_str(&format!("\n{error}"));
+                    json!({"valid": false, "reason": error.message})
+                }
+            };
             if let Err(error) = runs {
                 text.push_str(&format!("\n{error}"));
             }
@@ -219,26 +235,34 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
         }
         Command::Engines => {
             let config = store.config()?;
-            let engines = EngineId::ALL.map(|id| (id, id.find().is_some()));
+            let engines = EngineId::ALL.map(|id| (id, id.find().map(|engine| engine.state())));
             let text: Vec<String> = engines
                 .iter()
-                .map(|(id, found)| {
-                    let state = if *found { "installed" } else { "not installed" };
+                .map(|(id, state)| {
+                    let about = state
+                        .as_ref()
+                        .map_or_else(|| "not installed".to_owned(), |state| about(*id, state));
                     let chosen = if config.engine == Some(*id) {
                         ", chosen for all apps"
                     } else {
                         ""
                     };
-                    format!("{}: {state}{chosen}", id.label())
+                    format!("{}: {about}{chosen}", id.label())
                 })
                 .collect();
-            let data = engines.map(|(id, found)| {
-                json!({"id": id, "label": id.label(), "installed": found, "chosen": config.engine == Some(id)})
+            let data = engines.map(|(id, state)| {
+                let installed = state.is_some();
+                let mut data = json!(state.unwrap_or_default());
+                data["id"] = json!(id);
+                data["label"] = json!(id.label());
+                data["installed"] = json!(installed);
+                data["chosen"] = json!(config.engine == Some(id));
+                data
             });
             Ok((json!(data), text.join("\n")))
         }
-        Command::Setup { engine } => {
-            engine.setup()?;
+        Command::Setup { engine, official } => {
+            engine.setup(*official)?;
             Ok((
                 json!({"engine": engine}),
                 format!("{} is installed", engine.label()),
@@ -270,6 +294,28 @@ fn run(cli: &Cli) -> Result<(Value, String)> {
             Ok((json!({"engine": choice, "package": app}), String::new()))
         }
     }
+}
+
+/// An installed engine, for people.
+fn about(id: EngineId, state: &State) -> String {
+    let mut text = "installed".to_owned();
+    if let Some(version) = &state.version {
+        text.push_str(&format!(", version {version}"));
+    }
+    match state.fixes {
+        Some(true) => text.push_str(&format!(" with {}'s fixes", brand::NAME)),
+        Some(false) => text.push_str(&format!(" without {}'s fixes", brand::NAME)),
+        None => {}
+    }
+    if state.matches == Some(false) {
+        let name = <EngineId as clap::ValueEnum>::to_possible_value(&id);
+        text.push_str(&format!(
+            ", not the build for this version. To get it, run: {} setup {}",
+            brand::COMMAND,
+            name.as_ref().map_or("", |name| name.get_name())
+        ));
+    }
+    text
 }
 
 fn open(
@@ -317,7 +363,7 @@ fn open(
             &format!("Installing {}", id.label()),
             "This can take a few minutes.",
         );
-        id.setup()?;
+        id.setup(false)?;
         setup.done(&format!("{} is installed", id.label()));
         opened = go();
     }

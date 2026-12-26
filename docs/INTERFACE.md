@@ -20,6 +20,8 @@ standard output, never asks anything, and shows nothing on the desktop.
 | 7 | `incompatible` | The app cannot run on this computer, or parts are missing |
 | 8 | `launch` | The app did not start |
 | 9 | `not_installed` | No engine has the app |
+| 10 | `bad_signature` | The file is not signed, or was changed after that |
+| 11 | `other_signer` | The app is installed from another signer. Only removing it, with its data, makes room for this file |
 
 New fields can appear in `data`. Existing ones stay.
 
@@ -39,8 +41,21 @@ not when it ends. The first start of an engine can take minutes.
 window of its own (`has_window`), such as an add-on for another app, is only
 installed.
 
+Before it installs a file, it checks the signature as Android does, over all of
+the file. It refuses a file without a valid one, and an update that is not
+signed by the signer of the installed app. No option turns this off.
+
 **`info FILE`** has the same fields without `engine` and `installed`, and adds
-`compatible`: whether this computer can run the app's code.
+`compatible`: whether this computer can run the app's code, and `signature`:
+
+    {"valid": true, "scheme": "v3", "signers": ["dec73429ce25..."]}
+    {"valid": false, "reason": "..."}
+
+`signers` are the SHA-256 checksums of the signers' certificates, as F-Droid's
+index has them. A valid signature says that nobody changed the file since that
+signer made it, not who that is: compare it with one that you know. For apps
+that changed their key, it is the first one. `info` reads the whole file for
+this, which takes seconds for one of gigabytes.
 
 **`launch PACKAGE [LINK] [--engine ENGINE]`** and
 **`uninstall PACKAGE [--engine ENGINE]`** return `package` and `engine`.
@@ -48,9 +63,25 @@ installed.
 **`list`** returns `[{"package", "label", "engine"}]`. It starts Droidloom if
 that is installed and stopped.
 
-**`engines`** returns `[{"id", "label", "installed", "chosen"}]`.
+**`engines`** returns `[{"id", "label", "installed", "chosen", "version",
+"build", "fixes", "matches"}]`. The last four are null when they are not known:
 
-**`setup ENGINE`** installs an engine and returns `engine`. Droidloom needs an
-administrator, so its setup only works in a terminal.
+- `version`: the engine's own version, such as `0.9.6`
+- `build`: the exact build, for APK Starter as a Flatpak: its commit there
+- `fixes`: whether it is APK Starter with Teacake's fixes. Only that one keeps
+  apps apart from each other and from your files. Always null for Droidloom
+- `matches`: whether it is the build that belongs to this version of Teacake.
+  When it is false, run `setup`. Null for Droidloom and when Teacake was not
+  taken from a release
+
+`open` uses the engine that is there and never renews it, so look at `matches`
+after an update of Teacake.
+
+**`setup ENGINE [--official]`** installs an engine and returns `engine`. For APK
+Starter that is the build with Teacake's fixes that belongs to this version, also
+in place of an older one. It does nothing when that is there. When it cannot be
+downloaded, setup fails with `no_engine`; it takes the official APK Starter, which
+has no fixes, only with `--official`. Droidloom needs an administrator, so its
+setup only works in a terminal.
 
 **`use ENGINE|auto [--app PACKAGE]`** sets the engine for one app or all.

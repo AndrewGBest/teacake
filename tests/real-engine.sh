@@ -58,11 +58,15 @@ fdroid() {
     return 1
 }
 
-$teacake setup apk-starter
+$teacake setup apk-starter --official
+$teacake --json engines | tee /dev/stderr |
+    jq -e '.data[] | select(.id == "apk-starter") | .installed and (.fixes | not) and .version and .build'
 try hello tests/fixtures/hello.apk
 try hello-bundle tests/fixtures/hello.apks
 try hello-again tests/fixtures/hello.apks
 $teacake --json list | jq -e '.data[] | select(.package == "org.example.hello")'
+# An update from someone else gets no access to the app's data.
+$teacake --json open tests/fixtures/other-signer.apk | tee /dev/stderr | jq -e '.error.code == "other_signer"'
 $teacake --json uninstall org.example.hello
 if $teacake --json list | grep org.example.hello; then exit 1; fi
 

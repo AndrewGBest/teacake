@@ -20,6 +20,10 @@ pub enum Code {
     Launch,
     /// The app is not installed.
     NotInstalled,
+    /// The file is not signed, or was changed after that.
+    BadSignature,
+    /// The installed app is signed by someone else.
+    OtherSigner,
 }
 
 impl Code {
@@ -34,6 +38,8 @@ impl Code {
             Code::Incompatible => 7,
             Code::Launch => 8,
             Code::NotInstalled => 9,
+            Code::BadSignature => 10,
+            Code::OtherSigner => 11,
         }
     }
 
@@ -47,6 +53,8 @@ impl Code {
             Code::Incompatible => "incompatible",
             Code::Launch => "launch",
             Code::NotInstalled => "not_installed",
+            Code::BadSignature => "bad_signature",
+            Code::OtherSigner => "other_signer",
         }
     }
 }
