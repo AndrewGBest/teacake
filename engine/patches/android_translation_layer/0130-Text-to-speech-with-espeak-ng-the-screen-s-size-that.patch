@@ -1,0 +1,1160 @@
+From 883d3b0911741b115649affd8eb4b62195056285 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 00:44:40 +0000
+Subject: [PATCH] Text to speech with espeak-ng; the screen's size that an
+ upright app finds at its start is its window's
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/Activity.java        |  53 ++-
+ src/api-impl/android/atl/ATLLoadedApp.java    |   7 +-
+ src/api-impl/android/content/Context.java     |   1 +
+ .../android/speech/tts/ATLSpeaker.java        | 288 +++++++++++++++
+ .../android/speech/tts/ATLVoices.java         | 154 ++++++++
+ .../android/speech/tts/TextToSpeech.java      | 345 +++++++++++++++---
+ .../speech/tts/UtteranceProgressListener.java |  47 ++-
+ src/api-impl/meson.build                      |   2 +
+ 8 files changed, 833 insertions(+), 64 deletions(-)
+ create mode 100644 src/api-impl/android/speech/tts/ATLSpeaker.java
+ create mode 100644 src/api-impl/android/speech/tts/ATLVoices.java
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+index 272e784..de2df0d 100644
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -186,6 +186,36 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 		ATLLoadedApp.applyConfigurationToResources(sys_config);
+ 	}
+ 
++	/** The activity a launcher starts, null if there is none. */
++	private static String launcherActivity() {
++		String className = null;
++		int best = 0;
++		for (PackageParser.Activity activity : ATLLoadedApp.getPrimaryApplication().pkg.activities) {
++			if (!activity.info.enabled)
++				continue;
++			for (PackageParser.IntentInfo filter : activity.intents) {
++				int score = !filter.hasAction(Intent.ACTION_MAIN) ? 0
++				            : filter.hasCategory(Intent.CATEGORY_LAUNCHER) ? 3
++				            : filter.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER) ? 2 // an app for TVs only
++				            : filter.hasCategory(Intent.CATEGORY_HOME) ? 1 : 0; // a home screen
++				if (score > best) {
++					className = activity.info.targetActivity != null ? activity.info.targetActivity : activity.className;
++					best = score;
++				}
++			}
++			if (best == 3)
++				break;
++		}
++		return className;
++	}
++
++	/** Before the Application is created: an app may keep the size of the screen it finds then (React Native). */
++	public static void atlShapeFirstWindow() {
++		String className = launcherActivity();
++		if (className != null)
++			shapeFirstWindow(className);
++	}
++
+ 	/**
+ 	 * Helper function to be called from native code to construct main activity
+ 	 *
+@@ -207,30 +237,22 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 				className = file.getComponent().getClassName();
+ 			}
+ 		}
+-		if (className == null) {
++		if (className == null && uri == null) {
++			className = launcherActivity();
++		} else if (className == null) {
+ 			int best = 0;
+ 			for (PackageParser.Activity activity : ATLLoadedApp.getPrimaryApplication().pkg.activities) {
+ 				if (!activity.info.enabled)
+ 					continue;
+ 				for (PackageParser.IntentInfo filter : activity.intents) {
+ 					Slog.i(TAG, filter.toString());
+-					int score;
+-					if (uri == null)
+-						score = !filter.hasAction(Intent.ACTION_MAIN) ? 0
+-						        : filter.hasCategory(Intent.CATEGORY_LAUNCHER) ? 3
+-						        : filter.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER) ? 2 // an app for TVs only
+-						        : filter.hasCategory(Intent.CATEGORY_HOME) ? 1 : 0; // a home screen
+-					else if (filter.hasCategory(Intent.CATEGORY_DEFAULT))
+-						score = filter.match(intent.getAction(), intent.getType(), uri.getScheme(), uri, intent.getCategories(), TAG);
+-					else
+-						score = 0;
++					int score = filter.hasCategory(Intent.CATEGORY_DEFAULT)
++					                ? filter.match(intent.getAction(), intent.getType(), uri.getScheme(), uri, intent.getCategories(), TAG) : 0;
+ 					if (score > best) {
+ 						className = activity.info.targetActivity != null ? activity.info.targetActivity : activity.className;
+ 						best = score;
+ 					}
+ 				}
+-				if (uri == null && best == 3)
+-					break;
+ 			}
+ 		} else {
+ 			className = className.replace('/', '.');
+@@ -801,6 +823,11 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, Ke
+ 					deliverActivityResult(requestCode, resultCode, data);
+ 				}
+ 			}).show();
++		} else if (android.speech.tts.TextToSpeech.Engine.ACTION_CHECK_TTS_DATA.equals(intent.getAction())) {
++			Intent data = android.speech.tts.TextToSpeech.atlCheckTtsData();
++			boolean voices = !data.getStringArrayListExtra(android.speech.tts.TextToSpeech.Engine.EXTRA_AVAILABLE_VOICES).isEmpty();
++			new Handler(Looper.getMainLooper()).post(() -> deliverActivityResult(requestCode, voices ? android.speech.tts.TextToSpeech.Engine.CHECK_VOICE_DATA_PASS
++			                                                                                   : android.speech.tts.TextToSpeech.Engine.CHECK_VOICE_DATA_FAIL, data));
+ 		} else if (CameraCapture.handles(intent) && android.hardware.Camera.getNumberOfCameras() > 0) {
+ 			new CameraCapture(this, intent, new CameraCapture.Listener() {
+ 				@Override
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index e8ae72e..622f0eb 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -23,6 +23,7 @@ import android.os.Handler;
+ import android.os.Looper;
+ import android.util.DisplayMetrics;
+ import android.util.Slog;
++import android.view.Display;
+ import dalvik.system.BaseDexClassLoader;
+ import dalvik.system.PathClassLoader;
+ import java.io.File;
+@@ -115,7 +116,11 @@ public final class ATLLoadedApp {
+ 				resourcesConfig = new Configuration(config);
+ 				resourcesConfig.updateFrom(entry.getValue());
+ 			}
+-			resources.updateConfiguration(resourcesConfig, null);
++			/* the size of the window came with the configuration */
++			DisplayMetrics metrics = resources.getDisplayMetrics();
++			metrics.widthPixels = metrics.noncompatWidthPixels = Display.window_width;
++			metrics.heightPixels = metrics.noncompatHeightPixels = Display.window_height;
++			resources.updateConfiguration(resourcesConfig, metrics);
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 6e8832e..dc56eea 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -349,6 +349,7 @@ public abstract class Context {
+ 	static Application createApplication(long native_window) throws Exception {
+ 		/* the input devices that ATL reads itself (game controllers), there before the app starts like on Android */
+ 		com.android.server.input.EventHub.start();
++		android.app.Activity.atlShapeFirstWindow();
+ 		Application application = ATLLoadedApp.getPrimaryApplication().getApplication();
+ 		application.native_window = native_window;
+ 		this_application = application;
+diff --git a/src/api-impl/android/speech/tts/ATLSpeaker.java b/src/api-impl/android/speech/tts/ATLSpeaker.java
+new file mode 100644
+index 0000000..e2a84d5
+--- /dev/null
++++ b/src/api-impl/android/speech/tts/ATLSpeaker.java
+@@ -0,0 +1,288 @@
++package android.speech.tts;
++
++import android.media.AudioAttributes;
++import android.media.AudioFormat;
++import android.media.AudioTrack;
++import android.media.MediaPlayer;
++import android.net.Uri;
++import android.util.Log;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.List;
++
++/* The queue of a TextToSpeech, which AOSP has in the engine's process (TextToSpeechService): one item after the other
++ * on a thread that ends when it has had nothing to do for a while. */
++class ATLSpeaker {
++	private static final String TAG = "TextToSpeech";
++	private static final int HEADER = 44; /* of a WAV file */
++	private static final long IDLE_MS = 5000;
++
++	/** One call of speak(), synthesizeToFile(), playEarcon() or playSilentUtterance(). */
++	static class Item {
++		String utteranceId;
++		String text;
++		String voice;
++		int rate = 100; /* percent */
++		int pitch = 100;
++		float volume = 1, pan = 0;
++		AudioAttributes attributes;
++		OutputStream file; /* the sound goes there instead of the speaker */
++		Uri sound; /* instead of a text */
++		long silence; /* ms, instead of a text */
++	}
++
++	private final android.content.Context context;
++	private final ArrayDeque<Item> queue = new ArrayDeque<>();
++	private Thread thread;
++	private Item current;
++	private boolean stopped; /* current shall end */
++	private Process process;
++	private AudioTrack track; /* what is spoken now */
++	private volatile UtteranceProgressListener listener;
++
++	ATLSpeaker(android.content.Context context) {
++		this.context = context;
++	}
++
++	void setListener(UtteranceProgressListener listener) {
++		this.listener = listener;
++	}
++
++	synchronized void add(Item item) {
++		queue.add(item);
++		notifyAll();
++		if (thread == null) {
++			thread = new Thread(this::run, "TextToSpeech");
++			thread.start();
++		}
++	}
++
++	synchronized boolean isSpeaking() {
++		return current != null || !queue.isEmpty();
++	}
++
++	/** TextToSpeechService.SynthHandler.stopForApp(): what waits and what is spoken ends, with onStop() */
++	void stop() {
++		List<Item> dropped;
++		synchronized (this) {
++			dropped = new ArrayList<>(queue);
++			queue.clear();
++			if (current != null) {
++				stopped = true;
++				if (process != null)
++					process.destroy();
++				if (track != null)
++					track.pause(); // wakes a write() that waits
++				notifyAll();
++			}
++		}
++		for (Item item : dropped) {
++			close(item);
++			if (item.utteranceId != null && listener != null)
++				listener.onStop(item.utteranceId, false);
++		}
++	}
++
++	private synchronized boolean isStopped() {
++		return stopped;
++	}
++
++	private void run() {
++		while (true) {
++			Item item;
++			synchronized (this) {
++				current = null;
++				stopped = false;
++				long end = System.currentTimeMillis() + IDLE_MS;
++				while (queue.isEmpty()) {
++					long left = end - System.currentTimeMillis();
++					if (left <= 0) {
++						thread = null;
++						return;
++					}
++					try {
++						wait(left);
++					} catch (InterruptedException e) {
++					}
++				}
++				item = current = queue.poll();
++			}
++			String id = item.utteranceId;
++			int error = 0;
++			try {
++				if (item.text != null) {
++					speak(item);
++				} else {
++					start(item);
++					if (item.sound != null)
++						play(item.sound);
++					else
++						pause(item.silence);
++				}
++			} catch (IOException | RuntimeException e) {
++				Log.w(TAG, "speaking failed", e);
++				error = TextToSpeech.ERROR_SYNTHESIS;
++			}
++			close(item);
++			UtteranceProgressListener to = listener;
++			if (id == null || to == null)
++				continue;
++			if (isStopped())
++				to.onStop(id, true);
++			else if (error != 0)
++				to.onError(id, error);
++			else
++				to.onDone(id);
++		}
++	}
++
++	private static void close(Item item) {
++		if (item.file == null)
++			return;
++		try {
++			item.file.close();
++		} catch (IOException e) {
++			Log.w(TAG, "closing the file failed", e);
++		}
++	}
++
++	private void start(Item item) {
++		if (item.utteranceId != null && listener != null)
++			listener.onStart(item.utteranceId);
++	}
++
++	private synchronized void pause(long ms) {
++		long end = System.currentTimeMillis() + ms, left;
++		while (!stopped && (left = end - System.currentTimeMillis()) > 0) {
++			try {
++				wait(left);
++			} catch (InterruptedException e) {
++			}
++		}
++	}
++
++	private void play(Uri sound) throws IOException {
++		MediaPlayer player = new MediaPlayer();
++		try {
++			player.setDataSource(context, sound);
++			player.prepare();
++			player.start();
++			pause(player.getDuration());
++		} finally {
++			player.release();
++		}
++	}
++
++	private static int clamp(int value, int low, int high) {
++		return Math.max(low, Math.min(high, value));
++	}
++
++	private void speak(Item item) throws IOException {
++		/* espeak-ng: 175 words a minute and a pitch of 50 are its normal voice */
++		Process p = ATLVoices.command("-v", item.voice, "-s", String.valueOf(clamp(175 * item.rate / 100, 80, 900)), "-p",
++		                              String.valueOf(clamp(50 * item.pitch / 100, 0, 99)), "-b", "1", "--stdin", "--stdout").start();
++		synchronized (this) {
++			process = p;
++			if (stopped)
++				p.destroy();
++		}
++		try {
++			p.getErrorStream().close();
++			OutputStream text = p.getOutputStream();
++			text.write(item.text.getBytes("UTF-8"));
++			text.close();
++			InputStream sound = p.getInputStream();
++			byte[] header = new byte[HEADER];
++			if (ATLVoices.readFully(sound, header) < HEADER) {
++				start(item);
++				if (!isStopped() && !item.text.trim().isEmpty())
++					throw new IOException("no sound from espeak-ng");
++				return;
++			}
++			int rate = (header[24] & 0xff) | (header[25] & 0xff) << 8 | (header[26] & 0xff) << 16;
++			UtteranceProgressListener to = item.utteranceId != null ? listener : null;
++			if (to != null)
++				to.onBeginSynthesis(item.utteranceId, rate, AudioFormat.ENCODING_PCM_16BIT, 1);
++			start(item);
++			if (item.file != null) {
++				writeFile(item, to, sound, header);
++				return;
++			}
++			AudioTrack track = new AudioTrack(item.attributes, new AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
++			                       .setChannelMask(item.pan == 0 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO).build(),
++			                       rate / 2, AudioTrack.MODE_STREAM, 0);
++			synchronized (this) {
++				this.track = track;
++				if (!stopped)
++					track.play();
++			}
++			long begin = System.currentTimeMillis();
++			byte[] data = new byte[rate / 5 / 2 * 2]; // a tenth of a second, so that stop() is heard at once
++			long frames = 0;
++			int n;
++			while (!isStopped() && (n = ATLVoices.readFully(sound, data) & ~1) > 0) {
++				if (to != null)
++					to.onAudioAvailable(item.utteranceId, java.util.Arrays.copyOf(data, n));
++				byte[] louder = mix(data, n, item);
++				track.write(louder, 0, item.pan == 0 ? n : 2 * n);
++				frames += n / 2;
++			}
++			/* until the last of it was heard; some outputs never report that */
++			long end = begin + frames * 1000 / rate + 500;
++			while (!isStopped() && track.getPlaybackHeadPosition() < frames && System.currentTimeMillis() < end)
++				pause(20);
++			if (isStopped())
++				track.flush();
++		} finally {
++			p.destroy();
++			synchronized (this) {
++				process = null;
++				if (track != null)
++					track.release();
++				track = null;
++			}
++		}
++	}
++
++	/** the volume and the side (Engine.KEY_PARAM_VOLUME, KEY_PARAM_PAN) */
++	private static byte[] mix(byte[] data, int length, Item item) {
++		if (item.volume == 1 && item.pan == 0)
++			return data;
++		int channels = item.pan == 0 ? 1 : 2;
++		byte[] out = new byte[length * channels];
++		for (int i = 0; i < length; i += 2) {
++			int sample = (short)((data[i] & 0xff) | data[i + 1] << 8);
++			for (int c = 0; c < channels; c++) {
++				float side = c == 0 ? Math.min(1, 1 - item.pan) : Math.min(1, 1 + item.pan);
++				int value = Math.round(sample * item.volume * side);
++				out[i * channels + 2 * c] = (byte)value;
++				out[i * channels + 2 * c + 1] = (byte)(value >> 8);
++			}
++		}
++		return out;
++	}
++
++	private void writeFile(Item item, UtteranceProgressListener to, InputStream sound, byte[] header) throws IOException {
++		java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
++		byte[] data = new byte[8192];
++		int n;
++		while ((n = sound.read(data)) > 0) {
++			all.write(data, 0, n);
++			if (to != null)
++				to.onAudioAvailable(item.utteranceId, java.util.Arrays.copyOf(data, n));
++		}
++		if (isStopped())
++			return;
++		/* the program does not know the length when it writes the header */
++		for (int i = 0; i < 4; i++) {
++			header[4 + i] = (byte)((all.size() + HEADER - 8) >> 8 * i);
++			header[40 + i] = (byte)(all.size() >> 8 * i);
++		}
++		item.file.write(header);
++		all.writeTo(item.file);
++		item.file.flush();
++	}
++}
+diff --git a/src/api-impl/android/speech/tts/ATLVoices.java b/src/api-impl/android/speech/tts/ATLVoices.java
+new file mode 100644
+index 0000000..3fc1172
+--- /dev/null
++++ b/src/api-impl/android/speech/tts/ATLVoices.java
+@@ -0,0 +1,154 @@
++package android.speech.tts;
++
++import android.util.Log;
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++import java.util.Locale;
++import java.util.MissingResourceException;
++
++/* The voices of ATL's speech engine: the program espeak-ng, which comes along and works without the internet. It is
++ * started for each text and ends with it, so an app that does not speak pays nothing for it. */
++class ATLVoices {
++	private static final String TAG = "TextToSpeech";
++	static final String ENGINE = "org.espeak.ng";
++	static final String ENGINE_LABEL = "eSpeak NG";
++
++	private static List<Voice> voices;
++
++	/** The program, null if it is not installed. */
++	static File program() {
++		String path = System.getenv("PATH");
++		for (String dir : ((path != null ? path + ":" : "") + "/app/bin:/usr/bin").split(":")) {
++			File file = new File(dir, "espeak-ng");
++			if (file.canExecute())
++				return file;
++		}
++		return null;
++	}
++
++	static ProcessBuilder command(String... arguments) {
++		File program = program();
++		List<String> command = new ArrayList<>();
++		command.add(program.getPath());
++		File data = new File(program.getParentFile().getParentFile(), "share/espeak-ng-data");
++		if (data.isDirectory())
++			command.add("--path=" + data.getParent());
++		Collections.addAll(command, arguments);
++		return new ProcessBuilder(command);
++	}
++
++	/** All voices, the preferred one of a language first; empty without the program. */
++	static synchronized List<Voice> all() {
++		if (voices != null)
++			return voices;
++		List<Voice> found = new ArrayList<>();
++		if (program() != null) {
++			try {
++				Process process = command("--voices").start();
++				process.getOutputStream().close();
++				process.getErrorStream().close();
++				BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), "UTF-8"));
++				reader.readLine(); // the names of the columns: Pty Language Age/Gender VoiceName File Other Languages
++				String line;
++				while ((line = reader.readLine()) != null) {
++					String[] columns = line.trim().split("\\s+");
++					if (columns.length < 5)
++						continue;
++					Locale locale = localeOf(columns[1]);
++					if (locale != null)
++						found.add(new Voice(columns[1], locale, Voice.QUALITY_NORMAL, Voice.LATENCY_LOW, false, Collections.<String>emptySet()));
++				}
++				process.waitFor();
++			} catch (IOException | InterruptedException e) {
++				Log.w(TAG, "no voices", e);
++			}
++		}
++		voices = found;
++		return voices;
++	}
++
++	/** The locale of a language of espeak-ng («en-gb-scotland», «cmn»), null for one that Java has no name for. */
++	private static Locale localeOf(String language) {
++		switch (language) {
++			case "cmn":
++				return Locale.SIMPLIFIED_CHINESE;
++			case "yue":
++				return new Locale("yue", "HK");
++		}
++		Locale locale = Locale.forLanguageTag(language);
++		return locale.getLanguage().isEmpty() ? null : locale;
++	}
++
++	/** Two languages are the same in any spelling («en» and «eng», «he» and «iw»). */
++	private static boolean sameLanguage(Locale a, Locale b) {
++		return a.getLanguage().equals(b.getLanguage()) || iso3Language(a).equals(iso3Language(b));
++	}
++
++	static String iso3Language(Locale locale) {
++		try {
++			String language = locale.getISO3Language();
++			return "nob".equals(language) ? "nor" : language;
++		} catch (MissingResourceException e) {
++			return locale.getLanguage();
++		}
++	}
++
++	static String iso3Country(Locale locale) {
++		try {
++			return locale.getISO3Country();
++		} catch (MissingResourceException e) {
++			return locale.getCountry();
++		}
++	}
++
++	/** The best voice for a locale, null if its language is not spoken: the one of its country, else that of the
++	 * language alone, else American English and the first one of other languages. */
++	static Voice find(Locale locale) {
++		Voice best = null;
++		int bestScore = 0;
++		for (Voice voice : all()) {
++			Locale of = voice.getLocale();
++			if (!sameLanguage(of, locale))
++				continue;
++			boolean plain = of.getVariant().isEmpty() && of.getScript().isEmpty() && of.getExtensionKeys().isEmpty();
++			int score = 1 + (plain ? 1 : 0);
++			if (!locale.getCountry().isEmpty() && iso3Country(of).equals(iso3Country(locale)))
++				score += 8;
++			else if ("419".equals(of.getCountry()) && !locale.getCountry().isEmpty() && !"ES".equals(locale.getCountry()))
++				score += 5; // Latin America
++			else if (of.getCountry().isEmpty() && of.getScript().isEmpty())
++				score += 4;
++			else if ("US".equals(of.getCountry()))
++				score += 2;
++			if (score > bestScore) {
++				best = voice;
++				bestScore = score;
++			}
++		}
++		return best;
++	}
++
++	/** TextToSpeech.isLanguageAvailable() */
++	static int availability(Locale locale) {
++		Voice voice = locale == null ? null : find(locale);
++		if (voice == null)
++			return TextToSpeech.LANG_NOT_SUPPORTED;
++		if (!locale.getCountry().isEmpty() && iso3Country(voice.getLocale()).equals(iso3Country(locale)))
++			return TextToSpeech.LANG_COUNTRY_AVAILABLE;
++		return TextToSpeech.LANG_AVAILABLE;
++	}
++
++	/** reads until the array is full or the stream ends; the bytes read */
++	static int readFully(InputStream in, byte[] data) throws IOException {
++		int length = 0, n;
++		while (length < data.length && (n = in.read(data, length, data.length - length)) > 0)
++			length += n;
++		return length;
++	}
++}
+diff --git a/src/api-impl/android/speech/tts/TextToSpeech.java b/src/api-impl/android/speech/tts/TextToSpeech.java
+index 94e6870..dbfcaa9 100644
+--- a/src/api-impl/android/speech/tts/TextToSpeech.java
++++ b/src/api-impl/android/speech/tts/TextToSpeech.java
+@@ -20,33 +20,54 @@ public class TextToSpeech {
+ 
+ 	private final Context mContext;
+ 	private final java.util.Map<String, android.net.Uri> mEarcons = new java.util.HashMap<>();
++	private final java.util.Map<String, android.net.Uri> mSounds = new java.util.HashMap<>(); // addSpeech()
++	private final ATLSpeaker mSpeaker;
++	private volatile boolean mReady;
++	private volatile Voice mVoice;
+ 
+ 	public TextToSpeech(Context context, TextToSpeech.OnInitListener listener) {
+-		mContext = context;
+-		new Handler(Looper.getMainLooper()).post(new Runnable() {
+-			@Override
+-			public void run() {
+-				listener.onInit(ERROR);
+-			}
+-		});
++		this(context, listener, null);
+ 	}
+ 
+-	/* AOSP TextToSpeech(Context, OnInitListener, String engine): the engine package is looked up, which fails as
+-	 * without a name, as ATL has no engine installed */
++	/* AOSP TextToSpeech(Context, OnInitListener, String engine) binds to the engine and calls onInit() on the main
++	 * thread; ATL has the one engine (ATLVoices), whose voices are looked up first */
+ 	public TextToSpeech(Context context, TextToSpeech.OnInitListener listener, String engine) {
+-		this(context, listener);
++		mContext = context;
++		mSpeaker = new ATLSpeaker(context);
++		new Thread(() -> {
++			mVoice = getDefaultVoiceOfEngine();
++			new Handler(Looper.getMainLooper()).post(() -> {
++				mReady = mVoice != null && !mShutdown;
++				if (listener != null)
++					listener.onInit(mReady ? SUCCESS : ERROR);
++			});
++		}, "TextToSpeech.init").start();
+ 	}
+ 
++	private static Voice getDefaultVoiceOfEngine() {
++		Voice voice = ATLVoices.find(java.util.Locale.getDefault());
++		return voice != null ? voice : ATLVoices.find(java.util.Locale.US);
++	}
++
++	/* AOSP UtteranceProgressListener.from() */
++	@Deprecated
+ 	public int setOnUtteranceCompletedListener(TextToSpeech.OnUtteranceCompletedListener listener) {
+-		return ERROR;
++		mSpeaker.setListener(UtteranceProgressListener.from(listener));
++		return SUCCESS;
+ 	}
+ 
+ 	public int setOnUtteranceProgressListener(UtteranceProgressListener listener) {
+-		return ERROR;
++		mSpeaker.setListener(listener);
++		return SUCCESS;
+ 	}
+ 
+-	/* AOSP TextToSpeech.shutdown(): without a bound engine there is nothing to disconnect */
++	private volatile boolean mShutdown;
++
++	/* AOSP TextToSpeech.shutdown() */
+ 	public void shutdown() {
++		mShutdown = true;
++		mReady = false;
++		mSpeaker.stop();
+ 	}
+ 
+ 	/* AOSP TextToSpeech results and queue modes */
+@@ -59,37 +80,131 @@ public class TextToSpeech {
+ 	public static final int LANG_MISSING_DATA = -1;
+ 	public static final int LANG_NOT_SUPPORTED = -2;
+ 
+-	/* ATL has no TTS engine, so the constructor reports ERROR and TextToSpeech is never bound to one: the methods
+-	 * that need the engine return the error result of AOSP runAction() ("not bound to TTS engine") */
+-	private <R> R notBound(R errorResult, String method) {
+-		android.util.Log.w("TextToSpeech", method + " failed: not bound to TTS engine");
+-		return errorResult;
++	/* the error result of AOSP runAction() before onInit(), after shutdown() and without an engine */
++	private boolean ready(String method) {
++		if (!mReady)
++			android.util.Log.w("TextToSpeech", method + " failed: not bound to TTS engine");
++		return mReady;
+ 	}
+ 
+ 	/* AOSP TextToSpeech.setLanguage() */
+ 	public int setLanguage(final java.util.Locale loc) {
+-		return notBound(LANG_NOT_SUPPORTED, "setLanguage");
++		if (!ready("setLanguage") || loc == null)
++			return LANG_NOT_SUPPORTED;
++		int result = ATLVoices.availability(loc);
++		if (result >= LANG_AVAILABLE)
++			mVoice = ATLVoices.find(loc);
++		return result;
+ 	}
+ 
+ 	/* AOSP TextToSpeech.isLanguageAvailable() */
+ 	public int isLanguageAvailable(final java.util.Locale loc) {
+-		return notBound(LANG_NOT_SUPPORTED, "isLanguageAvailable");
++		return ready("isLanguageAvailable") ? ATLVoices.availability(loc) : LANG_NOT_SUPPORTED;
+ 	}
+ 
+ 	/* AOSP TextToSpeech.isSpeaking() */
+ 	public boolean isSpeaking() {
+-		return notBound(false, "isSpeaking");
++		return mSpeaker.isSpeaking();
++	}
++
++	/* the parameters of a call: Engine.KEY_PARAM_*, as numbers or strings, over the ones set for all */
++	private ATLSpeaker.Item item(android.os.Bundle params, String utteranceId) {
++		ATLSpeaker.Item item = new ATLSpeaker.Item();
++		item.utteranceId = utteranceId;
++		synchronized (mParams) {
++			item.rate = mParams.getInt("rate", 100);
++			item.pitch = mParams.getInt("pitch", 100);
++			item.attributes = (android.media.AudioAttributes)mParams.getParcelable("audioAttributes");
++		}
++		if (params != null) {
++			item.volume = Math.max(0, Math.min(1, number(params, Engine.KEY_PARAM_VOLUME, 1)));
++			item.pan = Math.max(-1, Math.min(1, number(params, Engine.KEY_PARAM_PAN, 0)));
++			int stream = (int)number(params, Engine.KEY_PARAM_STREAM, -1);
++			if (stream >= 0)
++				item.attributes = new android.media.AudioAttributes.Builder().setLegacyStreamType(stream).build();
++		}
++		if (item.attributes == null)
++			item.attributes = new android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA)
++			                      .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH).build();
++		Voice voice = mVoice;
++		item.voice = voice.getName();
++		return item;
++	}
++
++	private static float number(android.os.Bundle params, String key, float otherwise) {
++		Object value = params.get(key);
++		try {
++			return value instanceof Number ? ((Number)value).floatValue() : value != null ? Float.parseFloat(value.toString()) : otherwise;
++		} catch (NumberFormatException e) {
++			return otherwise;
++		}
++	}
++
++	private static android.os.Bundle bundle(java.util.Map<String, String> params) {
++		if (params == null)
++			return null;
++		android.os.Bundle bundle = new android.os.Bundle();
++		for (java.util.Map.Entry<String, String> entry : params.entrySet())
++			bundle.putString(entry.getKey(), entry.getValue());
++		return bundle;
++	}
++
++	private static String utteranceId(java.util.Map<String, String> params) {
++		return params == null ? null : params.get(Engine.KEY_PARAM_UTTERANCE_ID);
++	}
++
++	private int queue(ATLSpeaker.Item item, int queueMode) {
++		if (queueMode != QUEUE_ADD)
++			mSpeaker.stop();
++		mSpeaker.add(item);
++		return SUCCESS;
+ 	}
+ 
+ 	/* AOSP TextToSpeech.speak(CharSequence, int, Bundle, String) */
+ 	public int speak(final CharSequence text, final int queueMode, final android.os.Bundle params, final String utteranceId) {
+-		return notBound(ERROR, "speak");
++		if (!ready("speak") || text == null)
++			return ERROR;
++		ATLSpeaker.Item item = item(params, utteranceId);
++		synchronized (mSounds) {
++			item.sound = mSounds.get(text.toString());
++		}
++		if (item.sound == null)
++			item.text = text.toString();
++		return queue(item, queueMode);
+ 	}
+ 
+ 	/* AOSP TextToSpeech.speak(String, int, HashMap) */
+ 	@Deprecated
+ 	public int speak(final String text, final int queueMode, final java.util.HashMap<String, String> params) {
+-		return speak(text, queueMode, (android.os.Bundle)null, params == null ? null : params.get("utteranceId"));
++		return speak(text, queueMode, bundle(params), utteranceId(params));
++	}
++
++	/* AOSP TextToSpeech.addSpeech(): a sound for a text */
++	public int addSpeech(String text, android.net.Uri uri) {
++		synchronized (mSounds) {
++			mSounds.put(text, uri);
++		}
++		return SUCCESS;
++	}
++
++	public int addSpeech(CharSequence text, String packagename, int resourceId) {
++		return addSpeech(text.toString(), resourceUri(packagename, resourceId));
++	}
++
++	public int addSpeech(String text, String packagename, int resourceId) {
++		return addSpeech(text, resourceUri(packagename, resourceId));
++	}
++
++	public int addSpeech(CharSequence text, java.io.File file) {
++		return addSpeech(text.toString(), android.net.Uri.fromFile(file));
++	}
++
++	public int addSpeech(String text, String filename) {
++		return addSpeech(text, android.net.Uri.parse(filename));
++	}
++
++	private static android.net.Uri resourceUri(String packagename, int resourceId) {
++		return new android.net.Uri.Builder().scheme("android.resource").encodedAuthority(packagename).appendEncodedPath(String.valueOf(resourceId)).build();
+ 	}
+ 
+ 	/* AOSP TextToSpeech.setSpeechRate(): kept in the request parameters (Engine.KEY_PARAM_RATE), needs no engine */
+@@ -109,7 +224,8 @@ public class TextToSpeech {
+ 	}
+ 
+ 	public int stop() {
+-		return ERROR;
++		mSpeaker.stop();
++		return SUCCESS;
+ 	}
+ 
+ 	/* AOSP setPitch(): kept in the request parameters (Engine.KEY_PARAM_PITCH), needs no engine */
+@@ -139,8 +255,7 @@ public class TextToSpeech {
+ 
+ 	/* AOSP addEarcon(): the earcon map is kept locally, needs no engine */
+ 	public int addEarcon(String earcon, String packagename, int resourceId) {
+-		return addEarcon(earcon, new android.net.Uri.Builder().scheme("android.resource")
+-		                             .encodedAuthority(packagename).appendEncodedPath(String.valueOf(resourceId)).build());
++		return addEarcon(earcon, resourceUri(packagename, resourceId));
+ 	}
+ 
+ 	public int addEarcon(String earcon, String filename) {
+@@ -158,67 +273,127 @@ public class TextToSpeech {
+ 		}
+ 	}
+ 
+-	/* AOSP: the methods below run on the engine (runAction()) and give its error result unbound */
+ 	public int playEarcon(final String earcon, final int queueMode, final android.os.Bundle params, final String utteranceId) {
+-		return notBound(ERROR, "playEarcon");
++		android.net.Uri sound;
++		synchronized (mEarcons) {
++			sound = mEarcons.get(earcon);
++		}
++		if (!ready("playEarcon") || sound == null)
++			return ERROR;
++		ATLSpeaker.Item item = item(params, utteranceId);
++		item.sound = sound;
++		return queue(item, queueMode);
+ 	}
+ 
+ 	@Deprecated
+ 	public int playEarcon(final String earcon, final int queueMode, final java.util.HashMap<String, String> params) {
+-		return notBound(ERROR, "playEarcon");
++		return playEarcon(earcon, queueMode, bundle(params), utteranceId(params));
+ 	}
+ 
+ 	public int playSilentUtterance(final long durationInMs, final int queueMode, final String utteranceId) {
+-		return notBound(ERROR, "playSilentUtterance");
++		if (!ready("playSilentUtterance"))
++			return ERROR;
++		ATLSpeaker.Item item = item(null, utteranceId);
++		item.silence = durationInMs;
++		return queue(item, queueMode);
+ 	}
+ 
+ 	@Deprecated
+ 	public int playSilence(final long durationInMs, final int queueMode, final java.util.HashMap<String, String> params) {
+-		return notBound(ERROR, "playSilentUtterance");
++		return playSilentUtterance(durationInMs, queueMode, utteranceId(params));
++	}
++
++	private int synthesizeToFile(CharSequence text, android.os.Bundle params, java.io.OutputStream file, String utteranceId) {
++		ATLSpeaker.Item item = item(params, utteranceId);
++		item.text = text.toString();
++		item.file = file;
++		return queue(item, QUEUE_ADD);
+ 	}
+ 
+ 	public int synthesizeToFile(final CharSequence text, final android.os.Bundle params, final java.io.File file, final String utteranceId) {
+-		return notBound(ERROR, "synthesizeToFile");
++		if (!ready("synthesizeToFile"))
++			return ERROR;
++		try {
++			return synthesizeToFile(text, params, new java.io.FileOutputStream(file), utteranceId);
++		} catch (java.io.IOException e) {
++			android.util.Log.e("TextToSpeech", "Can't use " + file, e);
++			return ERROR;
++		}
+ 	}
+ 
+ 	public int synthesizeToFile(final CharSequence text, final android.os.Bundle params, final android.os.ParcelFileDescriptor fileDescriptor, final String utteranceId) {
+-		return notBound(ERROR, "synthesizeToFile");
++		if (!ready("synthesizeToFile"))
++			return ERROR;
++		try {
++			return synthesizeToFile(text, params, new android.os.ParcelFileDescriptor.AutoCloseOutputStream(fileDescriptor.dup()), utteranceId);
++		} catch (java.io.IOException e) {
++			android.util.Log.e("TextToSpeech", "Can't use the file", e);
++			return ERROR;
++		}
+ 	}
+ 
+ 	@Deprecated
+ 	public int synthesizeToFile(final String text, final java.util.HashMap<String, String> params, final String filename) {
+-		return notBound(ERROR, "synthesizeToFile");
++		return synthesizeToFile(text, bundle(params), new java.io.File(filename), utteranceId(params));
+ 	}
+ 
+ 	public java.util.Set<java.util.Locale> getAvailableLanguages() {
+-		return notBound(null, "getAvailableLanguages");
++		if (!ready("getAvailableLanguages"))
++			return null;
++		java.util.Set<java.util.Locale> languages = new java.util.HashSet<>();
++		for (Voice voice : ATLVoices.all())
++			languages.add(voice.getLocale());
++		return languages;
+ 	}
+ 
+ 	public java.util.Set<Voice> getVoices() {
+-		return notBound(null, "getVoices");
++		return ready("getVoices") ? new java.util.LinkedHashSet<>(ATLVoices.all()) : null;
+ 	}
+ 
+ 	public int setVoice(final Voice voice) {
+-		return notBound(LANG_NOT_SUPPORTED, "setVoice");
++		if (!ready("setVoice") || voice == null)
++			return ERROR;
++		for (Voice known : ATLVoices.all()) {
++			if (known.getName().equals(voice.getName())) {
++				mVoice = known;
++				return SUCCESS;
++			}
++		}
++		return ERROR;
+ 	}
+ 
+ 	public Voice getVoice() {
+-		return notBound(null, "getVoice");
++		return ready("getVoice") ? mVoice : null;
+ 	}
+ 
+ 	@Deprecated
+ 	public java.util.Locale getLanguage() {
+-		return notBound(null, "getLanguage");
++		return ready("getLanguage") ? mVoice.getLocale() : null;
+ 	}
+ 
+ 	@Deprecated
+ 	public java.util.Locale getDefaultLanguage() {
+-		return notBound(null, "getDefaultLanguage");
++		return ready("getDefaultLanguage") ? getDefaultVoiceOfEngine().getLocale() : null;
+ 	}
+ 
+ 	@Deprecated
+ 	public java.util.Set<String> getFeatures(final java.util.Locale locale) {
+-		return notBound(null, "getFeatures");
++		return ready("getFeatures") && ATLVoices.availability(locale) >= LANG_AVAILABLE ? new java.util.HashSet<String>() : null;
++	}
++
++	/* AOSP: deprecated, the engine is chosen in the constructor */
++	@Deprecated
++	public int setEngineByPackageName(String enginePackageName) {
++		return ATLVoices.ENGINE.equals(enginePackageName) ? SUCCESS : ERROR;
++	}
++
++	@Deprecated
++	public boolean areDefaultsEnforced() {
++		return false;
++	}
++
++	public String getCurrentEngine() {
++		return mReady ? ATLVoices.ENGINE : null;
+ 	}
+ 
+ 	/* AOSP getMaxSpeechInputLength() */
+@@ -226,14 +401,22 @@ public class TextToSpeech {
+ 		return 4000;
+ 	}
+ 
+-	/* AOSP TtsEngines.getEngines(): the installed services for Engine.INTENT_ACTION_TTS_SERVICE */
++	/* AOSP TtsEngines.getEngines(): the installed services for Engine.INTENT_ACTION_TTS_SERVICE, here ATL's engine first */
+ 	public java.util.List<EngineInfo> getEngines() {
+ 		android.content.pm.PackageManager pm = mContext.getPackageManager();
+ 		java.util.List<android.content.pm.ResolveInfo> resolveInfos = pm.queryIntentServices(
+ 		    new android.content.Intent("android.intent.action.TTS_SERVICE"), android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
++		java.util.List<EngineInfo> engines = new java.util.ArrayList<EngineInfo>();
++		if (ATLVoices.program() != null) {
++			EngineInfo own = new EngineInfo();
++			own.name = ATLVoices.ENGINE;
++			own.label = ATLVoices.ENGINE_LABEL;
++			own.system = true;
++			own.priority = Integer.MAX_VALUE;
++			engines.add(own);
++		}
+ 		if (resolveInfos == null)
+-			return java.util.Collections.emptyList();
+-		java.util.List<EngineInfo> engines = new java.util.ArrayList<EngineInfo>(resolveInfos.size());
++			return engines;
+ 		for (android.content.pm.ResolveInfo resolveInfo : resolveInfos) {
+ 			android.content.pm.ServiceInfo service = resolveInfo.serviceInfo;
+ 			if (service == null)
+@@ -284,6 +467,78 @@ public class TextToSpeech {
+ 	}
+ 
+ 	public Voice getDefaultVoice() {
+-		return notBound(null, "getDefaultVoice");
++		return ready("getDefaultVoice") ? getDefaultVoiceOfEngine() : null;
++	}
++
++	/* AOSP TextToSpeech.Engine */
++	public class Engine {
++		public static final int DEFAULT_RATE = 100;
++		public static final int DEFAULT_PITCH = 100;
++		public static final float DEFAULT_VOLUME = 1.0f;
++		public static final float DEFAULT_PAN = 0.0f;
++		public static final int DEFAULT_STREAM = android.media.AudioManager.STREAM_MUSIC;
++		public static final int USE_DEFAULTS = 0;
++		@Deprecated
++		public static final String DEFAULT_ENGINE = "com.svox.pico";
++		public static final int CHECK_VOICE_DATA_PASS = 1;
++		public static final int CHECK_VOICE_DATA_FAIL = 0;
++		@Deprecated
++		public static final int CHECK_VOICE_DATA_BAD_DATA = -1;
++		@Deprecated
++		public static final int CHECK_VOICE_DATA_MISSING_DATA = -2;
++		@Deprecated
++		public static final int CHECK_VOICE_DATA_MISSING_VOLUME = -3;
++		public static final String INTENT_ACTION_TTS_SERVICE = "android.intent.action.TTS_SERVICE";
++		public static final String SERVICE_META_DATA = "android.speech.tts";
++		public static final String ACTION_INSTALL_TTS_DATA = "android.speech.tts.engine.INSTALL_TTS_DATA";
++		public static final String ACTION_TTS_DATA_INSTALLED = "android.speech.tts.engine.TTS_DATA_INSTALLED";
++		public static final String ACTION_CHECK_TTS_DATA = "android.speech.tts.engine.CHECK_TTS_DATA";
++		public static final String ACTION_GET_SAMPLE_TEXT = "android.speech.tts.engine.GET_SAMPLE_TEXT";
++		public static final String EXTRA_SAMPLE_TEXT = "sampleText";
++		public static final String EXTRA_AVAILABLE_VOICES = "availableVoices";
++		public static final String EXTRA_UNAVAILABLE_VOICES = "unavailableVoices";
++		@Deprecated
++		public static final String EXTRA_VOICE_DATA_ROOT_DIRECTORY = "dataRoot";
++		@Deprecated
++		public static final String EXTRA_VOICE_DATA_FILES = "dataFiles";
++		@Deprecated
++		public static final String EXTRA_VOICE_DATA_FILES_INFO = "dataFilesInfo";
++		@Deprecated
++		public static final String EXTRA_CHECK_VOICE_DATA_FOR = "checkVoiceDataFor";
++		@Deprecated
++		public static final String EXTRA_TTS_DATA_INSTALLED = "dataInstalled";
++		public static final String KEY_PARAM_RATE = "rate";
++		public static final String KEY_PARAM_VOICE_NAME = "voiceName";
++		public static final String KEY_PARAM_LANGUAGE = "language";
++		public static final String KEY_PARAM_COUNTRY = "country";
++		public static final String KEY_PARAM_VARIANT = "variant";
++		public static final String KEY_PARAM_ENGINE = "engine";
++		public static final String KEY_PARAM_PITCH = "pitch";
++		public static final String KEY_PARAM_STREAM = "streamType";
++		public static final String KEY_PARAM_AUDIO_ATTRIBUTES = "audioAttributes";
++		public static final String KEY_PARAM_UTTERANCE_ID = "utteranceId";
++		public static final String KEY_PARAM_VOLUME = "volume";
++		public static final String KEY_PARAM_PAN = "pan";
++		public static final String KEY_PARAM_SESSION_ID = "sessionId";
++		@Deprecated
++		public static final String KEY_FEATURE_NETWORK_SYNTHESIS = "networkTts";
++		@Deprecated
++		public static final String KEY_FEATURE_EMBEDDED_SYNTHESIS = "embeddedTts";
++		public static final String KEY_FEATURE_NETWORK_TIMEOUT_MS = "networkTimeoutMs";
++		public static final String KEY_FEATURE_NETWORK_RETRIES_COUNT = "networkRetriesCount";
++		public static final String KEY_FEATURE_NOT_INSTALLED = "notInstalled";
++	}
++
++	/* what the engine's activity for Engine.ACTION_CHECK_TTS_DATA answers: the languages as «eng-USA» */
++	public static android.content.Intent atlCheckTtsData() {
++		java.util.ArrayList<String> available = new java.util.ArrayList<>();
++		for (Voice voice : ATLVoices.all()) {
++			String country = ATLVoices.iso3Country(voice.getLocale());
++			String name = ATLVoices.iso3Language(voice.getLocale()) + (country.isEmpty() ? "" : "-" + country);
++			if (!available.contains(name))
++				available.add(name);
++		}
++		return new android.content.Intent().putStringArrayListExtra(Engine.EXTRA_AVAILABLE_VOICES, available)
++		           .putStringArrayListExtra(Engine.EXTRA_UNAVAILABLE_VOICES, new java.util.ArrayList<String>());
+ 	}
+ }
+diff --git a/src/api-impl/android/speech/tts/UtteranceProgressListener.java b/src/api-impl/android/speech/tts/UtteranceProgressListener.java
+index c57a931..ccec23b 100644
+--- a/src/api-impl/android/speech/tts/UtteranceProgressListener.java
++++ b/src/api-impl/android/speech/tts/UtteranceProgressListener.java
+@@ -1,10 +1,17 @@
+ package android.speech.tts;
+ 
+-public class UtteranceProgressListener {
++/* AOSP UtteranceProgressListener; its methods are called on the thread of ATLSpeaker, as AOSP's come on a binder thread */
++public abstract class UtteranceProgressListener {
++	public abstract void onStart(String utteranceId);
+ 
+-	/* AOSP: called by the engine; ATL has none installed (TextToSpeech), so nothing calls them. onStart(), onDone() and
+-	 * onError(String) are abstract there, every app has them */
+-	public void onError(String utteranceId, int errorCode) {}
++	public abstract void onDone(String utteranceId);
++
++	@Deprecated
++	public abstract void onError(String utteranceId);
++
++	public void onError(String utteranceId, int errorCode) {
++		onError(utteranceId);
++	}
+ 
+ 	public void onStop(String utteranceId, boolean interrupted) {}
+ 
+@@ -12,5 +19,35 @@ public class UtteranceProgressListener {
+ 
+ 	public void onAudioAvailable(String utteranceId, byte[] audio) {}
+ 
+-	public void onRangeStart(String utteranceId, int start, int end, int frame) {}
++	public void onRangeStart(String utteranceId, int start, int end, int frame) {
++		onUtteranceRangeStart(utteranceId, start, end);
++	}
++
++	@Deprecated
++	public void onUtteranceRangeStart(String utteranceId, int start, int end) {}
++
++	/* AOSP: the old listener hears of the end only, also of one by an error or by stop() */
++	static UtteranceProgressListener from(final TextToSpeech.OnUtteranceCompletedListener listener) {
++		if (listener == null)
++			return null;
++		return new UtteranceProgressListener() {
++			@Override
++			public synchronized void onDone(String utteranceId) {
++				listener.onUtteranceCompleted(utteranceId);
++			}
++
++			@Override
++			public void onError(String utteranceId) {
++				listener.onUtteranceCompleted(utteranceId);
++			}
++
++			@Override
++			public void onStart(String utteranceId) {}
++
++			@Override
++			public void onStop(String utteranceId, boolean interrupted) {
++				listener.onUtteranceCompleted(utteranceId);
++			}
++		};
++	}
+ }
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 81b416d..5666e05 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -1939,6 +1939,8 @@ srcs = [
+ 	'android/speech/RecognitionSupportCallback.java',
+ 	'android/speech/RecognizerIntent.java',
+ 	'android/speech/SpeechRecognizer.java',
++	'android/speech/tts/ATLSpeaker.java',
++	'android/speech/tts/ATLVoices.java',
+ 	'android/speech/tts/TextToSpeech.java',
+ 	'android/speech/tts/UtteranceProgressListener.java',
+ 	'android/speech/tts/Voice.java',

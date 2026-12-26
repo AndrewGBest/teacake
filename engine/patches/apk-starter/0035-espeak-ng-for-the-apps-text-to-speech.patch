@@ -1,0 +1,49 @@
+From 165ea6938a92b0b7abb8ddad674a12110e487d27 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 00:44:40 +0000
+Subject: [PATCH] espeak-ng for the apps' text to speech
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ io.github.Jimbambuli.ApkStarter.yml | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/io.github.Jimbambuli.ApkStarter.yml b/io.github.Jimbambuli.ApkStarter.yml
+index 4d1e7f4..d159a4c 100644
+--- a/io.github.Jimbambuli.ApkStarter.yml
++++ b/io.github.Jimbambuli.ApkStarter.yml
+@@ -352,6 +352,33 @@ modules:
+ 
+   # The filter of an app's session bus (confine.py). Flatpak's own proxy stands in front of it, of the version that the
+   # system has, and that one only takes certain serial numbers from its client: the patch makes them fit for all.
++  # The voice of the apps (ATL's TextToSpeech): a program of its own, started for each text. It needs no internet.
++  # sonic makes it speak faster than 450 words a minute; its sources are named here since the build has no network.
++  - name: espeak-ng
++    buildsystem: cmake-ninja
++    builddir: true
++    config-opts:
++      - -DCMAKE_BUILD_TYPE=Release
++      - -DBUILD_SHARED_LIBS=OFF
++      - -DUSE_ASYNC=OFF
++      - -DUSE_LIBPCAUDIO=OFF
++      - -DUSE_MBROLA=OFF
++      - -DFETCHCONTENT_SOURCE_DIR_SONIC-GIT=/run/build/espeak-ng/sonic
++    sources:
++      - type: archive
++        url: https://github.com/espeak-ng/espeak-ng/archive/refs/tags/1.52.0.tar.gz
++        sha256: bb4338102ff3b49a81423da8a1a158b420124b055b60fa76cfb4b18677130a23
++      - type: git
++        url: https://github.com/waywardgeek/sonic.git
++        commit: fbf75c3d6d846bad3bb3d456cbc5d07d9fd8c104
++        dest: sonic
++    cleanup:
++      - /include
++      - /lib
++      - /lib64
++      - /share/vim
++      - /share/man
++
+   - name: xdg-dbus-proxy
+     buildsystem: meson
+     config-opts:

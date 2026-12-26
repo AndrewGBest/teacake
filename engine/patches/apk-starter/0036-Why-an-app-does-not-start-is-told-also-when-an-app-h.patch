@@ -1,0 +1,94 @@
+From d2063ea81780af44a558db10f3ee45fe017f239e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 00:54:15 +0000
+Subject: [PATCH] Why an app does not start is told also when an app has an
+ alarm; a half removed app is not in the list
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/cli.py | 13 ++++++++-----
+ tests/test_cli.py      | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 5 deletions(-)
+
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index 9d9097c..a9487d1 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -450,7 +450,8 @@ def remove_app(paths: Paths, pkg: str, purge: bool) -> list[str]:
+             warnings.append(_("the DynamicLauncher portal is not available; the menu entry was not removed"))
+         except StarterError as e:
+             warnings.append(_("the menu entry was not removed: {reason}").format(reason=e))
+-        for f in (paths.apk(pkg), paths.meta(pkg), paths.icon(pkg), paths.started(pkg), paths.launch_dir() / f"{pkg}.apk"):
++        # the list of apps goes by meta(): first, so that an app that is half removed counts as removed
++        for f in (paths.meta(pkg), paths.apk(pkg), paths.icon(pkg), paths.started(pkg), paths.launch_dir() / f"{pkg}.apk"):
+             f.unlink(missing_ok=True)
+         shutil.rmtree(paths.splits_dir(pkg), ignore_errors=True)
+         code = [paths.apk(pkg), paths.launch_dir() / f"{pkg}.apk", paths.splits_dir(pkg)]
+@@ -634,10 +635,9 @@ def _main(argv: list[str], env: Mapping[str, str]) -> int:
+         return gui.run(paths, env)
+     if not tail:
+         parser.error(_("no APK given"))
+-    try:
+-        return _start(paths, args, level, target, tail, env)
+-    finally:
+-        _wait_for_alarms(paths)
++    code = _start(paths, args, level, target, tail, env)    # why an app did not start is told by main()
++    _wait_for_alarms(paths)
++    return code
+ 
+ 
+ def _wait_for_alarms(paths: Paths, always: bool = False) -> None:
+@@ -647,6 +647,9 @@ def _wait_for_alarms(paths: Paths, always: bool = False) -> None:
+     locks = paths.lock("a.a").parent
+     if not always and not alarms.pending(data, apps, int(time.time() * 1000)):
+         return
++    if (free := alarms.hold(str(locks / "alarms"))) is None:
++        return                      # another process waits already
++    free.close()
+     sys.stdout.flush()
+     sys.stderr.flush()
+     os.execv(sys.executable, [sys.executable, "-I", "-S", alarms.__file__, data, apps, str(locks), str(paths.program())])
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index 4906d93..0dfec2f 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -860,6 +860,38 @@ def test_the_app_can_be_opened_again_while_the_background_compile_of_the_closed_
+     assert free == [True]
+ 
+ 
++def test_why_an_app_does_not_start_is_told_although_another_app_has_an_alarm(box, monkeypatch, capsys):
++    import apk_starter.cli as cli
++    monkeypatch.setattr(cli.alarms, "pending", lambda *_args: {"org.alarm": 1})
++    waits = []
++    monkeypatch.setattr(cli.os, "execv", lambda *command: waits.append(command))
++    assert main(["org.not.there"], env=box.env) != 0
++    assert "org.not.there" in capsys.readouterr().err
++    assert waits == []
++    assert main([str(box.apk)], env=box.env) == 0
++    assert len(waits) == 1
++    lock = cli.alarms.hold(str(apk_starter.paths.Paths.from_env(box.env).lock("a.a").parent / "alarms"))
++    assert main([PKG], env=box.env) == 0            # one process that waits is enough
++    lock.close()
++    assert len(waits) == 1
++
++
++def test_an_app_that_is_half_removed_is_not_in_the_list(box, monkeypatch):
++    import apk_starter.cli as cli
++    paths = apk_starter.paths.Paths.from_env(box.env)
++    assert main(["--install", str(box.apk)], env=box.env) == 0
++    real = cli.Path.unlink
++
++    def unlink(self, *args, **kwargs):
++        if self == paths.icon(PKG):
++            raise KeyboardInterrupt
++        return real(self, *args, **kwargs)
++    monkeypatch.setattr(cli.Path, "unlink", unlink)
++    with pytest.raises(KeyboardInterrupt):
++        cli.remove_app(paths, PKG, False)
++    assert cli.list_installed(paths) == []
++
++
+ def test_start_marks_its_app_as_first_while_it_prepares(box, monkeypatch):
+     """The app being started pauses every other compile from before the runtime check until its own code and
+     libraries are there; the background FULL compile afterwards is not part of that."""
