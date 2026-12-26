@@ -1,0 +1,82 @@
+From 837b1ec9dcc82b4f8edf99c04f614e3a9f49d9f9 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 01:29:42 +0000
+Subject: [PATCH] Insets reach the views below AppCompat's window layout;
+ Media3's placeholder surface; market: links without a store open the web page
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/content/pm/PackageInstaller.java | 11 +++++++++--
+ src/api-impl/android/view/View.java                   | 11 +++++++++--
+ src/api-impl/android/window/SurfaceSyncGroup.java     |  5 +----
+ 3 files changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/src/api-impl/android/content/pm/PackageInstaller.java b/src/api-impl/android/content/pm/PackageInstaller.java
+index 4f2b009..88b2ac4 100644
+--- a/src/api-impl/android/content/pm/PackageInstaller.java
++++ b/src/api-impl/android/content/pm/PackageInstaller.java
+@@ -545,8 +545,15 @@ public class PackageInstaller {
+ 		}
+ 		if ("market".equals(data.getScheme())) {
+ 			String store = marketApp(intent);
+-			if (store == null)
+-				throw new android.content.ActivityNotFoundException("No Activity found to handle " + intent);
++			if (store == null) {
++				/* without a store app its web page: many apps count on a store and end when there is none (RedTrigger) */
++				String query = data.getEncodedQuery();
++				if (query == null || !("details".equals(data.getHost()) || "search".equals(data.getHost())))
++					throw new android.content.ActivityNotFoundException("No Activity found to handle " + intent);
++				String page = "details".equals(data.getHost()) ? "apps/details" : "search";
++				context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/" + page + "?" + query)));
++				return true;
++			}
+ 			android.atl.ATLLoadedAppManager.startInstalledApp(context.getPackageName(), store, data.toString());
+ 			return true;
+ 		}
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 411b401..448a158 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3495,7 +3495,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	/* hidden in AOSP, looked up by AppCompat via reflection; the optional fitting is for PhoneWindow's
+ 	 * content listener, which ATL's window has no counterpart for */
+-	public void makeOptionalFitsSystemWindows() {}
++	/* AppCompat's and the platform's window layouts */
++	public void makeOptionalFitsSystemWindows() {
++		setFlags(OPTIONAL_FITS_SYSTEM_WINDOWS, OPTIONAL_FITS_SYSTEM_WINDOWS);
++	}
+ 
+ 
+ 	/* AOSP View.setScrollContainer()/isScrollContainer(): PFLAG_SCROLL_CONTAINER, counted (PFLAG_SCROLL_CONTAINER_ADDED)
+@@ -7695,8 +7698,12 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	}
+ 
+ 	/* AOSP View.fitSystemWindowsInt() and computeSystemWindowInsets() (not optional): the view takes all of
+-	 * the system window insets as its padding (applyInsets()) */
++	 * the system window insets as its padding (applyInsets()). An optional one leaves them to its children where the
++	 * app draws from edge to edge, as every app does in a window without system bars: Acode's content learns only
++	 * with them that its view for the status bar has no height */
+ 	private boolean fitSystemWindowsInt(Rect insets) {
++		if ((mViewFlags & OPTIONAL_FITS_SYSTEM_WINDOWS) != 0)
++			return false;
+ 		if ((mViewFlags & FITS_SYSTEM_WINDOWS) == FITS_SYSTEM_WINDOWS) {
+ 			setPadding(insets.left, insets.top, insets.right, insets.bottom);
+ 			return new WindowInsets(insets).consumeSystemWindowInsets().isSystemWindowInsetsConsumed();
+diff --git a/src/api-impl/android/window/SurfaceSyncGroup.java b/src/api-impl/android/window/SurfaceSyncGroup.java
+index b09fb27..27235d1 100644
+--- a/src/api-impl/android/window/SurfaceSyncGroup.java
++++ b/src/api-impl/android/window/SurfaceSyncGroup.java
+@@ -99,10 +99,7 @@ public final class SurfaceSyncGroup {
+ 	/* AOSP add(AttachedSurfaceControl, Runnable): the control's own sync group; AttachedSurfaceControl.getOrCreateSurfaceSyncGroup()
+ 	 * returns null by default and ATL's controls have none, so there is nothing to wait for */
+ 	public boolean add(@Nullable android.view.AttachedSurfaceControl attachedSurfaceControl, @Nullable Runnable runnable) {
+-		if (attachedSurfaceControl == null) {
+-			return false;
+-		}
+-		return false;
++		return attachedSurfaceControl != null; // Media3 ends the app where a view cannot be added
+ 	}
+ 
+ 	private boolean setParent(SurfaceSyncGroup parent) {

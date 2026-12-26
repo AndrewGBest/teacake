@@ -1,0 +1,166 @@
+From 53c7b6ff2c24be759efec348286e75bc5157cbb8 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 01:10:26 +0000
+Subject: [PATCH] Windows over apps: invisible ones do not cover the app,
+ untouchable ones let the pointer through; text views set their text at the
+ start
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../views/android_view_WindowManagerImpl.c    | 27 +++++++++++
+ .../android/view/WindowManagerImpl.java       | 45 ++++++++++++++++++-
+ src/api-impl/android/widget/TextView.java     |  2 +
+ 3 files changed, 72 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_WindowManagerImpl.c b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+index ce16511..d8ef555 100644
+--- a/src/api-impl-jni/views/android_view_WindowManagerImpl.c
++++ b/src/api-impl-jni/views/android_view_WindowManagerImpl.c
+@@ -140,6 +140,22 @@ static void set_window_size(JNIEnv *env, GtkWidget *widget)
+ 	(*env)->DeleteLocalRef(env, view);
+ }
+ 
++/* FLAG_NOT_TOUCHABLE: the pointer reaches what is below the window. GtkPopover sets its input region with
++ * each layout, so this comes after it. */
++static void on_surface_layout(GdkSurface *surface, int width, int height, GtkWidget *popover)
++{
++	if (gtk_widget_get_can_target(popover))
++		return;
++	cairo_region_t *nothing = cairo_region_create();
++	gdk_surface_set_input_region(surface, nothing);
++	cairo_region_destroy(nothing);
++}
++
++static void on_window_realize(GtkWidget *popover, gpointer user_data)
++{
++	g_signal_connect_object(gtk_native_get_surface(GTK_NATIVE(popover)), "layout", G_CALLBACK(on_surface_layout), popover, G_CONNECT_AFTER);
++}
++
+ /* An added window is a popover in the widget of the app's window, like the popups of
+  * PopupWindow: not in the current activity's page, which removes it while its views are detached
+  * from the window (Compose removes its popups then), and with its top left corner at (x, y) as the
+@@ -157,6 +173,7 @@ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1addView(JNIEn
+ 	GtkPopover *popover = GTK_POPOVER(g_object_ref(gtk_popover_new()));
+ 	gtk_popover_set_child(popover, gtk_widget_get_parent(widget));
+ 	add_window_style(popover);
++	g_signal_connect(popover, "realize", G_CALLBACK(on_window_realize), NULL);
+ 	if (overlay)
+ 		g_object_set_data(G_OBJECT(popover), "overlay", GINT_TO_POINTER(1));
+ 	gtk_popover_set_autohide(popover, touch_modal);
+@@ -177,6 +194,16 @@ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1addView(JNIEn
+ 	gtk_popover_popup(popover);
+ }
+ 
++JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1setLook(JNIEnv *env, jclass clazz, jlong widget_ptr, jfloat alpha, jboolean touchable)
++{
++	GtkWidget *popover = gtk_widget_get_parent(gtk_widget_get_parent(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)))));
++	gtk_widget_set_opacity(popover, alpha);
++	if (gtk_widget_get_can_target(popover) != touchable) {
++		gtk_widget_set_can_target(popover, touchable);
++		gtk_widget_queue_allocate(popover);
++	}
++}
++
+ JNIEXPORT void JNICALL Java_android_view_WindowManagerImpl_native_1updateViewLayout(JNIEnv *env, jclass clazz, jlong widget_ptr, jint gravity, jint x, jint y, jint width, jint height)
+ {
+ 	GtkPopover *popover = GTK_POPOVER(gtk_widget_get_parent(gtk_widget_get_parent(gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr))))));
+diff --git a/src/api-impl/android/view/WindowManagerImpl.java b/src/api-impl/android/view/WindowManagerImpl.java
+index fa38d6c..3ec845f 100644
+--- a/src/api-impl/android/view/WindowManagerImpl.java
++++ b/src/api-impl/android/view/WindowManagerImpl.java
+@@ -79,6 +79,9 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 		@Override
+ 		public void requestLayout() {}
+ 
++		/* a window that shows nothing (see isUnseen()) and has no window of GTK */
++		boolean unseen;
++
+ 		/* like ViewRootImpl: the root view of the window; the focus search of a window is the focus search in it */
+ 		View root;
+ 
+@@ -170,10 +173,36 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 		view.getWindowVisibleDisplayFrame(displayFrame);
+ 		view.internalSetDefaultMeasureSpec(View.MeasureSpec.AT_MOST | displayFrame.width(), View.MeasureSpec.AT_MOST | displayFrame.height());
+ 		WindowManager.LayoutParams windowParams = (WindowManager.LayoutParams)params;
++		windowParent.unseen = isUnseen(windowParams);
++		if (windowParent.unseen)
++			layoutUnseen(view, windowParent);
++		else
++			show(view, windowParams);
++	}
++
++	/* apps add an invisible window that lets every touch through only to learn from its layout how large the
++	 * screen is and whether an app fills it (DataStats) */
++	private static boolean isUnseen(WindowManager.LayoutParams params) {
++		return params.alpha == 0 && (params.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0;
++	}
++
++	private static void layoutUnseen(View view, WindowViewParent parent) {
++		new Handler(Looper.getMainLooper()).post(() -> {
++			if (view.parent != parent || !parent.unseen)
++				return;
++			android.view.ViewGroup.LayoutParams params = view.getLayoutParams();
++			view.measure(ViewGroup.getChildMeasureSpec(View.MeasureSpec.makeMeasureSpec(Display.window_width, View.MeasureSpec.EXACTLY), 0, params.width),
++			             ViewGroup.getChildMeasureSpec(View.MeasureSpec.makeMeasureSpec(Display.window_height, View.MeasureSpec.EXACTLY), 0, params.height));
++			view.layout(0, 0, view.getMeasuredWidth(), view.getMeasuredHeight());
++		});
++	}
++
++	private static void show(View view, WindowManager.LayoutParams windowParams) {
+ 		/* as on AOSP, a focusable window that is not FLAG_NOT_TOUCH_MODAL takes all touches, also
+ 		 * those outside of it (Compose's popups dismiss themselves on these) */
+ 		boolean touchModal = (windowParams.flags & (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)) == 0;
+-		native_addView(view.gtkWidget(), view, windowParams.type, touchModal, absoluteGravity(view, windowParams), windowParams.x, windowParams.y, params.width, params.height);
++		native_addView(view.gtkWidget(), view, windowParams.type, touchModal, absoluteGravity(view, windowParams), windowParams.x, windowParams.y, windowParams.width, windowParams.height);
++		native_setLook(view.gtkWidget(), windowParams.alpha, (windowParams.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0);
+ 	}
+ 
+ 	/* the gravity by which x and y place the window; ATL's LayoutParams have -1 for none set */
+@@ -219,6 +248,16 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 		view.getWindowVisibleDisplayFrame(displayFrame);
+ 		view.internalSetDefaultMeasureSpec(View.MeasureSpec.AT_MOST | displayFrame.width(), View.MeasureSpec.AT_MOST | displayFrame.height());
+ 		WindowManager.LayoutParams windowParams = (WindowManager.LayoutParams)view.getLayoutParams();
++		WindowViewParent parent = (WindowViewParent)view.parent;
++		if (parent.unseen) {
++			parent.unseen = isUnseen(windowParams);
++			if (parent.unseen)
++				layoutUnseen(view, parent);
++			else
++				show(view, windowParams);
++			return;
++		}
++		native_setLook(view.gtkWidget(), windowParams.alpha, (windowParams.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0);
+ 		native_updateViewLayout(view.gtkWidget(), absoluteGravity(view, windowParams), windowParams.x, windowParams.y, windowParams.width, windowParams.height);
+ 	}
+ 
+@@ -227,7 +266,8 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 		android.atl.ATLViewDump.removeRoot(view); // debugging aid (atl-doctor)
+ 		WindowManagerGlobal.getInstance().viewRemoved(view);
+ 		view.dispatchDetachedFromWindow();
+-		native_removeView(view.gtkWidget());
++		if (!(view.parent instanceof WindowViewParent && ((WindowViewParent)view.parent).unseen))
++			native_removeView(view.gtkWidget());
+ 		view.parent = null;
+ 	}
+ 
+@@ -283,5 +323,6 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 
+ 	private static native void native_addView(long widget, View view, int type, boolean touchModal, int gravity, int x, int y, int width, int height);
+ 	private static native void native_updateViewLayout(long widget, int gravity, int x, int y, int width, int height);
++	private static native void native_setLook(long widget, float alpha, boolean touchable);
+ 	private static native void native_removeView(long widget);
+ }
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 8f2682d..66022af 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -141,6 +141,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 			mLinksClickable = a.getBoolean(com.android.internal.R.styleable.TextView_linksClickable, true);
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_text)) {
+ 				setText(a.getText(com.android.internal.R.styleable.TextView_text));
++			} else if (getClass().getClassLoader() != TextView.class.getClassLoader()) {
++				setText(""); // as AOSP, where every text view sets its text here: Iconify's prepare themselves in it
+ 			}
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_hint)) {
+ 				setHint(a.getText(com.android.internal.R.styleable.TextView_hint));

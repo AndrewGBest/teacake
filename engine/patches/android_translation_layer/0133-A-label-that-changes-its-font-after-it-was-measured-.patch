@@ -1,0 +1,83 @@
+From 11b44185996bc62d511dea9dbd8ef158fcbffe6f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 01:39:43 +0000
+Subject: [PATCH] A label that changes its font after it was measured gets its
+ new width
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_widget_TextView.c         | 24 ++++++++++++++++++-
+ src/api-impl/android/widget/TextView.java     |  8 +++++--
+ 2 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index cb88813..2811ce8 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -94,7 +94,26 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextColor(JNIEnv
+ 
+ /* family, weight and slant of the typeface as per-widget CSS, which also reaches the
+  * label of buttons and the text of entries; the family is only known for app fonts */
+-JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *env, jobject this, jlong widget_ptr, jobject typeface)
++/* A label that was measured before learns its new font from CSS only in the next frame; the view measures it again
++ * sooner and would keep the width of the old font. */
++static void change_font_now(GtkLabel *label, const char *family, int weight, gboolean italic)
++{
++	PangoContext *context = gtk_widget_get_pango_context(GTK_WIDGET(label));
++	PangoFontDescription *font = pango_font_description_copy(pango_context_get_font_description(context));
++	if (family)
++		pango_font_description_set_family(font, family);
++	pango_font_description_set_weight(font, weight);
++	pango_font_description_set_style(font, italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
++	pango_context_set_font_description(context, font);
++	pango_font_description_free(font);
++	/* new attributes drop the layout of the label */
++	PangoAttrList *old_attrs = gtk_label_get_attributes(label);
++	PangoAttrList *attrs = old_attrs ? pango_attr_list_copy(old_attrs) : pango_attr_list_new();
++	gtk_label_set_attributes(label, attrs);
++	pango_attr_list_unref(attrs);
++}
++
++JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *env, jobject this, jlong widget_ptr, jobject typeface, jboolean measured)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+@@ -108,6 +127,9 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *
+ 
+ 	jstring family = _GET_OBJ_FIELD(typeface, "family", "Ljava/lang/String;");
+ 	const char *family_str = family ? (*env)->GetStringUTFChars(env, family, NULL) : NULL;
++	GtkLabel *label = measured ? box_get_label(env, widget) : NULL;
++	if (label)
++		change_font_now(label, family_str, _GET_INT_FIELD(typeface, "weight"), _GET_BOOL_FIELD(typeface, "italic"));
+ 	char *family_css = family_str ? g_markup_printf_escaped("font-family: \"%s\";", family_str) : g_strdup("");
+ 	if (family_str)
+ 		(*env)->ReleaseStringUTFChars(env, family, family_str);
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 66022af..1e937c2 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -886,9 +886,13 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 	}
+ 
+ 	public void setTypeface(Typeface tf) {
++		if (tf == typeface && tf == paint.getTypeface())
++			return;
+ 		typeface = tf;
+ 		paint.setTypeface(tf);
+-		gtk(() -> native_setTypeface(widget, tf));
++		gtk(() -> native_setTypeface(widget, tf, getMeasuredWidth() > 0));
++		/* AppCompat sets a font of the app once it is loaded, after the text was measured with another one (PassVault) */
++		requestLayout();
+ 	}
+ 	/* AOSP keeps the spacing for its layouts and getLineHeight(); the GtkLabel does not space its lines by it */
+ 	private float mSpacingMult = 1.0f;
+@@ -1469,7 +1473,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 	};
+ 
+ 	private native void native_setCompoundDrawablePadding(long widget, int pad);
+-	private native void native_setTypeface(long widget, Typeface tf);
++	private native void native_setTypeface(long widget, Typeface tf, boolean measured);
+ 
+ 	protected native void native_setCompoundDrawables(long widget, Drawable left, Drawable top, Drawable right, Drawable bottom);
+ 

@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 143 of 144 on x86 and 140 of 141 on ARM.
+Working now: 144 of 144 on x86 and 141 of 141 on ARM.
 
 ## Tools
 
@@ -149,7 +149,7 @@ Working now: 143 of 144 on x86 and 140 of 141 on ARM.
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
-| Cromite | 153.0.8010.37 | **fails**: “JavaScript/Command Line/Revision” did not appear (works on a computer with a graphics card) | **fails**: “JavaScript/Command Line/Revision” did not appear (works on a computer with a graphics card) |
+| Cromite | 153.0.8010.37 | works | works |
 | DuckDuckGo | 5.307.0 | works | works |
 | Fennec | 162.0.0 | works | works |
 

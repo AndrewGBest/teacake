@@ -893,3 +893,27 @@ name = "Midistrum"
 package = "com.gnethomelinux.midistrum"
 kind = "tool"
 steps = ["wait 20", "changes 69.5 11.3"]
+
+[[app]]
+name = "Acode"
+package = "com.foxdebug.acode"
+kind = "tool"
+steps = ["see Enable update checks", "tap Cancel", "tap New file", "see Enter file name|OK"]
+
+[[app]]
+name = "DataStats"
+package = "jp.takke.datastats"
+kind = "tool"
+steps = ["wait 4", "see Horizontal position of the overlay"]
+
+[[app]]
+name = "Daily Dozen"
+package = "org.nutritionfacts.dailydozen"
+kind = "tool"
+steps = ["see Beans", "see 0 out of 24", "tap 48.4 32.9", "see 1 out of 24"]
+
+[[app]]
+name = "PassVault"
+package = "com.jksalcedo.passvault"
+kind = "tool"
+steps = ["see Set Master PIN", "tap 45 34", "type 2468", "tap 45 42", "type 2468", "tap 50 50.5", "see Your secrets|Enter PIN"]
