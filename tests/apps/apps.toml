@@ -1125,3 +1125,27 @@ name = "IITC Mobile"
 package = "org.exarhteam.iitc_mobile"
 kind = "game"
 steps = ["see helper for the Ingress"]
+
+[[app]]
+name = "engender"
+package = "dev.engender.app"
+kind = "tool"
+steps = ["see Set up the app", "tap Straight to the app", "gone Set up the app"]
+
+[[app]]
+name = "Starling"
+package = "app.starlingmap"
+kind = "maps"
+steps = ["see on your map", "tap How your data", "wait 1", "see encrypted|keys|server"]
+
+[[app]]
+name = "TSViewer"
+package = "com.blazecode.tsviewer"
+kind = "tool"
+steps = ["tap Settings", "wait 1", "tap IP Address", "see Confirm"]
+
+[[app]]
+name = "Poleidoscope"
+package = "com.example.poleidoscope"
+kind = "drawing"
+steps = ["see Welcome to the Poleidoscope", "tap OK", "changes 30 50"]

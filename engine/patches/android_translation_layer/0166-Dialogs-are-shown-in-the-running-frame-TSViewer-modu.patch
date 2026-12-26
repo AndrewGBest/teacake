@@ -1,0 +1,87 @@
+From f7ce72ad97c140c3f1d724dadb6d014ee5171d3e Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 11:57:53 +0000
+Subject: [PATCH] Dialogs are shown in the running frame (TSViewer); modules
+ that only pass on exports load once and the WebView's version is Chrome's
+ (engender)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/widgets/android_webkit_WebView.c |  4 +++-
+ src/api-impl/android/app/Dialog.java              | 14 ++++++++------
+ src/api-impl/android/webkit/WebView.java          |  7 ++++---
+ 3 files changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index 3d365c1..b03aaf4 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -524,7 +524,9 @@ static GBytes *intercept_absolute_imports(GBytes *body, const char *url)
+ 		                                                "|(?<![.\\w$])(?<before>import\\.meta\\.url)\\b",
+ 		                                                G_REGEX_RAW | G_REGEX_OPTIMIZE | G_REGEX_DUPNAMES, 0, NULL));
+ 	}
+-	return intercept_absolute_urls(body, url, regex, "import");
++	// a module may only pass on what another exports ("export{a}from'./b.js'", engender)
++	g_autoptr(GBytes) changed = intercept_absolute_urls(body, url, regex, "import");
++	return changed == body ? intercept_absolute_urls(body, url, regex, "from") : g_steal_pointer(&changed);
+ }
+ 
+ /* The fonts, pictures and style sheets a style sheet names: at an atl-intercept: URL the page's
+diff --git a/src/api-impl/android/app/Dialog.java b/src/api-impl/android/app/Dialog.java
+index 31633c2..bdb298b 100644
+--- a/src/api-impl/android/app/Dialog.java
++++ b/src/api-impl/android/app/Dialog.java
+@@ -361,15 +361,17 @@ public class Dialog implements Window.Callback, DialogInterface, KeyEvent.Callba
+ 	private int mHeight = -1;
+ 
+ 	/* Like ViewRootImpl.scheduleTraversals() after WindowManager.addView(): the window's first
+-	 * traversal runs in the next frame, when the content has been attached (Compose composes then),
+-	 * measures it and shows the window with that size, so the compositor places it centred with its
+-	 * final size. isShowing() is true from show() on, as on AOSP. */
++	 * traversal runs in the next frame, or still in the running one when a recomposition shows the
++	 * dialog, and before the main thread's next message (TSViewer asks for the focus of a text field
++	 * in one). The content has been attached then (Compose composes it); the window is measured and
++	 * shown with that size, so the compositor places it centred with its final size. isShowing() is
++	 * true from show() on, as on AOSP. */
+ 	private boolean showPending;
+ 	private boolean shown; // from show() until the dialog is dismissed
+ 	private void scheduleTraversals() {
+-		Choreographer.getInstance().postFrameCallback(new Choreographer.FrameCallback() {
++		Choreographer.getInstance().postCallback(Choreographer.CALLBACK_TRAVERSAL, new Runnable() {
+ 			@Override
+-			public void doFrame(long frameTimeNanos) {
++			public void run() {
+ 				if (!showPending)
+ 					return;
+ 				performTraversals();
+@@ -380,7 +382,7 @@ public class Dialog implements Window.Callback, DialogInterface, KeyEvent.Callba
+ 				animateWindow(true);
+ 				sendShowMessage();
+ 			}
+-		});
++		}, null);
+ 	}
+ 
+ 	/* The measuring part of ViewRootImpl.performTraversals(), for the first traversal and after each
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index 7295265..6f5ac31 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -2319,12 +2319,13 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	}
+ 
+ 	/* AOSP WebView.getCurrentWebViewPackage(): the package of the WebView implementation; ATL's is WebKitGTK,
+-	 * which is part of the runtime and not a package, so it is described as one */
++	 * which is part of the runtime and not a package, so it is described as one, with the version of Chrome that
++	 * WebSettings.getUserAgentString() names (Capacitor compares the first number with the oldest one the app wants) */
+ 	public static android.content.pm.PackageInfo getCurrentWebViewPackage() {
+ 		android.content.pm.PackageInfo info = new android.content.pm.PackageInfo();
+ 		info.packageName = "org.webkit.webkitgtk";
+-		info.versionName = "2.0";
+-		info.versionCode = 1;
++		info.versionName = "120.0.6099.230";
++		info.versionCode = 609923000;
+ 		return info;
+ 	}
+ 

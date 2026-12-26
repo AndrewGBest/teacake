@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 180 of 180 on x86 and 177 of 177 on ARM.
+Working now: 182 of 182 on x86 and 179 of 179 on ARM.
 
 ## Tools
 
@@ -34,6 +34,7 @@ Working now: 180 of 180 on x86 and 177 of 177 on ARM.
 | DataStats | 4.1.0 | works | works |
 | Electrum | 4.9.0 | works | works |
 | Emacs | 31.1 | works | works |
+| engender |  | not tested | not tested |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
@@ -89,6 +90,7 @@ Working now: 180 of 180 on x86 and 177 of 177 on ARM.
 | Syncthing-Lite | 2.0.0.1 | works | works |
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
+| TSViewer |  | not tested | not tested |
 | Tuta | 373.261126.0 | works | works |
 | usageDirect Plus | 0.9.3 | works | works |
 | Valet | 5.3.0 | works | works |
@@ -160,6 +162,7 @@ Working now: 180 of 180 on x86 and 177 of 177 on ARM.
 | HabsGleich | 1.8.2 | works | works |
 | Krita | 5.1.5 | works | works |
 | Pocket Paint | 2.14.0 | works | works |
+| Poleidoscope |  | not tested | not tested |
 | Saber | 1.37.1 | works | works |
 | Tux Paint | 0.9.35 | works | works |
 
@@ -169,6 +172,7 @@ Working now: 180 of 180 on x86 and 177 of 177 on ARM.
 |---|---|---|---|
 | Organic Maps | 2026.12.02-5-FDroid | works | works |
 | OsmAnd | 5.5.4 | works | works |
+| Starling |  | not tested | not tested |
 | Vespucci | 22.2.1.0 | works | works |
 | XCSoar | 7.47.1 | works | works |
 
@@ -197,7 +201,7 @@ Working now: 180 of 180 on x86 and 177 of 177 on ARM.
 | Andropolis | 0.1.7 | works | works |
 | Antimine | 17.6.3 F | works | works |
 | Baby Dots | 1.10.0 | works | works |
-| Bouncy |  | not tested | not tested |
+| Bouncy | 0.0.1 | works | works |
 | Braincup | 3.9.0 | works | works |
 | Chess | v2.7.0 | works | works |
 | Collective Club Maze | first | works | works |
@@ -212,6 +216,7 @@ Working now: 180 of 180 on x86 and 177 of 177 on ARM.
 | Futoshiki | 1.4 | works | works |
 | GCompris | 26.2 | works | works |
 | Godot Dice Roller | 1.5.3 | works | works |
+| IITC Mobile | 0.43.3 | works | works |
 | Jigsaw | 1.3.0 | works | works |
 | Lexica | 3.13.1 | works | works |
 | Lexica | 3.13.1 | works | works |
