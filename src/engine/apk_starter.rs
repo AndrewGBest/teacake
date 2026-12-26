@@ -37,6 +37,8 @@ pub struct ApkStarter {
     flatpak: bool,
     /// Whether the Flatpak is Teacake's own build.
     own: bool,
+    /// Of a Flatpak, as its list has it: to ask the engine would start it.
+    version: Option<String>,
 }
 
 const fn known(value: Option<&'static str>) -> Option<&'static str> {
@@ -52,6 +54,7 @@ pub fn find() -> Option<ApkStarter> {
     let native = program("apk-starter").map(|_| ApkStarter {
         flatpak: false,
         own: false,
+        version: None,
     });
     match flatpak {
         Some(flatpak) if flatpak.own => Some(flatpak),
@@ -63,24 +66,28 @@ fn flatpak() -> Option<ApkStarter> {
     program("flatpak")?;
     // Not `flatpak info`: it refuses to answer when two branches are installed.
     let list = output(
-        Command::new("flatpak").args(["list", "--app", "--columns=application,branch"]),
+        Command::new("flatpak").args(["list", "--app", "--columns=application,branch,version"]),
         Code::NoEngine,
     )
     .ok()?;
     find_flatpak(&String::from_utf8_lossy(&list.stdout))
 }
 
-/// The engine in Flatpak's list of applications and branches.
+/// The engine in Flatpak's list of applications, branches and versions.
 fn find_flatpak(list: &str) -> Option<ApkStarter> {
-    let branches: Vec<&str> = list
+    let builds: Vec<(&str, &str)> = list
         .lines()
         .filter_map(|line| line.split_once('\t'))
         .filter(|(id, _)| id.trim() == FLATPAK)
-        .map(|(_, branch)| branch.trim())
+        .map(|(_, build)| build.split_once('\t').unwrap_or((build, "")))
+        .map(|(branch, version)| (branch.trim(), version.trim()))
         .collect();
-    (!branches.is_empty()).then(|| ApkStarter {
+    let own = builds.iter().find(|(branch, _)| *branch == BRANCH);
+    let (_, version) = own.or(builds.first())?;
+    Some(ApkStarter {
         flatpak: true,
-        own: branches.contains(&BRANCH),
+        own: own.is_some(),
+        version: (!version.is_empty()).then(|| (*version).to_owned()),
     })
 }
 
@@ -262,13 +269,7 @@ impl Engine for ApkStarter {
     fn state(&self) -> State {
         let build = self.flatpak.then(|| self.commit()).flatten();
         State {
-            version: self
-                .run(&[], Code::General, |c| {
-                    c.arg("--version");
-                })
-                .ok()
-                // "apk-starter 0.9.6 (ATL ..., ART ...)"
-                .and_then(|text| text.split_whitespace().nth(1).map(str::to_owned)),
+            version: self.version.clone().or_else(|| self.ask_version()),
             fixes: Some(self.own),
             matches: COMMIT.map(|commit| self.own && build.as_deref() == Some(commit)),
             build,
@@ -277,6 +278,19 @@ impl Engine for ApkStarter {
 }
 
 impl ApkStarter {
+    fn ask_version(&self) -> Option<String> {
+        if self.flatpak {
+            return None;
+        }
+        let text = self
+            .run(&[], Code::General, |c| {
+                c.arg("--version");
+            })
+            .ok()?;
+        // "apk-starter 0.9.6 (ATL ..., ART ...)"
+        text.split_whitespace().nth(1).map(str::to_owned)
+    }
+
     fn commit(&self) -> Option<String> {
         let branch = if self.own { BRANCH } else { "" };
         let mut command = Command::new("flatpak");
@@ -488,8 +502,10 @@ mod tests {
         let official = "org.gimp.GIMP\tstable\nio.github.Jimbambuli.ApkStarter\tstable\n";
         assert!(find_flatpak("org.gimp.GIMP\tteacake\n").is_none());
         assert!(!find_flatpak(official).unwrap().own);
-        let both = format!("{official}io.github.Jimbambuli.ApkStarter\tteacake\n");
-        assert!(find_flatpak(&both).unwrap().own);
+        let both = format!("{official}io.github.Jimbambuli.ApkStarter\tteacake\t0.9.6\n");
+        let engine = find_flatpak(&both).unwrap();
+        assert!(engine.own);
+        assert_eq!(engine.version.as_deref(), Some("0.9.6"));
     }
 
     #[test]

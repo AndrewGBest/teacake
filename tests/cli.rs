@@ -51,9 +51,8 @@ const FLATPAK: &str = r#"#!/bin/sh
 echo "flatpak $*" >>"$HOME/calls"
 case "$*" in
 list*) [ ! -f "$HOME/branches" ] || while read -r branch; do
-    printf 'io.github.Jimbambuli.ApkStarter\t%s\n' "$branch"; done <"$HOME/branches" ;;
+    printf 'io.github.Jimbambuli.ApkStarter\t%s\t0.9.6\n' "$branch"; done <"$HOME/branches" ;;
 info*) echo 0123abcd ;;
-*--version*) echo "apk-starter 0.9.6 (ATL abc, ART def)" ;;
 esac
 "#;
 
