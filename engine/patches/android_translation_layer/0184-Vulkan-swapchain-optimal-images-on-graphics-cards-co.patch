@@ -1,0 +1,339 @@
+From 7c07312a29f1b61ccafcc48cf26cbd319d558af9 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 17:12:28 +0000
+Subject: [PATCH] Vulkan swapchain: optimal images on graphics cards, copied
+ for the window
+
+A linear image with a depth buffer stops the device on an NVIDIA card (Flicky Bee)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/libandroid/vulkan_swapchain.c | 212 ++++++++++++++++++++++++++----
+ 1 file changed, 184 insertions(+), 28 deletions(-)
+
+diff --git a/src/libandroid/vulkan_swapchain.c b/src/libandroid/vulkan_swapchain.c
+index 19f58c0..e8e085c 100644
+--- a/src/libandroid/vulkan_swapchain.c
++++ b/src/libandroid/vulkan_swapchain.c
+@@ -6,10 +6,13 @@
+  * whose frames go to that widget as textures, like those of ANativeWindow_unlockAndPost().
+  *
+  * AOSP: frameworks/native/vulkan/libvulkan/swapchain.cpp builds the swapchain on top of the ANativeWindow; its images
+- * are the window's buffers, vkAcquireNextImageKHR() dequeues one, vkQueuePresentKHR() queues it. Here each image is a
+- * linear host visible VkImage with a memfd buffer of the window of the same index: vkQueuePresentKHR() waits for the
+- * app's semaphores and copies the image into that buffer (like Mesa's WSI for software rendering), which then goes to
+- * the consumer; the image can be acquired again once the consumer gave the buffer back (RELEASE).
++ * are the window's buffers, vkAcquireNextImageKHR() dequeues one, vkQueuePresentKHR() queues it. Here each image has
++ * host visible memory, and for another process a memfd buffer of the window of the same index: vkQueuePresentKHR() waits
++ * for the app's semaphores and copies the image's pixels into that buffer (like Mesa's WSI for software rendering), which
++ * then goes to the consumer; the image can be acquired again once the consumer gave the buffer back (RELEASE).
++ * With software rendering the VkImage is a linear one in that memory. A graphics card gets an optimal image in its own
++ * memory, which the card copies into a buffer there: drawing into a linear image is slow, and an NVIDIA card stops the
++ * whole device when a depth buffer comes with it.
+  */
+ 
+ #define _GNU_SOURCE // memfd_create()
+@@ -39,7 +42,10 @@ struct remote_surface {
+ 
+ struct remote_image {
+ 	VkImage image;
+-	VkDeviceMemory memory;
++	VkDeviceMemory image_memory; /* of an optimal image */
++	VkBuffer copy; /* of an optimal image's pixels */
++	VkCommandBuffer copy_commands;
++	VkDeviceMemory memory; /* of a linear image or of copy */
+ 	void *map;
+ 	VkSubresourceLayout layout;
+ 	gboolean coherent;
+@@ -56,6 +62,9 @@ struct remote_swapchain {
+ 	struct remote_surface *surface;
+ 	VkExtent2D extent;
+ 	VkFence fence; /* vkQueuePresentKHR() waits for the app's semaphores with it */
++	gboolean optimal; /* tiling of the images */
++	VkCommandPool pool; /* for copy_commands, on queues of pool_family */
++	uint32_t pool_family;
+ 	uint32_t num_images;
+ 	struct remote_image images[MAX_IMAGES];
+ };
+@@ -64,6 +73,7 @@ static GMutex lock;
+ static GHashTable *surfaces; /* VkSurfaceKHR -> struct remote_surface */
+ static GHashTable *swapchains; /* VkSwapchainKHR -> struct remote_swapchain */
+ static GHashTable *device_physical; /* VkDevice -> VkPhysicalDevice */
++static GHashTable *queue_families; /* VkQueue -> index of its family + 1 */
+ 
+ static struct remote_surface *find_surface(VkSurfaceKHR surface)
+ {
+@@ -332,6 +342,10 @@ static void free_swapchain(struct remote_swapchain *swapchain, const VkAllocatio
+ 		struct remote_image *image = &swapchain->images[i];
+ 		if (image->image)
+ 			vkDestroyImage(device, image->image, allocator);
++		if (image->copy)
++			vkDestroyBuffer(device, image->copy, allocator);
++		if (image->image_memory)
++			vkFreeMemory(device, image->image_memory, allocator);
+ 		if (image->memory)
+ 			vkFreeMemory(device, image->memory, allocator); // unmaps it
+ 		if (image->buffer)
+@@ -339,11 +353,31 @@ static void free_swapchain(struct remote_swapchain *swapchain, const VkAllocatio
+ 		if (image->fd >= 0)
+ 			close(image->fd);
+ 	}
++	if (swapchain->pool)
++		vkDestroyCommandPool(device, swapchain->pool, allocator); // with its command buffers
+ 	if (swapchain->fence)
+ 		vkDestroyFence(device, swapchain->fence, allocator);
+ 	g_free(swapchain);
+ }
+ 
++/* a type of memory with all the required properties, if possible with the preferred ones too; -1 if there is none */
++static int find_memory_type(VkPhysicalDevice pdev, uint32_t type_bits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred, VkMemoryPropertyFlags *flags)
++{
++	VkPhysicalDeviceMemoryProperties properties;
++	vkGetPhysicalDeviceMemoryProperties(pdev, &properties);
++	int type = -1;
++	for (uint32_t i = 0; i < properties.memoryTypeCount; i++) {
++		VkMemoryPropertyFlags has = properties.memoryTypes[i].propertyFlags;
++		if (!(type_bits & (1u << i)) || (has & required) != required)
++			continue;
++		if (type < 0 || ((has & preferred) == preferred && (*flags & preferred) != preferred)) {
++			type = i;
++			*flags = has;
++		}
++	}
++	return type;
++}
++
+ static VkResult create_image(struct remote_swapchain *swapchain, VkPhysicalDevice pdev, const VkSwapchainCreateInfoKHR *create_info, const VkAllocationCallbacks *allocator, uint32_t index)
+ {
+ 	VkDevice device = swapchain->device;
+@@ -357,8 +391,8 @@ static VkResult create_image(struct remote_swapchain *swapchain, VkPhysicalDevic
+ 		.mipLevels = 1,
+ 		.arrayLayers = create_info->imageArrayLayers,
+ 		.samples = VK_SAMPLE_COUNT_1_BIT,
+-		.tiling = VK_IMAGE_TILING_LINEAR,
+-		.usage = create_info->imageUsage,
++		.tiling = swapchain->optimal ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR,
++		.usage = create_info->imageUsage | (swapchain->optimal ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
+ 		.sharingMode = create_info->imageSharingMode,
+ 		.queueFamilyIndexCount = create_info->queueFamilyIndexCount,
+ 		.pQueueFamilyIndices = create_info->pQueueFamilyIndices,
+@@ -369,33 +403,38 @@ static VkResult create_image(struct remote_swapchain *swapchain, VkPhysicalDevic
+ 		return ret;
+ 	VkMemoryRequirements requirements;
+ 	vkGetImageMemoryRequirements(device, image->image, &requirements);
+-	VkPhysicalDeviceMemoryProperties properties;
+-	vkGetPhysicalDeviceMemoryProperties(pdev, &properties);
+-	int type = -1;
+-	for (uint32_t i = 0; i < properties.memoryTypeCount; i++) {
+-		VkMemoryPropertyFlags flags = properties.memoryTypes[i].propertyFlags;
+-		if (!(requirements.memoryTypeBits & (1u << i)) || !(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+-			continue;
+-		/* the CPU reads it: cached memory if there is any */
+-		if (type < 0 || ((flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) && !(properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)))
+-			type = i;
++	uint32_t width = create_info->imageExtent.width;
++	uint32_t height = create_info->imageExtent.height;
++	image->size = (size_t)width * 4 * height;
++	VkMemoryPropertyFlags flags = 0;
++	if (swapchain->optimal) {
++		int image_type = find_memory_type(pdev, requirements.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &flags);
++		VkMemoryAllocateInfo image_allocate_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirements.size, .memoryTypeIndex = image_type};
++		VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = image->size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
++		if ((ret = vkAllocateMemory(device, &image_allocate_info, allocator, &image->image_memory)) != VK_SUCCESS ||
++		    (ret = vkBindImageMemory(device, image->image, image->image_memory, 0)) != VK_SUCCESS ||
++		    (ret = vkCreateBuffer(device, &buffer_info, allocator, &image->copy)) != VK_SUCCESS)
++			return ret;
++		vkGetBufferMemoryRequirements(device, image->copy, &requirements);
++		image->layout = (VkSubresourceLayout){.rowPitch = (VkDeviceSize)width * 4};
+ 	}
++	/* the CPU reads it: cached memory if there is any */
++	int type = find_memory_type(pdev, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &flags);
+ 	if (type < 0) {
+-		fprintf(stderr, "vkCreateSwapchainKHR: no host visible memory for a linear image\n");
++		fprintf(stderr, "vkCreateSwapchainKHR: no host visible memory for an image\n");
+ 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+ 	}
+-	image->coherent = !!(properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++	image->coherent = !!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+ 	VkMemoryAllocateInfo allocate_info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = requirements.size, .memoryTypeIndex = type};
+-	if ((ret = vkAllocateMemory(device, &allocate_info, allocator, &image->memory)) != VK_SUCCESS ||
+-	    (ret = vkBindImageMemory(device, image->image, image->memory, 0)) != VK_SUCCESS ||
+-	    (ret = vkMapMemory(device, image->memory, 0, VK_WHOLE_SIZE, 0, &image->map)) != VK_SUCCESS)
++	if ((ret = vkAllocateMemory(device, &allocate_info, allocator, &image->memory)) != VK_SUCCESS)
+ 		return ret;
+-	vkGetImageSubresourceLayout(device, image->image, &(VkImageSubresource){.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}, &image->layout);
++	ret = swapchain->optimal ? vkBindBufferMemory(device, image->copy, image->memory, 0) : vkBindImageMemory(device, image->image, image->memory, 0);
++	if (ret != VK_SUCCESS || (ret = vkMapMemory(device, image->memory, 0, VK_WHOLE_SIZE, 0, &image->map)) != VK_SUCCESS)
++		return ret;
++	if (!swapchain->optimal)
++		vkGetImageSubresourceLayout(device, image->image, &(VkImageSubresource){.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT}, &image->layout);
+ 
+ 	/* the window's buffer: rows of 4 bytes per pixel, top first, as those of ANativeWindow_remotePresentTexture() */
+-	uint32_t width = create_info->imageExtent.width;
+-	uint32_t height = create_info->imageExtent.height;
+-	image->size = (size_t)width * 4 * height;
+ 	if (swapchain->surface->window->remote_fd < 0)
+ 		return VK_SUCCESS; // no buffer to share (present_one())
+ 	image->fd = memfd_create("atl-surface", MFD_CLOEXEC);
+@@ -444,6 +483,9 @@ static VkResult atl_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreat
+ 	swapchain->device = device;
+ 	swapchain->surface = surface;
+ 	swapchain->extent = create_info->imageExtent;
++	VkPhysicalDeviceProperties device_properties;
++	vkGetPhysicalDeviceProperties(pdev, &device_properties);
++	swapchain->optimal = device_properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU;
+ 	swapchain->num_images = CLAMP(create_info->minImageCount, 2, MAX_IMAGES);
+ 	for (uint32_t i = 0; i < MAX_IMAGES; i++)
+ 		swapchain->images[i].fd = -1;
+@@ -569,6 +611,94 @@ static VkResult atl_vkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextI
+ 	return atl_vkAcquireNextImageKHR(device, info->swapchain, info->timeout, info->semaphore, info->fence, index);
+ }
+ 
++static void atl_vkGetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue *queue)
++{
++	vkGetDeviceQueue(device, family, index, queue);
++	if (*queue)
++		table_set(&queue_families, *queue, GUINT_TO_POINTER(family + 1));
++}
++
++static void atl_vkGetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2 *info, VkQueue *queue)
++{
++	vkGetDeviceQueue2(device, info, queue);
++	if (*queue)
++		table_set(&queue_families, *queue, GUINT_TO_POINTER(info->queueFamilyIndex + 1));
++}
++
++/* the commands for this queue that copy the optimal image, in the layout for presenting, into its buffer. None of
++ * them are running: vkQueuePresentKHR() waits for each */
++static VkResult get_copy_commands(struct remote_swapchain *swapchain, VkQueue queue, uint32_t index, VkCommandBuffer *commands)
++{
++	VkDevice device = swapchain->device;
++	struct remote_image *image = &swapchain->images[index];
++	g_mutex_lock(&lock);
++	uint32_t family = queue_families ? GPOINTER_TO_UINT(g_hash_table_lookup(queue_families, queue)) : 0;
++	g_mutex_unlock(&lock);
++	if (!family) {
++		fprintf(stderr, "vkQueuePresentKHR: queue %p did not come from vkGetDeviceQueue()\n", queue);
++		return VK_ERROR_DEVICE_LOST;
++	}
++	family--;
++	VkResult ret;
++	if (swapchain->pool && swapchain->pool_family != family) {
++		vkDestroyCommandPool(device, swapchain->pool, NULL);
++		swapchain->pool = VK_NULL_HANDLE;
++		for (uint32_t i = 0; i < swapchain->num_images; i++)
++			swapchain->images[i].copy_commands = NULL;
++	}
++	if (!swapchain->pool) {
++		VkCommandPoolCreateInfo pool_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
++		if ((ret = vkCreateCommandPool(device, &pool_info, NULL, &swapchain->pool)) != VK_SUCCESS)
++			return ret;
++		swapchain->pool_family = family;
++	}
++	if (!image->copy_commands) {
++		VkCommandBuffer recorded;
++		VkCommandBufferAllocateInfo allocate_info = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = swapchain->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
++		if ((ret = vkAllocateCommandBuffers(device, &allocate_info, &recorded)) != VK_SUCCESS)
++			return ret;
++		VkImageMemoryBarrier image_barrier = {
++			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++			.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++			.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++			.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
++			.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++			.image = image->image,
++			.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
++		};
++		VkBufferMemoryBarrier buffer_barrier = {
++			.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
++			.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++			.dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++			.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++			.buffer = image->copy,
++			.size = VK_WHOLE_SIZE,
++		};
++		VkBufferImageCopy region = {
++			.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++			.imageExtent = {swapchain->extent.width, swapchain->extent.height, 1},
++		};
++		if ((ret = vkBeginCommandBuffer(recorded, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO})) != VK_SUCCESS)
++			return ret;
++		vkCmdPipelineBarrier(recorded, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &image_barrier);
++		vkCmdCopyImageToBuffer(recorded, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image->copy, 1, &region);
++		/* back to the layout that the app expects */
++		image_barrier.srcAccessMask = 0;
++		image_barrier.dstAccessMask = 0;
++		image_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++		image_barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++		vkCmdPipelineBarrier(recorded, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 1, &buffer_barrier, 1, &image_barrier);
++		if ((ret = vkEndCommandBuffer(recorded)) != VK_SUCCESS)
++			return ret;
++		image->copy_commands = recorded;
++	}
++	*commands = image->copy_commands;
++	return VK_SUCCESS;
++}
++
+ /* the image goes into the window's buffer of the same index, which goes to the consumer */
+ static VkResult present_one(struct remote_swapchain *swapchain, VkSwapchainKHR handle, uint32_t index)
+ {
+@@ -634,13 +764,35 @@ static VkResult atl_vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *inf
+ 		.pWaitSemaphores = info->pWaitSemaphores,
+ 		.pWaitDstStageMask = stages,
+ 	};
+-	VkResult ret = vkQueueSubmit(queue, 1, &submit, first->fence);
++	VkCommandBuffer *copies = g_new(VkCommandBuffer, info->swapchainCount);
++	VkResult ret = VK_SUCCESS;
++	for (uint32_t i = 0; i < info->swapchainCount && ret == VK_SUCCESS; i++) {
++		struct remote_swapchain *swapchain = find_swapchain(info->pSwapchains[i]);
++		if (swapchain && swapchain->optimal)
++			ret = get_copy_commands(swapchain, queue, info->pImageIndices[i], &copies[submit.commandBufferCount++]);
++	}
++	submit.pCommandBuffers = copies;
++	if (ret == VK_SUCCESS)
++		ret = vkQueueSubmit(queue, 1, &submit, first->fence);
+ 	g_free(stages);
++	g_free(copies);
+ 	if (ret == VK_SUCCESS)
+ 		ret = vkWaitForFences(first->device, 1, &first->fence, VK_TRUE, UINT64_MAX);
+ 	vkResetFences(first->device, 1, &first->fence);
+-	if (ret != VK_SUCCESS)
++	if (ret != VK_SUCCESS) {
++		static gsize warned;
++		if (g_once_init_enter(&warned)) {
++			fprintf(stderr, "vkQueuePresentKHR: the image did not get ready: %d\n", ret);
++			g_once_init_leave(&warned, 1);
++		}
++		/* the images go back to the swapchain with any result (specification) */
++		for (uint32_t i = 0; i < info->swapchainCount; i++) {
++			struct remote_swapchain *swapchain = find_swapchain(info->pSwapchains[i]);
++			if (swapchain)
++				swapchain->images[info->pImageIndices[i]].acquired = FALSE;
++		}
+ 		return ret;
++	}
+ 
+ 	/* swapchains of the host's WSI in the same call: without the semaphores, already waited for */
+ 	VkSwapchainKHR *host_swapchains = g_new(VkSwapchainKHR, info->swapchainCount);
+@@ -683,6 +835,8 @@ static PFN_vkVoidFunction device_proc(const char *name)
+ 		return (PFN_vkVoidFunction)atl_##fn;
+ 	PROC(vkGetDeviceProcAddr) // Vulkan-Hpp's init(device) asks for it again
+ 	PROC(vkDestroyDevice)
++	PROC(vkGetDeviceQueue)
++	PROC(vkGetDeviceQueue2)
+ 	PROC(vkCreateSwapchainKHR)
+ 	PROC(vkDestroySwapchainKHR)
+ 	PROC(vkGetSwapchainImagesKHR)
+@@ -727,6 +881,8 @@ EXPORT(VkResult, vkCreateDevice, (VkPhysicalDevice p, const VkDeviceCreateInfo *
+ EXPORT(VkResult, vkEnumerateDeviceExtensionProperties, (VkPhysicalDevice p, const char *l, uint32_t *n, VkExtensionProperties *e), (p, l, n, e))
+ EXPORT(void, vkDestroyDevice, (VkDevice d, const VkAllocationCallbacks *a), (d, a))
+ EXPORT(PFN_vkVoidFunction, vkGetDeviceProcAddr, (VkDevice d, const char *n), (d, n))
++EXPORT(void, vkGetDeviceQueue, (VkDevice d, uint32_t f, uint32_t i, VkQueue *q), (d, f, i, q))
++EXPORT(void, vkGetDeviceQueue2, (VkDevice d, const VkDeviceQueueInfo2 *i, VkQueue *q), (d, i, q))
+ EXPORT(VkResult, vkGetPhysicalDeviceSurfaceSupportKHR, (VkPhysicalDevice p, uint32_t q, VkSurfaceKHR s, VkBool32 *r), (p, q, s, r))
+ EXPORT(VkResult, vkGetPhysicalDeviceSurfaceCapabilities2KHR, (VkPhysicalDevice p, const VkPhysicalDeviceSurfaceInfo2KHR *i, VkSurfaceCapabilities2KHR *c), (p, i, c))
+ EXPORT(VkResult, vkGetPhysicalDeviceSurfaceFormatsKHR, (VkPhysicalDevice p, VkSurfaceKHR s, uint32_t *n, VkSurfaceFormatKHR *f), (p, s, n, f))

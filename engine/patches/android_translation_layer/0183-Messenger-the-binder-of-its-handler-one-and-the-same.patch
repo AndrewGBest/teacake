@@ -1,0 +1,195 @@
+From 299933437ed6258fe48ab0f191f2b8188368a8fc Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 16:56:04 +0000
+Subject: [PATCH] Messenger: the binder of its handler, one and the same each
+ time (Odeon)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/os/Handler.java    |  2 +-
+ src/api-impl/android/os/IMessenger.java | 73 ++++++++++++++++++++++++-
+ src/api-impl/android/os/Messenger.java  | 46 +++-------------
+ 3 files changed, 79 insertions(+), 42 deletions(-)
+
+diff --git a/src/api-impl/android/os/Handler.java b/src/api-impl/android/os/Handler.java
+index 1c4b6a8..43efcea 100644
+--- a/src/api-impl/android/os/Handler.java
++++ b/src/api-impl/android/os/Handler.java
+@@ -713,7 +713,7 @@ public class Handler {
+ 		}
+ 	}
+ 
+-	private final class MessengerImpl implements IMessenger {
++	private final class MessengerImpl extends IMessenger.Stub {
+ 		public void send(Message msg) {
+ 			msg.sendingUid = Binder.getCallingUid(); /* AOSP Handler.MessengerImpl.send() */
+ 			Handler.this.sendMessage(msg);
+diff --git a/src/api-impl/android/os/IMessenger.java b/src/api-impl/android/os/IMessenger.java
+index 2fa3979..944998b 100644
+--- a/src/api-impl/android/os/IMessenger.java
++++ b/src/api-impl/android/os/IMessenger.java
+@@ -17,11 +17,78 @@
+ 
+ package android.os;
+ 
+-import android.os.Message;
+-
+ /**
+  * @hide
+  */
+-interface IMessenger {
++interface IMessenger extends IInterface {
+ 	void send(Message msg) throws RemoteException;
++
++	/* as the AIDL compiler generates it for AOSP's IMessenger.aidl (oneway) */
++	abstract class Stub extends Binder implements IMessenger {
++		private static final String DESCRIPTOR = "android.os.IMessenger";
++		static final int TRANSACTION_send = IBinder.FIRST_CALL_TRANSACTION + 0;
++
++		public Stub() {
++			attachInterface(this, DESCRIPTOR);
++		}
++
++		public static IMessenger asInterface(IBinder obj) {
++			if (obj == null)
++				return null;
++			IInterface iin = obj.queryLocalInterface(DESCRIPTOR);
++			if (iin instanceof IMessenger)
++				return (IMessenger)iin;
++			return new Proxy(obj);
++		}
++
++		@Override
++		public IBinder asBinder() {
++			return this;
++		}
++
++		@Override
++		public boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
++			switch (code) {
++				case INTERFACE_TRANSACTION:
++					reply.writeString(DESCRIPTOR);
++					return true;
++				case TRANSACTION_send:
++					data.enforceInterface(DESCRIPTOR);
++					send(data.readInt() != 0 ? Message.CREATOR.createFromParcel(data) : null);
++					return true;
++				default:
++					return super.onTransact(code, data, reply, flags);
++			}
++		}
++
++		private static class Proxy implements IMessenger {
++			private final IBinder mRemote;
++
++			Proxy(IBinder remote) {
++				mRemote = remote;
++			}
++
++			@Override
++			public IBinder asBinder() {
++				return mRemote;
++			}
++
++			@Override
++			public void send(Message msg) throws RemoteException {
++				Parcel data = Parcel.obtain();
++				try {
++					data.writeInterfaceToken(DESCRIPTOR);
++					if (msg != null) {
++						data.writeInt(1);
++						msg.writeToParcel(data, 0);
++					} else {
++						data.writeInt(0);
++					}
++					mRemote.transact(TRANSACTION_send, data, null, IBinder.FLAG_ONEWAY);
++				} finally {
++					data.recycle();
++				}
++			}
++		}
++	}
+ }
+diff --git a/src/api-impl/android/os/Messenger.java b/src/api-impl/android/os/Messenger.java
+index 4d657d1..4d8f058 100644
+--- a/src/api-impl/android/os/Messenger.java
++++ b/src/api-impl/android/os/Messenger.java
+@@ -57,24 +57,7 @@ public final class Messenger implements Parcelable {
+ 	 * @return Returns the IBinder backing this Messenger.
+ 	 */
+ 	public IBinder getBinder() {
+-		// return mTarget.asBinder();
+-		return new IBinder() {
+-			@Override
+-			public String getInterfaceDescriptor() {
+-				return "android.os.IMessenger";
+-			}
+-			@Override
+-			public IInterface queryLocalInterface(String descriptor) {
+-				return null;
+-			}
+-			@Override
+-			public boolean transact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+-				mTarget.send(Message.CREATOR.createFromParcel(data));
+-				reply.writeNoException();
+-				reply.setDataPosition(0);
+-				return true;
+-			}
+-		};
++		return mTarget.asBinder();
+ 	}
+ 
+ 	/**
+@@ -82,19 +65,18 @@ public final class Messenger implements Parcelable {
+ 	 * is returned then they both point to the same Handler.
+ 	 */
+ 	public boolean equals(Object otherObj) {
+-		/*if (otherObj == null) {
+-		    return false;
++		if (otherObj == null) {
++			return false;
+ 		}
+ 		try {
+-		    return mTarget.asBinder().equals(((Messenger)otherObj)
+-			    .mTarget.asBinder());
++			return mTarget.asBinder().equals(((Messenger)otherObj).mTarget.asBinder());
+ 		} catch (ClassCastException e) {
+-		}*/
++		}
+ 		return false;
+ 	}
+ 
+ 	public int hashCode() {
+-		return 0; // mTarget.asBinder().hashCode();
++		return mTarget.asBinder().hashCode();
+ 	}
+ 
+ 	public int describeContents() {
+@@ -108,24 +90,12 @@ public final class Messenger implements Parcelable {
+ 	 * @param target The IBinder this Messenger should communicate with.
+ 	 */
+ 	public Messenger(IBinder target) {
+-		mTarget = new IMessenger() {
+-			@Override
+-			public void send(Message msg) throws RemoteException {
+-				Parcel data = Parcel.obtain();
+-				Parcel reply = Parcel.obtain();
+-				msg.writeToParcel(data, 0);
+-				data.setDataPosition(0);
+-				target.transact(1, data, reply, 0);
+-				reply.readException();
+-				data.recycle();
+-				reply.recycle();
+-			}
+-		};
++		mTarget = IMessenger.Stub.asInterface(target);
+ 	}
+ 
+ 	/* AOSP Messenger.writeToParcel() / CREATOR */
+ 	public void writeToParcel(Parcel out, int flags) {
+-		out.writeStrongBinder(getBinder());
++		out.writeStrongBinder(mTarget.asBinder());
+ 	}
+ 
+ 	public static final Parcelable.Creator<Messenger> CREATOR = new Parcelable.Creator<Messenger>() {

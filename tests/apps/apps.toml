@@ -1185,3 +1185,9 @@ name = "UnicodePad"
 package = "jp.ddo.hotmist.unicodepad"
 kind = "tool"
 steps = ["see Basic Latin", "tap SKIP", "wait 1", "tap 50 16", "wait 1", "type cookies today", "wait 1", "tap 1 16", "wait 1", "type Fresh", "see Freshcookies"]
+
+[[app]]
+name = "Odeon"
+package = "fr.nihilus.music"
+kind = "media"
+steps = ["see No songs|unknown"]
