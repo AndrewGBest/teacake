@@ -1,0 +1,42 @@
+From 66e220f4da65bdf9574e64f46c11e19ab4438b48 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 17:44:04 +0000
+Subject: [PATCH] SSLEngine.unwrap(): a record that fills the output buffer
+ exactly does not hold up the next one
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../com/wolfssl/provider/jsse/WolfSSLEngine.java   | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLEngine.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLEngine.java
+index c101b7f0..53d6a480 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLEngine.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLEngine.java
+@@ -774,13 +774,23 @@ public class WolfSSLEngine extends SSLEngine {
+             closed = false;
+         }
+ 
++        /* rest of the last record's plaintext; the full buffer may as well
++         * have been all of it, then the next record is due in this call */
++        if (this.morePlain && getTotalOutputSize(out, ofst, length) > 0) {
++            produced = RecvAppData(in, out, ofst, length);
++            if (produced > 0) {
++                return new SSLEngineResult(Status.OK, hs, 0, produced);
++            }
++            produced = 0;
++        }
++
+         sz = in.remaining();
+         if (inBoundOpen && outBoundOpen) {
+             /* As the JDK and Conscrypt: one record for each call, and none of
+              * an incomplete one. .NET takes BUFFER_UNDERFLOW together with
+              * consumed bytes for a full buffer of zeros. */
+-            sz = this.morePlain ? 0 : getRecordSize(in);
+-            if (sz == 0 && this.toReadSz == 0 && !this.morePlain &&
++            sz = getRecordSize(in);
++            if (sz == 0 && this.toReadSz == 0 &&
+                 (this.handshakeFinished ||
+                  hs == SSLEngineResult.HandshakeStatus.NEED_UNWRAP)) {
+                 return new SSLEngineResult(Status.BUFFER_UNDERFLOW, hs, 0, 0);

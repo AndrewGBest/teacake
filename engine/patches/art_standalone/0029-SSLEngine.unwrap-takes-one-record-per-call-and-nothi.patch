@@ -1,0 +1,123 @@
+From a5a39ba8742f4b7a9a78c3aea702f0375149d4ae Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 17:33:52 +0000
+Subject: [PATCH] SSLEngine.unwrap() takes one record per call and nothing of
+ an incomplete one
+
+As the JDK's and Conscrypt. .NET apps (osu!) took BUFFER_UNDERFLOW with consumed bytes for a buffer full of zeros and lost every connection
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../wolfssl/provider/jsse/WolfSSLEngine.java  | 60 +++++++++++++++++--
+ 1 file changed, 56 insertions(+), 4 deletions(-)
+
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLEngine.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLEngine.java
+index 3436f313..c101b7f0 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLEngine.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLEngine.java
+@@ -64,6 +64,7 @@ public class WolfSSLEngine extends SSLEngine {
+     private byte[] toSend; /* encrypted packet to send */
+     private byte[] toRead; /* encrypted packet coming in */
+     private int toReadSz = 0;
++    private boolean morePlain = false; /* plaintext may be left in wolfSSL */
+     private HandshakeStatus hs = SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING;
+ 
+     /* Does TLS handshake need initialization */
+@@ -592,7 +593,10 @@ public class WolfSSLEngine extends SSLEngine {
+         maxOutSz = getTotalOutputSize(out, ofst, length);
+ 
+         /* read all data we have cached, if it fits in output buffers */
+-        while ((this.toReadSz > 0) && (totalRead < maxOutSz)) {
++        while ((this.toReadSz > 0 || this.morePlain) &&
++               (totalRead < maxOutSz)) {
++
++            this.morePlain = false;
+ 
+             tmp = new byte[maxOutSz - totalRead];
+ 
+@@ -652,9 +656,43 @@ public class WolfSSLEngine extends SSLEngine {
+             }
+         }
+ 
++        /* a record's plaintext may go on after a full output buffer */
++        this.morePlain = totalRead > 0 && totalRead == maxOutSz;
++
+         return totalRead;
+     }
+ 
++    /**
++     * Get size of the TLS record at the start of a buffer.
++     *
++     * @param in buffer with received data, position is left as is
++     *
++     * @return size with the header, 0 if the record is not complete yet, all
++     *         remaining bytes if it is not a TLS record (for wolfSSL's error)
++     */
++    private static int getRecordSize(ByteBuffer in) {
++        int pos = in.position();
++        int sz = in.remaining();
++        int type, len;
++
++        if (sz == 0) {
++            return 0;
++        }
++        type = in.get(pos) & 0xFF;
++        if (type < 20 || type > 24) {
++            return sz;
++        }
++        if (sz < 5) {
++            return 0;
++        }
++        len = ((in.get(pos + 3) & 0xFF) << 8) | (in.get(pos + 4) & 0xFF);
++        if (len > 16384 + 2048) {
++            return sz;
++        }
++
++        return (sz < 5 + len) ? 0 : 5 + len;
++    }
++
+     @Override
+     public synchronized SSLEngineResult unwrap(ByteBuffer in, ByteBuffer out)
+             throws SSLException {
+@@ -664,7 +702,7 @@ public class WolfSSLEngine extends SSLEngine {
+     @Override
+     public synchronized SSLEngineResult unwrap(ByteBuffer in, ByteBuffer[] out,
+             int ofst, int length) throws SSLException {
+-        int i, ret = 0, sz = 0, idx = 0, pos;
++        int i, ret = 0, sz = 0;
+         int consumed = 0;
+         int produced = 0;
+         byte[] tmp;
+@@ -737,7 +775,21 @@ public class WolfSSLEngine extends SSLEngine {
+         }
+ 
+         sz = in.remaining();
+-        pos = in.position();
++        if (inBoundOpen && outBoundOpen) {
++            /* As the JDK and Conscrypt: one record for each call, and none of
++             * an incomplete one. .NET takes BUFFER_UNDERFLOW together with
++             * consumed bytes for a full buffer of zeros. */
++            sz = this.morePlain ? 0 : getRecordSize(in);
++            if (sz == 0 && this.toReadSz == 0 && !this.morePlain &&
++                (this.handshakeFinished ||
++                 hs == SSLEngineResult.HandshakeStatus.NEED_UNWRAP)) {
++                return new SSLEngineResult(Status.BUFFER_UNDERFLOW, hs, 0, 0);
++            }
++            if (sz > 0 && this.handshakeFinished &&
++                getTotalOutputSize(out, ofst, length) == 0) {
++                return new SSLEngineResult(Status.BUFFER_OVERFLOW, hs, 0, 0);
++            }
++        }
+         if (sz > 0) {
+             /* add new encrypted input to read buffer for wolfSSL calls */
+             tmp = new byte[sz];
+@@ -789,7 +841,7 @@ public class WolfSSLEngine extends SSLEngine {
+             }
+ 
+             if (ret < 0 && err == WolfSSL.SSL_ERROR_WANT_READ &&
+-                this.toReadSz == 0 && (this.toSend == null ||
++                consumed == 0 && this.toReadSz == 0 && (this.toSend == null ||
+                 (this.toSend != null && this.toSend.length == 0))) {
+                 /* Need more data */
+                 status = SSLEngineResult.Status.BUFFER_UNDERFLOW;

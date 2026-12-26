@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 192 of 192 on x86 and 189 of 189 on ARM.
+Working now: 193 of 193 on x86 and 190 of 190 on ARM.
 
 ## Tools
 
@@ -154,7 +154,7 @@ Working now: 192 of 192 on x86 and 189 of 189 on ARM.
 | NewPipe | 0.29.3 | works | works |
 | NFC Radio | 1.4.0-fdroid | works | works |
 | Nova Video Player | 6.4.3 | works | works |
-| Odeon |  | not tested | not tested |
+| Odeon | 2.1.1 | works | works |
 | Open Camera | 1.57 | works | works |
 | Phonograph Plus | 1.12.1 | works | works |
 | VLC | 3.7.2 | works | works |

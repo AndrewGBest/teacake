@@ -1,0 +1,37 @@
+From 404eaee459c6a3b91c9b52a2172985fa7f6906b6 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 17:20:28 +0000
+Subject: [PATCH] Fonts: signs in circles, each font under every script it
+ stands for
+
+Jigsaw showed a box for its info sign on Ubuntu
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/androidroot.py | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+index c6e470b..b6a2cf2 100644
+--- a/src/apk_starter/androidroot.py
++++ b/src/apk_starter/androidroot.py
+@@ -76,6 +76,7 @@ FONTS = {
+     "NotoSansSymbols-Regular-Subsetted.ttf": ("sans:regular:charset=2605 266b", "und-Zsym"),
+     "NotoColorEmoji.ttf": ("emoji", "und-Zsye"),
+     "NotoSansSymbols-Regular-Subsetted2.ttf": ("sans:regular:charset=2939", "und-Zsym"),    # arrows of games
++    "NotoSansSymbols-Regular-Subsetted3.ttf": ("Noto Sans Symbols,sans:regular:charset=24d8 2460", "und-Zsym"),    # signs in circles
+ }
+ # The fonts whose family name is asked for as well, not only the file's
+ NAMED = {"DroidSansMono.ttf": "Droid Sans Mono"}
+@@ -196,8 +197,8 @@ def _fonts(paths: Paths, system: Path) -> None:
+               '<family name="monospace">', font("DroidSansMono.ttf"), "</family>"]
+     seen = set()
+     for name, (_, language) in FONTS.items():
+-        if language is not None and name in found and found[name] not in seen:
+-            seen.add(found[name])
++        if language is not None and name in found and (language, *found[name]) not in seen:
++            seen.add((language, *found[name]))    # Godot looks only at the fonts of a sign's script
+             lines += [f'<family lang="{language}">' if language else "<family>", font(name), "</family>"]
+     lines.append("</familyset>\n")
+     listing = system / "etc/fonts.xml"
