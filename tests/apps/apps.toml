@@ -1088,3 +1088,10 @@ name = "Andropolis"
 package = "io.github.ds17f.andropolis"
 kind = "game"
 steps = ["see Name your city", "tap 47 51", "type Baker", "tap 68 58", "gone Name your city", "see Baker"]
+
+# its Rust part looks for the Java machine in the symbol table of a library named libart.so
+[[app]]
+name = "Kite"
+package = "app.kite"
+kind = "communication"
+steps = ["see Manage accounts"]
