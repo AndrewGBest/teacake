@@ -1,0 +1,620 @@
+From 634baf5cd34ac2d77df64277b87e2d53ca443697 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 13:33:14 +0000
+Subject: [PATCH] Views share CSS classes instead of a style provider each;
+ fields and overrides are looked up once per class
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/defines.h                    |  38 ++++--
+ src/api-impl-jni/util.c                       | 120 ++++++++++++++++++
+ src/api-impl-jni/util.h                       |   4 +
+ src/api-impl-jni/views/android_view_View.c    |  62 ++-------
+ src/api-impl-jni/widgets/AtlEdit.c            |  15 +--
+ src/api-impl-jni/widgets/WrapperWidget.c      |  76 ++++++++---
+ src/api-impl-jni/widgets/WrapperWidget.h      |  12 ++
+ .../widgets/android_widget_Spinner.c          |   7 +-
+ .../widgets/android_widget_TextView.c         |  55 ++------
+ src/api-impl/android/view/View.java           |  14 ++
+ 10 files changed, 262 insertions(+), 141 deletions(-)
+
+diff --git a/src/api-impl-jni/defines.h b/src/api-impl-jni/defines.h
+index 12dda5c..a67a98f 100644
+--- a/src/api-impl-jni/defines.h
++++ b/src/api-impl-jni/defines.h
+@@ -1,6 +1,8 @@
+ #ifndef _DEFINES_H_
+ #define _DEFINES_H_
+ 
++#include <jni.h>
++
+ #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+ 
+ #define DEG2RAD(deg)    ((deg) * M_PI / 180)
+@@ -29,16 +31,29 @@
+ #define _CSTRING(jstring)                                 ((*env)->GetStringUTFChars(env, jstring, NULL))
+ #define _FIELD_ID(class, field, type)                     ((*env)->GetFieldID(env, class, field, type))
+ #define _STATIC_FIELD_ID(class, field, type)              ((*env)->GetStaticFieldID(env, class, field, type))
+-#define _SET_OBJ_FIELD(object, field, type, value)        ((*env)->SetObjectField(env, object, _FIELD_ID(_CLASS(object), field, type), value))
+-#define _GET_OBJ_FIELD(object, field, type)               ((*env)->GetObjectField(env, object, _FIELD_ID(_CLASS(object), field, type)))
+-#define _SET_LONG_FIELD(object, field, value)             ((*env)->SetLongField(env, object, _FIELD_ID(_CLASS(object), field, "J"), value))
+-#define _GET_LONG_FIELD(object, field)                    ((*env)->GetLongField(env, object, _FIELD_ID(_CLASS(object), field, "J")))
+-#define _SET_INT_FIELD(object, field, value)              ((*env)->SetIntField(env, object, _FIELD_ID(_CLASS(object), field, "I"), value))
+-#define _GET_INT_FIELD(object, field)                     ((*env)->GetIntField(env, object, _FIELD_ID(_CLASS(object), field, "I")))
+-#define _SET_BOOL_FIELD(object, field, value)             ((*env)->SetBooleanField(env, object, _FIELD_ID(_CLASS(object), field, "Z"), (value) ? JNI_TRUE : JNI_FALSE))
+-#define _GET_BOOL_FIELD(object, field)                    ((*env)->GetBooleanField(env, object, _FIELD_ID(_CLASS(object), field, "Z")))
+-#define _GET_FLOAT_FIELD(object, field)                   ((*env)->GetFloatField(env, object, _FIELD_ID(_CLASS(object), field, "F")))
+-#define _SET_FLOAT_FIELD(object, field, value)            ((*env)->SetFloatField(env, object, _FIELD_ID(_CLASS(object), field, "F"), value))
++/* The fields of an object. Looking one up by its name costs more than most of what these are used for, and a
++ * View's are read several times for each view in each frame, so every place keeps the field it found, together with
++ * the class that has it: an object of another class with a field of that name is looked up anew. */
++struct atl_field_cache {
++	jclass declaring_class; /* global reference */
++	jfieldID id;
++};
++#define _OBJ_FIELD_ID(object, field, type) ({                                                                    \
++	static struct atl_field_cache cache_;                                                                        \
++	jfieldID id_ = __atomic_load_n(&cache_.id, __ATOMIC_ACQUIRE);                                                \
++	id_ && (*env)->IsInstanceOf(env, object, cache_.declaring_class) ? id_ : atl_find_field(env, object, field, type, &cache_); })
++
++#define _GET_OBJ_FIELD(object, field, type) ((*env)->GetObjectField(env, object, _OBJ_FIELD_ID(object, field, type)))
++#define _GET_LONG_FIELD(object, field) ((*env)->GetLongField(env, object, _OBJ_FIELD_ID(object, field, "J")))
++#define _GET_INT_FIELD(object, field) ((*env)->GetIntField(env, object, _OBJ_FIELD_ID(object, field, "I")))
++#define _GET_BOOL_FIELD(object, field) ((*env)->GetBooleanField(env, object, _OBJ_FIELD_ID(object, field, "Z")))
++#define _GET_FLOAT_FIELD(object, field) ((*env)->GetFloatField(env, object, _OBJ_FIELD_ID(object, field, "F")))
++#define _SET_OBJ_FIELD(object, field, type, value) ((*env)->SetObjectField(env, object, _OBJ_FIELD_ID(object, field, type), value))
++#define _SET_LONG_FIELD(object, field, value) ((*env)->SetLongField(env, object, _OBJ_FIELD_ID(object, field, "J"), value))
++#define _SET_INT_FIELD(object, field, value) ((*env)->SetIntField(env, object, _OBJ_FIELD_ID(object, field, "I"), value))
++#define _SET_BOOL_FIELD(object, field, value) ((*env)->SetBooleanField(env, object, _OBJ_FIELD_ID(object, field, "Z"), (value) ? JNI_TRUE : JNI_FALSE))
++#define _SET_FLOAT_FIELD(object, field, value) ((*env)->SetFloatField(env, object, _OBJ_FIELD_ID(object, field, "F"), value))
++
+ #define _SET_STATIC_INT_FIELD(class, field, value)        ((*env)->SetStaticIntField(env, class, _STATIC_FIELD_ID(class, field, "I"), value))
+ #define _SET_STATIC_BOOL_FIELD(class, field, value)       ((*env)->SetStaticBooleanField(env, class, _STATIC_FIELD_ID(class, field, "Z"), (value) ? JNI_TRUE : JNI_FALSE))
+ #define _SET_STATIC_OBJ_FIELD(class, field, type, value)  ((*env)->SetStaticObjectField(env, class, _STATIC_FIELD_ID(class, field, type), value))
+@@ -60,4 +75,7 @@
+ #define JAVA_ENUM(name) \
+ 	name = JOIN3(JAVA_ENUM_CLASS, _, name)
+ 
++/* defined in util.c */
++jfieldID atl_find_field(JNIEnv *env, jobject object, const char *field, const char *type, struct atl_field_cache *cache);
++
+ #endif
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 86f95d7..2fcbbe6 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -1430,3 +1430,123 @@ char *atl_install_path(const char *rel)
+ 	g_free(dir);
+ 	return path;
+ }
++
++/* CSS of one widget. GTK's way, a style provider in the widget's own style context, costs the widget a cascade of
++ * styles that listens to the display's one: with thousands of views (those of a list that Java has not freed yet
++ * count) letting go of one walked through all of them, a fifth of the work of scrolling a photo grid. Most apps use a
++ * few colors and paddings over and over, so what several widgets have in common becomes a class in one stylesheet
++ * for all; what one widget goes through alone (the steps of an animation) stays its own. A new class makes GTK look
++ * at the style of every widget once, so their number is limited. */
++#define MAX_SHARED_CSS      256
++#define SHARE_CSS_WITH      3 /* widgets */
++
++struct css_rule {
++	const void *last_widget; /* only compared */
++	int widgets;
++	char *class_name;
++};
++
++struct widget_css {
++	char *css;
++	const char *class_name; /* of the css_rule, which stays */
++	GtkCssProvider *provider;
++};
++
++static void widget_css_free(gpointer data)
++{
++	struct widget_css *own = data;
++	g_clear_object(&own->provider);
++	g_free(own->css);
++	g_free(own);
++}
++
++static void share_css(struct css_rule *rule, const char *css)
++{
++	static GtkCssProvider *provider = NULL;
++	static GString *stylesheet = NULL;
++	static int classes = 0;
++	if (classes == MAX_SHARED_CSS)
++		return;
++	if (!provider) {
++		provider = gtk_css_provider_new();
++		stylesheet = g_string_new(NULL);
++		/* above the other stylesheets of ATL, however specific their selectors are */
++		gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
++	}
++	rule->class_name = g_strdup_printf("atl-css-%d", classes++);
++	g_string_append_printf(stylesheet, ".%s { %s }\n", rule->class_name, css);
++	gtk_css_provider_load_from_string(provider, stylesheet->str);
++}
++
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++void atl_widget_set_css(GtkWidget *widget, const char *slot, const char *css)
++{
++	static GHashTable *rules = NULL; /* css -> struct css_rule */
++	struct widget_css *own = g_object_get_data(G_OBJECT(widget), slot);
++	if (own && css && !strcmp(own->css, css))
++		return;
++	const char *old_class = own ? own->class_name : NULL;
++	if (own && own->provider)
++		gtk_style_context_remove_provider(gtk_widget_get_style_context(widget), GTK_STYLE_PROVIDER(own->provider));
++	if (!css) {
++		if (old_class)
++			gtk_widget_remove_css_class(widget, old_class);
++		g_object_set_data(G_OBJECT(widget), slot, NULL);
++		return;
++	}
++	if (!rules)
++		rules = g_hash_table_new(g_str_hash, g_str_equal);
++	struct css_rule *rule = g_hash_table_lookup(rules, css);
++	/* the steps of long color animations are not remembered forever */
++	if (!rule && g_hash_table_size(rules) < 4096) {
++		rule = g_new0(struct css_rule, 1);
++		g_hash_table_insert(rules, g_strdup(css), rule);
++	}
++	if (rule && !rule->class_name && rule->last_widget != widget) {
++		rule->last_widget = widget;
++		if (++rule->widgets >= SHARE_CSS_WITH)
++			share_css(rule, css);
++	}
++
++	own = g_new0(struct widget_css, 1);
++	own->css = g_strdup(css);
++	if (rule && rule->class_name) {
++		own->class_name = rule->class_name;
++		gtk_widget_add_css_class(widget, own->class_name);
++	} else {
++		own->provider = gtk_css_provider_new();
++		char *all = g_strdup_printf("* { %s }", css);
++		gtk_css_provider_load_from_string(own->provider, all);
++		g_free(all);
++		gtk_style_context_add_provider(gtk_widget_get_style_context(widget), GTK_STYLE_PROVIDER(own->provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
++	}
++	if (old_class && old_class != own->class_name)
++		gtk_widget_remove_css_class(widget, old_class);
++	g_object_set_data_full(G_OBJECT(widget), slot, own, widget_css_free);
++}
++#pragma GCC diagnostic pop
++
++/* the slow part of _OBJ_FIELD_ID() */
++jfieldID atl_find_field(JNIEnv *env, jobject object, const char *field, const char *type, struct atl_field_cache *cache)
++{
++	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++	jclass class = (*env)->GetObjectClass(env, object);
++	jfieldID id = (*env)->GetFieldID(env, class, field, type);
++	if (id && !__atomic_load_n(&cache->id, __ATOMIC_ACQUIRE)) {
++		jobject reflected = (*env)->ToReflectedField(env, class, id, JNI_FALSE);
++		jclass field_class = (*env)->GetObjectClass(env, reflected);
++		jclass declaring_class = (*env)->CallObjectMethod(env, reflected, (*env)->GetMethodID(env, field_class, "getDeclaringClass", "()Ljava/lang/Class;"));
++		pthread_mutex_lock(&lock);
++		if (!cache->id) {
++			cache->declaring_class = (*env)->NewGlobalRef(env, declaring_class);
++			__atomic_store_n(&cache->id, id, __ATOMIC_RELEASE);
++		}
++		pthread_mutex_unlock(&lock);
++		(*env)->DeleteLocalRef(env, declaring_class);
++		(*env)->DeleteLocalRef(env, field_class);
++		(*env)->DeleteLocalRef(env, reflected);
++	}
++	(*env)->DeleteLocalRef(env, class);
++	return id;
++}
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index e2420d2..e515ac5 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -140,4 +140,8 @@ char *atl_install_path(const char *rel);
+ GVariant *intent_serialize(JNIEnv *env, jobject intent);
+ jobject intent_deserialize(JNIEnv *env, GVariant *variant);
+ 
++/* CSS declarations for this widget alone, without a selector; they take the place of those given before with the same
++ * slot (a name for g_object_set_data()). NULL for none. */
++void atl_widget_set_css(GtkWidget *widget, const char *slot, const char *css);
++
+ #endif
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 988196b..5ae0cda 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1167,18 +1167,9 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setPadding(JNIEnv *env, jo
+ 		return;
+ 	}
+ 
+-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+-	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "padding_style_provider");
+-	if (old_provider)
+-		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+-	GtkCssProvider *css_provider = gtk_css_provider_new();
+-
+-	char *css_string = g_markup_printf_escaped("*{ padding-left: %dpx; padding-top: %dpx; padding-right: %dpx; padding-bottom: %dpx; }", left, top, right, bottom);
+-	gtk_css_provider_load_from_string(css_provider, css_string);
+-	g_free(css_string);
+-
+-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-	g_object_set_data(G_OBJECT(widget), "padding_style_provider", css_provider);
++	char *css = g_strdup_printf("padding-left: %dpx; padding-top: %dpx; padding-right: %dpx; padding-bottom: %dpx;", left, top, right, bottom);
++	atl_widget_set_css(widget, "atl-css-padding", css);
++	g_free(css);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_View_native_1setVisibility(JNIEnv *env, jobject this, jlong widget_ptr, jint visibility, jfloat alpha, jboolean sensitive)
+@@ -1231,25 +1222,16 @@ JNIEXPORT jlong JNICALL Java_android_view_View_native_1constructor(JNIEnv *env,
+ 	gtk_widget_set_name(widget, name);
+ 	(*env)->ReleaseStringUTFChars(env, name_jstr, name);
+ 
+-	if (_METHOD(class, "onGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(View__onGenericMotionEvent)
+-	    || _METHOD(class, "dispatchGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(View__dispatchGenericMotionEvent)) {
++	int traits = view_traits(env, this);
++	if (traits & VIEW_TAKES_GENERIC_MOTION) {
+ 		GtkEventController *controller = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+ 
+ 		g_signal_connect(controller, "scroll", G_CALLBACK(scroll_cb), wrapper);
+ 		gtk_widget_add_controller(GTK_WIDGET(wrapper), controller);
+ 		g_object_set_data(G_OBJECT(wrapper), "scroll_controller", controller);
+ 	}
+-	jmethodID dispatchhoverevent_method = _METHOD(class, "dispatchHoverEvent", "(Landroid/view/MotionEvent;)Z");
+-	jclass viewgroup_class = (*env)->FindClass(env, "android/view/ViewGroup");
+-	if (dispatchhoverevent_method != _CACHED_METHOD(View__dispatchHoverEvent) && dispatchhoverevent_method != _CACHED_METHOD(ViewGroup__dispatchHoverEvent)) {
+-		add_hover_controller(wrapper);
+-	} else if (_METHOD(class, "onHoverEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(View__onHoverEvent)) {
+-		add_hover_controller(wrapper);
+-	} else if ((*env)->IsAssignableFrom(env, class, viewgroup_class)
+-	           && _METHOD(class, "onInterceptHoverEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(ViewGroup__onInterceptHoverEvent)) {
++	if (traits & VIEW_TAKES_HOVER)
+ 		add_hover_controller(wrapper);
+-	}
+-	(*env)->DeleteLocalRef(env, viewgroup_class);
+ 
+ 	return _INTPTR(widget);
+ }
+@@ -1424,20 +1406,9 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundColor(JNIEnv
+ 	}
+ 	wrapper_widget_set_background(wrapper, NULL);
+ 
+-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+-
+-	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "background_style_provider");
+-	if (old_provider)
+-		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+-
+-	GtkCssProvider *css_provider = gtk_css_provider_new();
+-
+-	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
+-	gtk_css_provider_load_from_string(css_provider, css_string);
+-	g_free(css_string);
+-
+-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-	g_object_set_data(G_OBJECT(widget), "background_style_provider", css_provider);
++	char *css = g_strdup_printf("background-image: none; background-color: #%06x%02x;", color & 0xFFFFFF, (color >> 24) & 0xFF);
++	atl_widget_set_css(widget, "atl-css-background", css);
++	g_free(css);
+ 	if (((color >> 24) & 0xFF) != 0)
+ 		widget_set_needs_allocation(widget);
+ }
+@@ -1494,20 +1465,7 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundDrawable(JNIE
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+ 	GdkPaintable *paintable = GDK_PAINTABLE(_PTR(paintable_ptr));
+ 	wrapper_widget_set_background(WRAPPER_WIDGET(gtk_widget_get_parent(widget)), paintable);
+-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+-
+-	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "background_style_provider");
+-	if (old_provider)
+-		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+-
+-	GtkCssProvider *css_provider = gtk_css_provider_new();
+-
+-	char *css_string = g_markup_printf_escaped("* { background-image: none; background-color: #00000000; }");
+-	gtk_css_provider_load_from_string(css_provider, css_string);
+-	g_free(css_string);
+-
+-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-	g_object_set_data(G_OBJECT(widget), "background_style_provider", css_provider);
++	atl_widget_set_css(widget, "atl-css-background", "background-image: none; background-color: #00000000;");
+ 	if (paintable)
+ 		widget_set_needs_allocation(widget);
+ }
+diff --git a/src/api-impl-jni/widgets/AtlEdit.c b/src/api-impl-jni/widgets/AtlEdit.c
+index 101f664..95c67aa 100644
+--- a/src/api-impl-jni/widgets/AtlEdit.c
++++ b/src/api-impl-jni/widgets/AtlEdit.c
+@@ -1,5 +1,6 @@
+ #include <math.h>
+ 
++#include "../util.h"
+ #include "AtlEdit.h"
+ 
+ /* A GtkTextView asks for the height its text had at the last width; the AtlEdit measures the text itself, and gives
+@@ -406,21 +407,11 @@ static void apply_text_size(AtlEdit *edit)
+ 		return;
+ 	}
+ 	/* a text of several lines (also an empty one) and its hint inherit the size */
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+-	GtkCssProvider *provider = gtk_css_provider_new();
+ 	char size[G_ASCII_DTOSTR_BUF_SIZE];
+ 	g_ascii_formatd(size, sizeof(size), "%.3f", edit->text_size);
+-	char *css = g_strdup_printf("* { font-size: %spx; }", size);
+-	gtk_css_provider_load_from_string(provider, css);
++	char *css = g_strdup_printf("font-size: %spx;", size);
++	atl_widget_set_css(GTK_WIDGET(edit), "atl-css-text-size", css);
+ 	g_free(css);
+-	GtkStyleContext *style_context = gtk_widget_get_style_context(GTK_WIDGET(edit));
+-	GtkStyleProvider *old_provider = g_object_get_data(G_OBJECT(edit), "text_size_style_provider");
+-	if (old_provider)
+-		gtk_style_context_remove_provider(style_context, old_provider);
+-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-	g_object_set_data_full(G_OBJECT(edit), "text_size_style_provider", provider, g_object_unref);
+-#pragma GCC diagnostic pop
+ 	content_changed(edit);
+ }
+ 
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index e5de0c6..0e33401 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -1397,20 +1397,67 @@ void wrapper_widget_draw_through_java(WrapperWidget *wrapper, JNIEnv *env)
+ 	gtk_widget_queue_draw(GTK_WIDGET(wrapper));
+ }
+ 
++/* What the class of a view overrides, and so has to hear from GTK. Asking for its methods by name took longer than
++ * making the widget, so the answer is kept with the class (View.sClassTraits). */
++static int find_view_traits(JNIEnv *env, jobject jobj)
++{
++	jclass class = _CLASS(jobj);
++	int traits = 0;
++	if (_METHOD(class, "onDraw", "(Landroid/graphics/Canvas;)V") != _CACHED_METHOD(View__onDraw)
++	    || _METHOD(class, "draw", "(Landroid/graphics/Canvas;)V") != _CACHED_METHOD(View__draw)
++	    || _METHOD(class, "dispatchDraw", "(Landroid/graphics/Canvas;)V") != _CACHED_METHOD(View__dispatchDraw))
++		traits |= VIEW_DRAWS;
++	if (_METHOD(class, "performClick", "()Z") != _CACHED_METHOD(View__performClick))
++		traits |= VIEW_PERFORMS_CLICK;
++	jmethodID dispatch_touch = _METHOD(class, "dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z");
++	if (dispatch_touch != _CACHED_METHOD(View__dispatchTouchEvent) && dispatch_touch != _CACHED_METHOD(ViewGroup__dispatchTouchEvent))
++		traits |= VIEW_DISPATCHES_TOUCH;
++	/* TextView's onTouchEvent() only serves the texts it lays out itself; it asks for the controller then
++	 * (TextView.showParagraphLayout()), the label of the other texts takes their touches */
++	jmethodID on_touch = _METHOD(class, "onTouchEvent", "(Landroid/view/MotionEvent;)Z");
++	if (on_touch != _CACHED_METHOD(View__onTouchEvent) && on_touch != _CACHED_METHOD(TextView__onTouchEvent))
++		traits |= VIEW_TAKES_TOUCH;
++	if (_METHOD(class, "computeScroll", "()V") != _CACHED_METHOD(View__computeScroll))
++		traits |= VIEW_COMPUTES_SCROLL;
++	if (_METHOD(class, "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z") != _CACHED_METHOD(View__dispatchKeyEvent)
++	    || _METHOD(class, "onKeyDown", "(ILandroid/view/KeyEvent;)Z") != _CACHED_METHOD(View__onKeyDown))
++		traits |= VIEW_TAKES_KEYS;
++	if (_METHOD(class, "onGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(View__onGenericMotionEvent)
++	    || _METHOD(class, "dispatchGenericMotionEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(View__dispatchGenericMotionEvent))
++		traits |= VIEW_TAKES_GENERIC_MOTION;
++	jmethodID dispatch_hover = _METHOD(class, "dispatchHoverEvent", "(Landroid/view/MotionEvent;)Z");
++	jclass viewgroup_class = (*env)->FindClass(env, "android/view/ViewGroup");
++	if ((dispatch_hover != _CACHED_METHOD(View__dispatchHoverEvent) && dispatch_hover != _CACHED_METHOD(ViewGroup__dispatchHoverEvent))
++	    || _METHOD(class, "onHoverEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(View__onHoverEvent)
++	    || ((*env)->IsAssignableFrom(env, class, viewgroup_class)
++	        && _METHOD(class, "onInterceptHoverEvent", "(Landroid/view/MotionEvent;)Z") != _CACHED_METHOD(ViewGroup__onInterceptHoverEvent)))
++		traits |= VIEW_TAKES_HOVER;
++	(*env)->DeleteLocalRef(env, viewgroup_class);
++	(*env)->DeleteLocalRef(env, class);
++	return traits;
++}
++
++int view_traits(JNIEnv *env, jobject view)
++{
++	int traits = J__View__getClassTraits(env, view);
++	if (traits < 0) {
++		traits = find_view_traits(env, view);
++		J__View__setClassTraits(env, view, traits);
++	}
++	return traits;
++}
++
+ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject jobj)
+ {
+ 	JavaVM *jvm;
+ 	(*env)->GetJavaVM(env, &jvm);
+ 	wrapper->jvm = jvm;
+ 	wrapper->jobj = _WEAK_REF(jobj);
+-	jmethodID on_draw_method = _METHOD(_CLASS(jobj), "onDraw", "(Landroid/graphics/Canvas;)V");
+-	jmethodID dispatch_draw_method = _METHOD(_CLASS(jobj), "dispatchDraw", "(Landroid/graphics/Canvas;)V");
+-	jmethodID draw_method = _METHOD(_CLASS(jobj), "draw", "(Landroid/graphics/Canvas;)V");
+-	if (on_draw_method != _CACHED_METHOD(View__onDraw) || draw_method != _CACHED_METHOD(View__draw) || dispatch_draw_method != _CACHED_METHOD(View__dispatchDraw))
++	int traits = view_traits(env, jobj);
++	if (traits & VIEW_DRAWS)
+ 		wrapper_widget_draw_through_java(wrapper, env);
+ 
+-	jmethodID performClick_method = _METHOD(_CLASS(jobj), "performClick", "()Z");
+-	if (performClick_method != _CACHED_METHOD(View__performClick)) {
++	if (traits & VIEW_PERFORMS_CLICK) {
+ 		GtkEventController *controller = GTK_EVENT_CONTROLLER(gtk_gesture_click_new());
+ 
+ 		g_signal_connect(controller, "released", G_CALLBACK(on_click), wrapper);
+@@ -1418,23 +1465,14 @@ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject job
+ 		widget_set_needs_allocation(wrapper->child);
+ 	}
+ 
+-	jmethodID ontouchevent_method = _METHOD(_CLASS(jobj), "onTouchEvent", "(Landroid/view/MotionEvent;)Z");
+-	jmethodID dispatchtouchevent_method = _METHOD(_CLASS(jobj), "dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z");
+-	wrapper->custom_dispatch_touch = (dispatchtouchevent_method != _CACHED_METHOD(View__dispatchTouchEvent) && dispatchtouchevent_method != _CACHED_METHOD(ViewGroup__dispatchTouchEvent));
+-	/* TextView's onTouchEvent() only serves the texts it lays out itself; it asks for the controller then
+-	 * (TextView.showParagraphLayout()), the label of the other texts takes their touches */
+-	if ((ontouchevent_method != _CACHED_METHOD(View__onTouchEvent) && ontouchevent_method != _CACHED_METHOD(TextView__onTouchEvent)) || wrapper->custom_dispatch_touch) {
++	wrapper->custom_dispatch_touch = (traits & VIEW_DISPATCHES_TOUCH) != 0;
++	if (traits & (VIEW_TAKES_TOUCH | VIEW_DISPATCHES_TOUCH))
+ 		_setOnTouchListener(env, jobj, GTK_WIDGET(wrapper));
+-	}
+ 
+-	jmethodID computeScroll_method = _METHOD(_CLASS(jobj), "computeScroll", "()V");
+-	if (computeScroll_method != _CACHED_METHOD(View__computeScroll)) {
++	if (traits & VIEW_COMPUTES_SCROLL)
+ 		wrapper->have_custom_computeScroll = true;
+-	}
+ 
+-	jmethodID dispatch_key_event_method = _METHOD(_CLASS(jobj), "dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z");
+-	jmethodID on_key_down_method = _METHOD(_CLASS(jobj), "onKeyDown", "(ILandroid/view/KeyEvent;)Z");
+-	if (dispatch_key_event_method != _CACHED_METHOD(View__dispatchKeyEvent) || on_key_down_method != _CACHED_METHOD(View__onKeyDown)) {
++	if (traits & VIEW_TAKES_KEYS) {
+ 		wrapper_widget_add_key_controller(wrapper, FALSE);
+ 		gtk_widget_set_focusable(GTK_WIDGET(wrapper), TRUE);
+ 	}
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.h b/src/api-impl-jni/widgets/WrapperWidget.h
+index 1280ccf..fb2427f 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.h
++++ b/src/api-impl-jni/widgets/WrapperWidget.h
+@@ -86,6 +86,18 @@ extern GtkRoot *currently_unmapping_root;
+ 
+ GtkWidget *wrapper_widget_new(void);
+ void wrapper_widget_set_child(WrapperWidget *parent, GtkWidget *child);
++/* what the class of a view overrides */
++enum view_traits {
++	VIEW_DRAWS = 1 << 0,
++	VIEW_PERFORMS_CLICK = 1 << 1,
++	VIEW_DISPATCHES_TOUCH = 1 << 2,
++	VIEW_TAKES_TOUCH = 1 << 3,
++	VIEW_COMPUTES_SCROLL = 1 << 4,
++	VIEW_TAKES_KEYS = 1 << 5,
++	VIEW_TAKES_GENERIC_MOTION = 1 << 6,
++	VIEW_TAKES_HOVER = 1 << 7,
++};
++int view_traits(JNIEnv *env, jobject view);
+ void wrapper_widget_set_jobject(WrapperWidget *wrapper, JNIEnv *env, jobject jobj);
+ void wrapper_widget_draw_through_java(WrapperWidget *wrapper, JNIEnv *env);
+ void wrapper_widget_queue_draw(WrapperWidget *wrapper);
+diff --git a/src/api-impl-jni/widgets/android_widget_Spinner.c b/src/api-impl-jni/widgets/android_widget_Spinner.c
+index 197d54a..f13b775 100644
+--- a/src/api-impl-jni/widgets/android_widget_Spinner.c
++++ b/src/api-impl-jni/widgets/android_widget_Spinner.c
+@@ -165,12 +165,7 @@ static void clear_button_background(GtkWidget *dropdown)
+ {
+ 	GtkWidget *button = gtk_widget_get_first_child(dropdown);
+ 	gtk_drop_down_set_show_arrow(GTK_DROP_DOWN(dropdown), FALSE);
+-	if (g_object_get_data(G_OBJECT(button), "background_style_provider"))
+-		return;
+-	GtkCssProvider *css_provider = gtk_css_provider_new();
+-	gtk_css_provider_load_from_string(css_provider, "* { background-image: none; background-color: #00000000; padding: 0; min-width: 0; min-height: 0; border: none; }");
+-	gtk_style_context_add_provider(gtk_widget_get_style_context(button), GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-	g_object_set_data_full(G_OBJECT(button), "background_style_provider", css_provider, g_object_unref);
++	atl_widget_set_css(button, "atl-css-background", "background-image: none; background-color: #00000000; padding: 0; min-width: 0; min-height: 0; border: none;");
+ }
+ #pragma GCC diagnostic pop
+ 
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 0a2ab3d..b1f60a9 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -78,20 +78,9 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTextColor(JNIEnv
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(_GET_LONG_FIELD(this, "widget")));
+ 
+-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+-
+-	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "color_style_provider");
+-	if (old_provider)
+-		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+-
+-	GtkCssProvider *css_provider = gtk_css_provider_new();
+-
+-	char *css_string = g_markup_printf_escaped("* { color: #%06x%02x; }", color & 0xFFFFFF, (color >> 24) & 0xFF);
+-	gtk_css_provider_load_from_string(css_provider, css_string);
+-	g_free(css_string);
+-
+-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-	g_object_set_data(G_OBJECT(widget), "color_style_provider", css_provider);
++	char *css = g_strdup_printf("color: #%06x%02x;", color & 0xFFFFFF, (color >> 24) & 0xFF);
++	atl_widget_set_css(widget, "atl-css-color", css);
++	g_free(css);
+ }
+ 
+ /* family, weight and slant of the typeface as per-widget CSS, which also reaches the
+@@ -118,14 +107,10 @@ static void change_font_now(GtkLabel *label, const char *family, int weight, gbo
+ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *env, jobject this, jlong widget_ptr, jobject typeface, jboolean measured)
+ {
+ 	GtkWidget *widget = GTK_WIDGET(_PTR(widget_ptr));
+-	GtkStyleContext *style_context = gtk_widget_get_style_context(widget);
+-
+-	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(widget), "typeface_style_provider");
+-	if (old_provider)
+-		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+-	g_object_set_data(G_OBJECT(widget), "typeface_style_provider", NULL);
+-	if (!typeface)
++	if (!typeface) {
++		atl_widget_set_css(widget, "atl-css-typeface", NULL);
+ 		return;
++	}
+ 
+ 	jstring family = _GET_OBJ_FIELD(typeface, "family", "Ljava/lang/String;");
+ 	const char *family_str = family ? (*env)->GetStringUTFChars(env, family, NULL) : NULL;
+@@ -136,15 +121,11 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setTypeface(JNIEnv *
+ 	if (family_str)
+ 		(*env)->ReleaseStringUTFChars(env, family, family_str);
+ 
+-	char *css_string = g_strdup_printf("* { %s font-weight: %d; font-style: %s; }", family_css,
+-	                                   _GET_INT_FIELD(typeface, "weight"), _GET_BOOL_FIELD(typeface, "italic") ? "italic" : "normal");
+-	GtkCssProvider *css_provider = gtk_css_provider_new();
+-	gtk_css_provider_load_from_string(css_provider, css_string);
+-	g_free(css_string);
++	char *css = g_strdup_printf("%s font-weight: %d; font-style: %s;", family_css,
++	                            _GET_INT_FIELD(typeface, "weight"), _GET_BOOL_FIELD(typeface, "italic") ? "italic" : "normal");
++	atl_widget_set_css(widget, "atl-css-typeface", css);
++	g_free(css);
+ 	g_free(family_css);
+-
+-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-	g_object_set_data_full(G_OBJECT(widget), "typeface_style_provider", css_provider, g_object_unref);
+ }
+ #pragma GCC diagnostic pop
+ 
+@@ -245,19 +226,9 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setFontPadding(JNIEn
+ 	if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(label), "font_padding")) == padding)
+ 		return;
+ 	g_object_set_data(G_OBJECT(label), "font_padding", GINT_TO_POINTER(padding));
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+-	GtkStyleContext *style_context = gtk_widget_get_style_context(GTK_WIDGET(label));
+-	GtkCssProvider *old_provider = g_object_get_data(G_OBJECT(label), "font_padding_style_provider");
+-	if (old_provider)
+-		gtk_style_context_remove_provider(style_context, GTK_STYLE_PROVIDER(old_provider));
+-	GtkCssProvider *css_provider = gtk_css_provider_new();
+-	char *css_string = g_strdup_printf("* { margin-top: %dpx; margin-bottom: %dpx; }", top, bottom);
+-	gtk_css_provider_load_from_string(css_provider, css_string);
+-	g_free(css_string);
+-	gtk_style_context_add_provider(style_context, GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+-#pragma GCC diagnostic pop
+-	g_object_set_data_full(G_OBJECT(label), "font_padding_style_provider", css_provider, g_object_unref);
++	char *css = g_strdup_printf("margin-top: %dpx; margin-bottom: %dpx;", top, bottom);
++	atl_widget_set_css(GTK_WIDGET(label), "atl-css-font-padding", css);
++	g_free(css);
+ }
+ 
+ /* the letter spacing of the label in pixels (TextView.setLetterSpacing() in ems times the text size) */
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 700ee1a..03bb5de 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3524,6 +3524,20 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		return mScrollContainer && isAttachedToWindow();
+ 	}
+ 
++	/* which methods of View a class overrides, as the native side wants to know it (WrapperWidget.h) */
++	private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Integer> sClassTraits = new java.util.concurrent.ConcurrentHashMap<>();
++
++	@Export
++	private int getClassTraits() {
++		Integer traits = sClassTraits.get(getClass());
++		return traits != null ? traits : -1;
++	}
++
++	@Export
++	private void setClassTraits(int traits) {
++		sClassTraits.put(getClass(), traits);
++	}
++
+ 	public boolean removeCallbacks(Runnable action) {
+ 		getHandler().removeCallbacks(action);
+ 		Choreographer choreographer = Choreographer.getMainThreadInstance();

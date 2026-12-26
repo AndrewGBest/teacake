@@ -1,0 +1,550 @@
+From df8e1e724847a1ee27e1765ff440ca1e1ca50ca4 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 13:01:08 +0000
+Subject: [PATCH] One vsync for the app from the window's frame clock:
+ Choreographer and AChoreographer keep step with GTK and the monitor's refresh
+ rate, postOnAnimation uses the choreographer
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Dialog.c     |   2 +
+ .../content/android_content_Context.c         |   1 +
+ src/api-impl-jni/views/android_view_Display.c |  52 +++++++++
+ src/api-impl-jni/views/android_view_Display.h |   1 +
+ src/api-impl/android/view/Choreographer.java  |  45 +++++---
+ src/api-impl/android/view/Display.java        |  15 ++-
+ src/api-impl/android/view/Surface.java        |   2 +-
+ src/api-impl/android/view/View.java           |  18 ++-
+ src/libandroid/choreographer.c                | 109 +++++++++++++++---
+ src/libandroid/choreographer.h                |  21 ++++
+ 10 files changed, 227 insertions(+), 39 deletions(-)
+ create mode 100644 src/libandroid/choreographer.h
+
+diff --git a/src/api-impl-jni/app/android_app_Dialog.c b/src/api-impl-jni/app/android_app_Dialog.c
+index 8cd43c5..7b56c46 100644
+--- a/src/api-impl-jni/app/android_app_Dialog.c
++++ b/src/api-impl-jni/app/android_app_Dialog.c
+@@ -3,6 +3,7 @@
+ 
+ #include "../defines.h"
+ #include "../util.h"
++#include "../views/android_view_Display.h"
+ #include "../generated_headers/android_app_Dialog.h"
+ #include "../widgets/android_widget_PopupWindow.h"
+ #include "android_app_Activity.h"
+@@ -216,6 +217,7 @@ JNIEXPORT void JNICALL Java_android_app_Dialog_nativeShow(JNIEnv *env, jobject t
+ 	/* the dialog is in touch mode (no focus shown) if the app window is */
+ 	gtk_window_set_focus_visible(dialog, gtk_window_get_focus_visible(window));
+ 	gtk_window_present(dialog);
++	display_track_vsync(dialog);
+ 	add_touch_outside(dialog, this);
+ }
+ 
+diff --git a/src/api-impl-jni/content/android_content_Context.c b/src/api-impl-jni/content/android_content_Context.c
+index 2c28ed3..7fdb326 100644
+--- a/src/api-impl-jni/content/android_content_Context.c
++++ b/src/api-impl-jni/content/android_content_Context.c
+@@ -285,6 +285,7 @@ void update_config_for_window(GtkWindow *window)
+ 	monitor_changed_cb(surface, gdk_display_get_monitor_at_surface(gdk_display_get_default(), surface), NULL);
+ 	g_signal_connect(surface, "enter-monitor", G_CALLBACK(monitor_changed_cb), NULL);
+ 	display_track_rotation(window);
++	display_track_vsync(window);
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_content_Context_nativeOpenFile(JNIEnv *env, jclass class, jint fd)
+diff --git a/src/api-impl-jni/views/android_view_Display.c b/src/api-impl-jni/views/android_view_Display.c
+index b4b59e5..a90080b 100644
+--- a/src/api-impl-jni/views/android_view_Display.c
++++ b/src/api-impl-jni/views/android_view_Display.c
+@@ -6,6 +6,7 @@
+ 
+ #include "../defines.h"
+ #include "../util.h"
++#include "../../libandroid/choreographer.h"
+ 
+ #include "android_view_Display.h"
+ 
+@@ -167,6 +168,57 @@ static void enter_monitor_cb(GdkSurface *surface, GdkMonitor *monitor, gpointer
+ 	update_rotation();
+ }
+ 
++/* The app's vsync (libandroid/choreographer.c) follows the frame clock of the window that last drew. */
++static void before_paint_cb(GdkFrameClock *clock, gpointer user_data)
++{
++	atl_vsync_tick(gdk_frame_clock_get_frame_time(clock) * 1000);
++}
++
++JNIEXPORT jlong JNICALL Java_android_view_Choreographer_native_1nextVsync(JNIEnv *env, jclass class, jlong last, jlong due)
++{
++	return atl_vsync_next(last, due, ATL_VSYNC_PHASE_JAVA);
++}
++
++JNIEXPORT jlong JNICALL Java_android_view_Choreographer_native_1vsyncPeriod(JNIEnv *env, jclass class)
++{
++	return atl_vsync_period();
++}
++
++/* Display.getRefreshRate(). Android's displays go up to 165 Hz, and a faster monitor would only cost the computer
++ * more work, so of one with 240 the app gets every other picture. */
++static void update_refresh_rate(GdkSurface *surface)
++{
++	GdkMonitor *monitor = gdk_display_get_monitor_at_surface(gdk_surface_get_display(surface), surface);
++	int millihertz = monitor ? gdk_monitor_get_refresh_rate(monitor) : 0;
++	if (millihertz < 20000) // not known, as on a virtual screen
++		millihertz = 60000;
++	int divisor = (millihertz + 165999) / 166000;
++	atl_vsync_set_period(1000000000000LL * divisor / millihertz);
++	JNIEnv *env = get_jni_env();
++	J__Display__setRefreshRate(env, millihertz / 1000.f / divisor);
++	if ((*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionDescribe(env);
++		(*env)->ExceptionClear(env);
++	}
++}
++
++static void refresh_rate_monitor_cb(GdkSurface *surface, GdkMonitor *monitor, gpointer user_data)
++{
++	update_refresh_rate(surface);
++}
++
++/* the rhythm of the window's pictures */
++void display_track_vsync(GtkWindow *window)
++{
++	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
++	if (!surface || g_object_get_data(G_OBJECT(surface), "atl-vsync"))
++		return;
++	g_object_set_data(G_OBJECT(surface), "atl-vsync", surface);
++	g_signal_connect(gdk_surface_get_frame_clock(surface), "before-paint", G_CALLBACK(before_paint_cb), NULL);
++	g_signal_connect(surface, "enter-monitor", G_CALLBACK(refresh_rate_monitor_cb), NULL);
++	update_refresh_rate(surface);
++}
++
+ /* follow the rotation of the monitor of the app's window */
+ void display_track_rotation(GtkWindow *window)
+ {
+diff --git a/src/api-impl-jni/views/android_view_Display.h b/src/api-impl-jni/views/android_view_Display.h
+index 9517b6a..f57dfb4 100644
+--- a/src/api-impl-jni/views/android_view_Display.h
++++ b/src/api-impl-jni/views/android_view_Display.h
+@@ -4,5 +4,6 @@
+ #include <gtk/gtk.h>
+ 
+ void display_track_rotation(GtkWindow *window);
++void display_track_vsync(GtkWindow *window);
+ 
+ #endif
+diff --git a/src/api-impl/android/view/Choreographer.java b/src/api-impl/android/view/Choreographer.java
+index b409b77..cfa8ece 100644
+--- a/src/api-impl/android/view/Choreographer.java
++++ b/src/api-impl/android/view/Choreographer.java
+@@ -86,13 +86,16 @@ public final class Choreographer {
+ 			    if (looper == null) {
+ 				    throw new IllegalStateException("The current thread must have a looper!");
+ 			    }
+-			    return new Choreographer(looper);
++			    Choreographer choreographer = new Choreographer(looper);
++			    if (looper == Looper.getMainLooper())
++				    sMainInstance = choreographer;
++			    return choreographer;
+ 		    }
+ 	    };
+ 	// Enable/disable vsync for animations and drawing.
+-	private static final boolean USE_VSYNC = false;
++	private static final boolean USE_VSYNC = true;
+ 	// Enable/disable using the frame time instead of returning now.
+-	private static final boolean USE_FRAME_TIME = false;
++	private static final boolean USE_FRAME_TIME = true;
+ 	// Set a limit to warn about skipped frames.
+ 	// Skipped frames imply jank.
+ 	private static final int SKIPPED_FRAME_WARNING_LIMIT = 30;
+@@ -119,6 +122,7 @@ public final class Choreographer {
+ 	private boolean mFrameScheduled;
+ 	private boolean mCallbacksRunning;
+ 	private long mLastFrameTimeNanos;
++	private long mNextFrameTimeNanos;
+ 	private long mFrameIntervalNanos;
+ 	/**
+ 	 * Callback type: Input callback.  Runs first.
+@@ -141,15 +145,21 @@ public final class Choreographer {
+ 		mLooper = looper;
+ 		mHandler = new FrameHandler(looper);
+ 		mLastFrameTimeNanos = Long.MIN_VALUE;
+-		mFrameIntervalNanos = (long)(1000000000 / getRefreshRate());
++		mFrameIntervalNanos = native_vsyncPeriod();
+ 		mCallbackQueues = new CallbackQueue[CALLBACK_LAST + 1];
+ 		for (int i = 0; i <= CALLBACK_LAST; i++) {
+ 			mCallbackQueues[i] = new CallbackQueue();
+ 		}
+ 	}
+-	private static float getRefreshRate() {
+-		/*DisplayInfo di = DisplayManagerGlobal.getInstance().getDisplayInfo(Display.DEFAULT_DISPLAY);*/
+-		return 60 /*di.refreshRate*/; // FIXME
++	/* the rhythm of the window's frame clock, which AChoreographer runs on too (libandroid/choreographer.c): when the
++	 * next frame begins, not before due; last is the time of the last frame, 0 if there was none */
++	private static native long native_nextVsync(long last, long due);
++	private static native long native_vsyncPeriod();
++
++	private static volatile Choreographer sMainInstance;
++	/** @hide AOSP: the choreographer of the main thread, null until something there has asked for it */
++	public static Choreographer getMainThreadInstance() {
++		return sMainInstance;
+ 	}
+ 	/**
+ 	 * Gets the choreographer for the calling thread.  Must be called from
+@@ -422,8 +432,9 @@ public final class Choreographer {
+ 	private void scheduleFrameLocked(long now) {
+ 		if (!mFrameScheduled) {
+ 			mFrameScheduled = true;
+-			final long nextFrameTime = Math.max(
+-			    mLastFrameTimeNanos / NANOS_PER_MS + sFrameDelay, now);
++			mFrameIntervalNanos = native_vsyncPeriod();
++			mNextFrameTimeNanos = native_nextVsync(Math.max(mLastFrameTimeNanos, 0), System.nanoTime());
++			final long nextFrameTime = Math.max((mNextFrameTimeNanos + NANOS_PER_MS - 1) / NANOS_PER_MS, now);
+ 			if (DEBUG) {
+ 				Log.d(TAG, "Scheduling next frame in " + (nextFrameTime - now) + " ms.");
+ 			}
+@@ -466,9 +477,14 @@ public final class Choreographer {
+ 			mFrameScheduled = false;
+ 			mLastFrameTimeNanos = frameTimeNanos;
+ 		}
+-		doCallbacks(Choreographer.CALLBACK_INPUT, frameTimeNanos);
+-		doCallbacks(Choreographer.CALLBACK_ANIMATION, frameTimeNanos);
+-		doCallbacks(Choreographer.CALLBACK_TRAVERSAL, frameTimeNanos);
++		try {
++			android.view.animation.AnimationUtils.lockAnimationClock(frameTimeNanos / NANOS_PER_MS);
++			doCallbacks(Choreographer.CALLBACK_INPUT, frameTimeNanos);
++			doCallbacks(Choreographer.CALLBACK_ANIMATION, frameTimeNanos);
++			doCallbacks(Choreographer.CALLBACK_TRAVERSAL, frameTimeNanos);
++		} finally {
++			android.view.animation.AnimationUtils.unlockAnimationClock();
++		}
+ 		if (DEBUG) {
+ 			final long endNanos = System.nanoTime();
+ 			Log.d(TAG, "Frame " + frame + ": Finished, took " + (endNanos - startNanos) * 0.000001f + " ms, latency " + (startNanos - frameTimeNanos) * 0.000001f + " ms.");
+@@ -572,8 +588,7 @@ public final class Choreographer {
+ 		void onVsync(FrameData data);
+ 	}
+ 
+-	/* API 33: there is no display vsync here (see USE_VSYNC), so a frame has the one timeline this
+-	 * choreographer can tell: presented one frame interval after the frame time, which is also its deadline */
++	/* API 33: a frame has the one timeline this choreographer can tell: presented one frame interval after the frame time, which is also its deadline */
+ 	public static class FrameData {
+ 		private final long frameTimeNanos;
+ 		private final FrameTimeline[] frameTimelines;
+@@ -630,7 +645,7 @@ public final class Choreographer {
+ 		public void handleMessage(Message msg) {
+ 			switch (msg.what) {
+ 				case MSG_DO_FRAME:
+-					doFrame(System.nanoTime(), 0);
++					doFrame(mNextFrameTimeNanos, 0);
+ 					break;
+ 				case MSG_DO_SCHEDULE_VSYNC:
+ 					Log.d(TAG, "VSYNC not supported!");
+diff --git a/src/api-impl/android/view/Display.java b/src/api-impl/android/view/Display.java
+index 5437df0..898e01b 100644
+--- a/src/api-impl/android/view/Display.java
++++ b/src/api-impl/android/view/Display.java
+@@ -104,7 +104,18 @@ public final class Display {
+ 	}
+ 
+ 	public float getRefreshRate() {
+-		return 60; // FIXME
++		return sRefreshRate;
++	}
++
++	/* that of the monitor of the window (android_view_Display.c) */
++	static volatile float sRefreshRate = 60;
++
++	@Export
++	static void setRefreshRate(float refreshRate) {
++		if (refreshRate == sRefreshRate)
++			return;
++		sRefreshRate = refreshRate;
++		android.hardware.display.DisplayManager.notifyDisplayChanged(DEFAULT_DISPLAY);
+ 	}
+ 
+ 	/* AOSP Display.getDeviceProductInfo(): DisplayInfo.deviceProductInfo, set only for a display whose EDID the
+@@ -416,7 +427,7 @@ public final class Display {
+ 		/* AOSP Display.Mode.getRefreshRate(); the same rate Display.getRefreshRate() reports */
+ 		public float getRefreshRate() {
+ 			if (mFixed) return mPeakRefreshRate;
+-			return 60;
++			return sRefreshRate;
+ 		}
+ 
+ 		public int getPhysicalWidth() {
+diff --git a/src/api-impl/android/view/Surface.java b/src/api-impl/android/view/Surface.java
+index 6f6701f..0c18af5 100644
+--- a/src/api-impl/android/view/Surface.java
++++ b/src/api-impl/android/view/Surface.java
+@@ -204,7 +204,7 @@ public class Surface implements android.os.Parcelable {
+ 	void atl_awaitFrame() {
+ 		if (android.os.Looper.getMainLooper().isCurrentThread())
+ 			return;
+-		final long interval = 1000000000L / 60; // Display.getRefreshRate()
++		final long interval = (long)(1000000000L / Display.sRefreshRate);
+ 		long wait;
+ 		synchronized (this) {
+ 			final long now = System.nanoTime();
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index ebd9bda..700ee1a 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3526,6 +3526,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 
+ 	public boolean removeCallbacks(Runnable action) {
+ 		getHandler().removeCallbacks(action);
++		Choreographer choreographer = Choreographer.getMainThreadInstance();
++		if (choreographer != null && action != null)
++			choreographer.removeCallbacks(Choreographer.CALLBACK_ANIMATION, action, null);
+ 		return true;
+ 	}
+ 
+@@ -4567,17 +4570,20 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	}
+ 
+ 	public void postOnAnimation(Runnable action) {
+-		postDelayed(action, 1000 / 60);
++		postOnAnimationDelayed(action, 0);
+ 	}
+ 
+ 	public void postOnAnimationDelayed(Runnable action, long delayMillis) {
+-		if (delayMillis < 1000 / 60)
+-			delayMillis = 1000 / 60;
+-		postDelayed(action, delayMillis);
++		/* AOSP: the choreographer of the view's window. A plain delay would not keep step with the pictures */
++		Choreographer choreographer = Choreographer.getMainThreadInstance();
++		if (choreographer == null && Looper.myLooper() == Looper.getMainLooper())
++			choreographer = Choreographer.getInstance();
++		if (choreographer != null)
++			choreographer.postCallbackDelayed(Choreographer.CALLBACK_ANIMATION, action, null, delayMillis);
++		else
++			postDelayed(action, Math.max(delayMillis, 1000 / 60));
+ 	}
+ 
+-
+-
+ 	public void postInvalidateOnAnimation() {
+ 		postInvalidate();
+ 	}
+diff --git a/src/libandroid/choreographer.c b/src/libandroid/choreographer.c
+index 6b5e37f..81ef20a 100644
+--- a/src/libandroid/choreographer.c
++++ b/src/libandroid/choreographer.c
+@@ -3,11 +3,14 @@
+  * libs/gui/Choreographer.cpp): one choreographer per looper thread, frame callbacks run on that thread's
+  * looper at the next vsync after they are due.
+  *
+- * There is no display vsync here. The Java Choreographer of ATL runs its frames at getRefreshRate() = 60 Hz
+- * without vsync; this one takes the same rate as its vsync: a timerfd on CLOCK_MONOTONIC (the clock of
+- * System.nanoTime() and of AOSP's systemTime(SYSTEM_TIME_MONOTONIC)) that fires on the 60 Hz grid, and is
+- * only armed while callbacks are pending, like AOSP's scheduleVsync(). A frame has the one timeline this
+- * clock can tell (as in ATL's Java Choreographer.FrameData): presented one frame interval after the frame.
++ * The vsync is the rhythm of the window's frame clock, which GTK takes from the compositor or the monitor's refresh
++ * rate (atl_vsync_tick(), called for each of its frames); the Java Choreographer takes the same one. A frame of the
++ * app begins part of an interval after GTK's, so that it has the input of that one and shows in the next. With a
++ * timer of its own, two batches of input could fall between two of its frames: Flutter then drew every other
++ * picture for seconds, until the two had drifted apart. The timer here is a timerfd on CLOCK_MONOTONIC (the clock of
++ * System.nanoTime() and of AOSP's systemTime(SYSTEM_TIME_MONOTONIC)), only armed while callbacks are pending, like
++ * AOSP's scheduleVsync(). A frame has the one timeline this clock can tell (as in ATL's Java
++ * Choreographer.FrameData): presented one frame interval after the frame.
+  */
+ 
+ #include <inttypes.h>
+@@ -22,12 +25,12 @@
+ #include <time.h>
+ #include <unistd.h>
+ 
++#include "choreographer.h"
+ #include "looper.h"
+ 
+ #define ALOOPER_POLL_CALLBACK (-2)
+ 
+-#define REFRESH_RATE 60 // the rate of ATL's Java Choreographer (getRefreshRate())
+-#define VSYNC_PERIOD_NANOS (1000000000LL / REFRESH_RATE)
++#define DEFAULT_PERIOD_NANOS (1000000000LL / 60)
+ #define FRAME_TIMELINES_CAPACITY 7 // VsyncEventData::kFrameTimelinesCapacity
+ 
+ typedef int64_t AVsyncId;
+@@ -76,7 +79,9 @@ struct AChoreographer {
+ 	struct frame_callback *frame_callbacks; // sorted by due time
+ 	struct refresh_rate_callback *refresh_rate_callbacks;
+ 	int64_t armed_vsync; // the vsync timer_fd is set to, 0 when not armed
++	int64_t last_vsync;  // the time of the last frame, 0 before the first
+ 	bool in_callback;
++	AChoreographer *next; // of all_choreographers
+ };
+ 
+ static __thread AChoreographer *thread_choreographer;
+@@ -88,6 +93,68 @@ static int64_t now_nanos(void)
+ 	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+ }
+ 
++static pthread_mutex_t vsync_lock = PTHREAD_MUTEX_INITIALIZER;
++static int64_t vsync_period = DEFAULT_PERIOD_NANOS;
++static int64_t vsync_tick; // the time of the last frame of the window
++static AVsyncId last_vsync_id;
++static AChoreographer *all_choreographers; // they stay for good, as their threads' loopers do
++
++void atl_vsync_tick(int64_t frame_time)
++{
++	pthread_mutex_lock(&vsync_lock);
++	vsync_tick = frame_time;
++	pthread_mutex_unlock(&vsync_lock);
++}
++
++int64_t atl_vsync_period(void)
++{
++	pthread_mutex_lock(&vsync_lock);
++	int64_t period = vsync_period;
++	pthread_mutex_unlock(&vsync_lock);
++	return period;
++}
++
++void atl_vsync_set_period(int64_t period)
++{
++	pthread_mutex_lock(&vsync_lock);
++	bool changed = period != vsync_period;
++	vsync_period = period;
++	AChoreographer *choreographers = all_choreographers;
++	pthread_mutex_unlock(&vsync_lock);
++	if (!changed)
++		return;
++	for (AChoreographer *choreographer = choreographers; choreographer; choreographer = choreographer->next) {
++		pthread_mutex_lock(&choreographer->lock);
++		for (struct refresh_rate_callback *cb = choreographer->refresh_rate_callbacks; cb; cb = cb->next)
++			cb->first_callback_fired = false;
++		pthread_mutex_unlock(&choreographer->lock);
++		eventfd_write(choreographer->event_fd, 1);
++	}
++}
++
++int64_t atl_vsync_next(int64_t last, int64_t due, double phase)
++{
++	pthread_mutex_lock(&vsync_lock);
++	int64_t period = vsync_period;
++	int64_t begin = vsync_tick + (int64_t)(period * phase);
++	pthread_mutex_unlock(&vsync_lock);
++	/* nothing moves yet: GTK's clock stands still too and starts with what this frame draws, so waiting only delays it */
++	if (!last || due - last >= 2 * period)
++		return due;
++	/* the clock may have started anew since the last frame; one much too early would draw two for one picture */
++	int64_t earliest = last + period * 2 / 5;
++	if (earliest < due)
++		earliest = due;
++	int64_t n = (earliest - begin) / period;
++	int64_t vsync = begin + n * period;
++	/* the input that asks for the frame came a little late for this beat: the picture is still ready in time */
++	if (vsync > last && earliest >= vsync && earliest - vsync <= period * 2 / 5)
++		return earliest;
++	while (vsync < earliest)
++		vsync += period;
++	return vsync;
++}
++
+ // the lock must be held
+ static void schedule_vsync_locked(AChoreographer *choreographer)
+ {
+@@ -97,7 +164,7 @@ static void schedule_vsync_locked(AChoreographer *choreographer)
+ 	int64_t now = now_nanos();
+ 	if (due < now)
+ 		due = now;
+-	int64_t vsync = (due / VSYNC_PERIOD_NANOS + 1) * VSYNC_PERIOD_NANOS;
++	int64_t vsync = atl_vsync_next(choreographer->last_vsync, due, ATL_VSYNC_PHASE_NATIVE);
+ 	if (choreographer->armed_vsync && choreographer->armed_vsync <= vsync)
+ 		return;
+ 	struct itimerspec spec = {.it_value = {.tv_sec = vsync / 1000000000LL, .tv_nsec = vsync % 1000000000LL}};
+@@ -113,13 +180,21 @@ static int vsync_event(int fd, int events, void *data)
+ 		return 1; // the timer was set again since it fired
+ 
+ 	int64_t now = now_nanos();
+-	int64_t vsync = now / VSYNC_PERIOD_NANOS * VSYNC_PERIOD_NANOS;
+ 	struct frame_callback *callbacks = NULL;
+ 	struct frame_callback **tail = &callbacks;
+ 
++	pthread_mutex_lock(&vsync_lock);
++	int64_t period = vsync_period;
++	AVsyncId vsync_id = ++last_vsync_id;
++	pthread_mutex_unlock(&vsync_lock);
++
+ 	pthread_mutex_lock(&choreographer->lock);
++	int64_t vsync = choreographer->armed_vsync ? choreographer->armed_vsync : now;
++	if (now - vsync >= period) // frames that the thread was too busy for
++		vsync += (now - vsync) / period * period;
+ 	choreographer->armed_vsync = 0;
+-	while (choreographer->frame_callbacks && choreographer->frame_callbacks->due_time < now) {
++	choreographer->last_vsync = vsync;
++	while (choreographer->frame_callbacks && choreographer->frame_callbacks->due_time <= now) {
+ 		*tail = choreographer->frame_callbacks;
+ 		choreographer->frame_callbacks = choreographer->frame_callbacks->next;
+ 		tail = &(*tail)->next;
+@@ -132,9 +207,9 @@ static int vsync_event(int fd, int events, void *data)
+ 		.frame_timelines_length = 1,
+ 		.preferred_frame_timeline_index = 0,
+ 		.frame_timelines = {{
+-		    .vsync_id = vsync / VSYNC_PERIOD_NANOS,
+-		    .expected_presentation_time = vsync + VSYNC_PERIOD_NANOS,
+-		    .deadline = vsync + VSYNC_PERIOD_NANOS,
++		    .vsync_id = vsync_id,
++		    .expected_presentation_time = vsync + period,
++		    .deadline = vsync + period,
+ 		}},
+ 		.choreographer = choreographer,
+ 	};
+@@ -159,7 +234,7 @@ static int vsync_event(int fd, int events, void *data)
+ 	return 1;
+ }
+ 
+-// Choreographer::handleRefreshRateUpdates(): callbacks hear the period once when they register, and again when it changes (never here)
++// Choreographer::handleRefreshRateUpdates(): callbacks hear the period once when they register, and again when it changes
+ static int refresh_rate_event(int fd, int events, void *data)
+ {
+ 	AChoreographer *choreographer = data;
+@@ -182,7 +257,7 @@ static int refresh_rate_event(int fd, int events, void *data)
+ 		pthread_mutex_unlock(&choreographer->lock);
+ 		if (!callback)
+ 			break;
+-		callback(VSYNC_PERIOD_NANOS, callback_data);
++		callback(atl_vsync_period(), callback_data);
+ 	}
+ 	return 1;
+ }
+@@ -215,6 +290,10 @@ AChoreographer *AChoreographer_getInstance(void)
+ 	ALooper_addFd(looper, choreographer->timer_fd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, vsync_event, choreographer);
+ 	ALooper_addFd(looper, choreographer->event_fd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, refresh_rate_event, choreographer);
+ 	thread_choreographer = choreographer;
++	pthread_mutex_lock(&vsync_lock);
++	choreographer->next = all_choreographers;
++	all_choreographers = choreographer;
++	pthread_mutex_unlock(&vsync_lock);
+ 	return choreographer;
+ }
+ 
+diff --git a/src/libandroid/choreographer.h b/src/libandroid/choreographer.h
+new file mode 100644
+index 0000000..6c0d816
+--- /dev/null
++++ b/src/libandroid/choreographer.h
+@@ -0,0 +1,21 @@
++#ifndef CHOREOGRAPHER_H
++#define CHOREOGRAPHER_H
++
++#include <stdint.h>
++
++/* The vsync of the app: the rhythm of its window's frame clock (choreographer.c). Times are CLOCK_MONOTONIC in ns. */
++
++/* where in the interval between two frames of the window the app's frames begin. The Java one shares the main thread
++ * with GTK, which paints first; native threads draw meanwhile and wait until GTK has handed on the input, which on a
++ * slow computer comes after the painting. */
++#define ATL_VSYNC_PHASE_JAVA   0.25
++#define ATL_VSYNC_PHASE_NATIVE 0.5
++
++/* the window's frame clock begins a frame */
++void atl_vsync_tick(int64_t frame_time);
++int64_t atl_vsync_period(void);
++void atl_vsync_set_period(int64_t period);
++/* when the next frame of the app begins, not before due; last is the time of its last frame, 0 if there was none */
++int64_t atl_vsync_next(int64_t last, int64_t due, double phase);
++
++#endif

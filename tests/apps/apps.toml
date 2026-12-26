@@ -1149,3 +1149,9 @@ name = "Poleidoscope"
 package = "com.example.poleidoscope"
 kind = "drawing"
 steps = ["see Welcome to the Poleidoscope", "tap OK", "changes 30 50"]
+
+[[app]]
+name = "Re:instead"
+package = "ru.hugeping.reinstead"
+kind = "game"
+steps = ["see The Archive", "type 1", "key Return", "see Select language"]

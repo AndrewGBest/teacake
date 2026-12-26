@@ -1,0 +1,51 @@
+From 3feea38c05a13725c7d734e5de6490e7806256c6 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 12:33:45 +0000
+Subject: [PATCH] freopen gives the caller's own stream back (Re:instead)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ libc/libc-musl.c  | 6 ++++--
+ libc/libc-stdio.c | 4 ++--
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/libc/libc-musl.c b/libc/libc-musl.c
+index 8af5ec0..9a0ee38 100644
+--- a/libc/libc-musl.c
++++ b/libc/libc-musl.c
+@@ -265,7 +265,8 @@ FILE * bionic_fopen64(char *filename, const char *opentype)
+ 
+ FILE * bionic_freopen64(const char *filename, const char *opentype, FILE *stream)
+ {
+-	return freopen(filename, opentype, bionic_file_to_glibc_file(stream));
++	/* the same stream comes back, also for stdout and stderr, whose addresses only the app knows (Re:instead) */
++	return freopen(filename, opentype, bionic_file_to_glibc_file(stream)) ? stream : NULL;
+ }
+ 
+ int bionic_scandir64(const char *dir, struct dirent ***namelist, int (*selector)(const struct dirent *), int (*cmp) (const struct dirent **, const struct dirent **))
+@@ -613,7 +614,8 @@ void bionic_rewind(FILE *stream)
+ 
+ FILE * bionic_freopen(const char *filename, const char *opentype, FILE *stream)
+ {
+-	return freopen(filename, opentype, bionic_file_to_glibc_file(stream));
++	/* the same stream comes back, also for stdout and stderr, whose addresses only the app knows (Re:instead) */
++	return freopen(filename, opentype, bionic_file_to_glibc_file(stream)) ? stream : NULL;
+ }
+ 
+ int bionic___freadable(FILE *stream)
+diff --git a/libc/libc-stdio.c b/libc/libc-stdio.c
+index 8a7701d..882fcd3 100644
+--- a/libc/libc-stdio.c
++++ b/libc/libc-stdio.c
+@@ -80,8 +80,8 @@ int bionic_setvbuf(FILE *f, char *buf, int mode, size_t size) { return setvbuf(b
+ void bionic_setbuf(FILE *f, char *buf) { setbuf(bionic_file_to_glibc_file(f), buf); }
+ int bionic_fclose(FILE *f) { return fclose(bionic_file_to_glibc_file(f)); }
+ /* BOINC's client sends its stderr to a file this way */
+-FILE *bionic_freopen(const char *path, const char *mode, FILE *f) { return freopen(path, mode, bionic_file_to_glibc_file(f)); }
+-FILE *bionic_freopen64(const char *path, const char *mode, FILE *f) { return freopen(path, mode, bionic_file_to_glibc_file(f)); }
++FILE *bionic_freopen(const char *path, const char *mode, FILE *f) { return freopen(path, mode, bionic_file_to_glibc_file(f)) ? f : NULL; }
++FILE *bionic_freopen64(const char *path, const char *mode, FILE *f) { return freopen(path, mode, bionic_file_to_glibc_file(f)) ? f : NULL; }
+ size_t bionic_fread(void *ptr, size_t size, size_t nmemb, FILE *f) { return fread(ptr, size, nmemb, bionic_file_to_glibc_file(f)); }
+ char *bionic_fgets(char *s, int n, FILE *f) { return fgets(s, n, bionic_file_to_glibc_file(f)); }
+ wint_t bionic_fgetwc(FILE *f) { return fgetwc(bionic_file_to_glibc_file(f)); }

@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 182 of 182 on x86 and 179 of 179 on ARM.
+Working now: 186 of 186 on x86 and 183 of 183 on ARM.
 
 ## Tools
 
@@ -34,7 +34,7 @@ Working now: 182 of 182 on x86 and 179 of 179 on ARM.
 | DataStats | 4.1.0 | works | works |
 | Electrum | 4.9.0 | works | works |
 | Emacs | 31.1 | works | works |
-| engender |  | not tested | not tested |
+| engender | 1.5.1 | works | works |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
@@ -90,7 +90,7 @@ Working now: 182 of 182 on x86 and 179 of 179 on ARM.
 | Syncthing-Lite | 2.0.0.1 | works | works |
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
-| TSViewer |  | not tested | not tested |
+| TSViewer | 2.1.0-foss | works | works |
 | Tuta | 373.261126.0 | works | works |
 | usageDirect Plus | 0.9.3 | works | works |
 | Valet | 5.3.0 | works | works |
@@ -162,7 +162,7 @@ Working now: 182 of 182 on x86 and 179 of 179 on ARM.
 | HabsGleich | 1.8.2 | works | works |
 | Krita | 5.1.5 | works | works |
 | Pocket Paint | 2.14.0 | works | works |
-| Poleidoscope |  | not tested | not tested |
+| Poleidoscope | 0.1.0 | works | works |
 | Saber | 1.37.1 | works | works |
 | Tux Paint | 0.9.35 | works | works |
 
@@ -172,7 +172,7 @@ Working now: 182 of 182 on x86 and 179 of 179 on ARM.
 |---|---|---|---|
 | Organic Maps | 2026.12.02-5-FDroid | works | works |
 | OsmAnd | 5.5.4 | works | works |
-| Starling |  | not tested | not tested |
+| Starling | 0.32.0 | works | works |
 | Vespucci | 22.2.1.0 | works | works |
 | XCSoar | 7.47.1 | works | works |
 
@@ -234,6 +234,7 @@ Working now: 182 of 182 on x86 and 179 of 179 on ARM.
 | PPSSPP | v2.0 | works | works |
 | Puzzles | 2025-09-12-1919-23762278-fdroid | works | works |
 | PySolFC | 3.7.0 | works | works |
+| Re:instead |  | not tested | not tested |
 | RetroArch | 1.22.2 | works | works |
 | Shattered Pixel Dungeon | 4.0.4 | works | works |
 | Space Trader Classic | 0.9.5 | works | works |
