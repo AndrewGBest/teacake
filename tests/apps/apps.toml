@@ -1107,3 +1107,9 @@ name = "DartsTrainer"
 package = "eu.dartstrainer.app.twa"
 kind = "game"
 steps = ["see Double out|Add player"]
+
+[[app]]
+name = "Minos"
+package = "de.tcrass.minos"
+kind = "game"
+steps = ["wait 2", "changes drag 91 19 70 45"]

@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 177 of 177 on x86 and 174 of 174 on ARM.
+Working now: 178 of 179 on x86 and 175 of 176 on ARM.
 
 ## Tools
 
@@ -59,7 +59,7 @@ Working now: 177 of 177 on x86 and 174 of 174 on ARM.
 | Little File Explorer | 4.18 | works | works |
 | LocalSend | 1.19.1 | works | works |
 | LocalSend (in parts, for ARM only) | 1.19.1 | works | not tested |
-| LoloTrans |  | not tested | not tested |
+| LoloTrans | 2.5 | works | works |
 | Loop Habits | 2.3.2 | works | works |
 | LukeLauncher | 2.0.4 | works | works |
 | MA Passwords | v2.7.0 | works | works |
@@ -201,7 +201,7 @@ Working now: 177 of 177 on x86 and 174 of 174 on ARM.
 | Chess | v2.7.0 | works | works |
 | Collective Club Maze | first | works | works |
 | Cube Run | 2.9-beta1 | works | works |
-| DartsTrainer |  | not tested | not tested |
+| DartsTrainer | 1.0.0 | **fails**: “Double out/Add player” did not appear | **fails**: “Double out/Add player” did not appear |
 | Destination Sol | 2.1.0 | works | works |
 | Dolphin | 2603a | works | works |
 | DroidFish | 1.90 | works | works |
@@ -217,6 +217,7 @@ Working now: 177 of 177 on x86 and 174 of 174 on ARM.
 | Lichess | 0.32.4 | works | works |
 | Luanti | 5.18.1 | works | works |
 | Mindustry | 8-fdroid-160.8 | works | works |
+| Minos |  | not tested | not tested |
 | mobapp-game | v0.9.8 | works | works |
 | Moonlight | 12.2 | works | works |
 | Open Golf | 1.0 | works | works |

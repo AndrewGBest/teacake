@@ -1,0 +1,133 @@
+From e5f75f5608d5e574051a6b7d4d6626cf4c492f1b Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 09:50:26 +0000
+Subject: [PATCH] The first finger or the mouse is pointer 0; touches on X11 do
+ not end after the fiftieth; canceled touches
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/views/android_view_View.c | 55 ++++++++++++++++------
+ 1 file changed, 40 insertions(+), 15 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index bc672c1..988196b 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -44,7 +44,8 @@ enum {
+ #define MAX_POINTERS         50
+ 
+ struct pointer {
+-	int id;
++	int id; /* 0: free; else Android's pointer id + 1 */
++	GdkEventSequence *sequence; /* the finger, NULL for the mouse */
+ 	int index;
+ 	float coord_x;
+ 	float coord_y;
+@@ -254,8 +255,7 @@ static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct poi
+ 	jfloatArray coords = (*env)->NewFloatArray(env, num_pointers * 4);
+ 	for (int i = 0; i < num_pointers; i++) {
+ 		struct pointer *pointer = (struct pointer *)g_ptr_array_index(pointer_indices, i);
+-		/* the mouse's slot 1 (on_pointer_event()) is the first finger, id 0, when it acts as a touch */
+-		jint id = source == SOURCE_TOUCHSCREEN && pointer->id == 1 && mouse_as_touch() ? 0 : pointer->id;
++		jint id = pointer->id - 1;
+ 		(*env)->SetIntArrayRegion(env, ids, i, 1, &id);
+ 		/* put in all four float values starting at coord_x */
+ 		(*env)->SetFloatArrayRegion(env, coords, 4 * i, 4, &pointer->coord_x);
+@@ -288,7 +288,7 @@ static void call_hover_callback(jobject this, int action, float x, float y, floa
+ 	/* the pointer id of the mouse's presses (see on_pointer_event()): hover and press are one pointer, as on
+ 	 * Android, so that the hovering pointer turns into the pressed one instead of staying behind */
+ 	jintArray ids = (*env)->NewIntArray(env, 1);
+-	(*env)->SetIntArrayRegion(env, ids, 0, 1, &(jint){1});
++	(*env)->SetIntArrayRegion(env, ids, 0, 1, &(jint){0});
+ 	jfloatArray coords = (*env)->NewFloatArray(env, 4);
+ 	(*env)->SetFloatArrayRegion(env, coords, 0, 4, (jfloat[]){x, y, raw_x, raw_y});
+ 	jobject motion_event = J_new__MotionEvent(env, SOURCE_MOUSE, action, (jlong)timestamp, ids, coords);
+@@ -380,6 +380,31 @@ static gboolean call_button_callback(WrapperWidget *wrapper, int action, int32_t
+ 	return ret;
+ }
+ 
++/* The slot of the finger or mouse of the event: the one it has, or the first free one, so that a first finger has
++ * Android's pointer id 0, which simple games take for granted (Minos). X11 numbers the touches on and on. */
++static int pointer_slot(GdkEvent *event)
++{
++	GdkEventSequence *sequence = gdk_event_get_event_sequence(event);
++	switch (gdk_event_get_event_type(event)) {
++		case GDK_TOUCH_BEGIN:
++		case GDK_TOUCH_UPDATE:
++		case GDK_TOUCH_END:
++		case GDK_TOUCH_CANCEL:
++			break;
++		default:
++			if (sequence) // a pointer of another kind: drag and drop events
++				return 0;
++	}
++	int free_slot = 0;
++	for (int i = 1; i < MAX_POINTERS; i++) {
++		if (pointers[i].id && pointers[i].sequence == sequence)
++			return i;
++		if (!pointers[i].id && !free_slot)
++			free_slot = i;
++	}
++	return free_slot;
++}
++
+ // TODO: find a way to reconcile this with libandroid/input.c?
+ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, GdkEvent *event, gpointer user_data)
+ {
+@@ -391,14 +416,10 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 	if (event == dispatched_early && WRAPPER_WIDGET(gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(event_controller)))->touch_root)
+ 		return gtk_event_controller_get_propagation_phase(GTK_EVENT_CONTROLLER(event_controller)) == GTK_PHASE_CAPTURE ? dispatched_early_ret : false;
+ 
+-	uintptr_t id = (uintptr_t)gdk_event_get_event_sequence(event);
+-	if (id > MAX_POINTERS - 1) // sequence id is a real pointer for drag and drop events
++	int id = pointer_slot(event);
++	if (!id)
+ 		return false;
+ 
+-	/* FIXME: this will clash with touchscreen */
+-	if (id == 0)
+-		id = 1;
+-
+ 	int pointer_index;
+ 
+ 	if (pointers[id].id) {
+@@ -466,15 +487,15 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 		case GDK_TOUCH_UPDATE:
+ 			action = ACTION_MOVE;
+ 			break;
++		case GDK_TOUCH_CANCEL: // the desktop took the gesture for its own
++			if (!pointers[id].id)
++				return false;
++			action = ACTION_CANCEL;
++			break;
+ 		default: // not a touch or mouse event, nothing to do here
+ 			return false;
+ 	}
+ 
+-	if (id >= MAX_POINTERS) {
+-		fprintf(stderr, "exiting - event sequence %w64d larger than %d, did Gtk implementation change?", id, MAX_POINTERS);
+-		exit(1);
+-	}
+-
+ 	double raw_x;
+ 	double raw_y;
+ 	gdk_event_get_position(event, &raw_x, &raw_y);
+@@ -487,6 +508,7 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 		/* we appended a single element, so it must be at pointer_index */
+ 		pointers[id].index = pointer_index;
+ 		pointers[id].id = id;
++		pointers[id].sequence = gdk_event_get_event_sequence(event);
+ 	}
+ 
+ 	pointers[id].coord_x = x;
+@@ -506,6 +528,9 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 		call_button_callback(wrapper, ACTION_BUTTON_PRESS, action_button, button_state, &pointers[id], timestamp);
+ 	if (event_type == GDK_BUTTON_RELEASE || event_type == GDK_TOUCH_END) {
+ 		remove_pointer_fast(pointer_indices, &pointers[id]);
++	} else if (event_type == GDK_TOUCH_CANCEL) { // ends the whole gesture
++		while (pointer_indices->len)
++			remove_pointer_fast(pointer_indices, g_ptr_array_index(pointer_indices, pointer_indices->len - 1));
+ 	}
+ 	if (pointer_indices->len == 0 && wrapper->hover_exit_pending) {
+ 		wrapper->hover_exit_pending = FALSE;
