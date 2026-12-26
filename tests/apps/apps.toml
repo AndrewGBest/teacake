@@ -941,3 +941,15 @@ name = "DataBackup"
 package = "com.xayah.databackup.foss"
 kind = "tool"
 steps = ["see Welcome to DataBackup"]
+
+[[app]]
+name = "OpenCalc"
+package = "com.darkempire78.opencalculator"
+kind = "tool"
+steps = ["see AC", "tap 13 74", "tap 37.5 74", "see 45"]
+
+[[app]]
+name = "OpenVPN for Android"
+package = "de.blinkt.openvpn"
+kind = "tool"
+steps = ["see No VPN profiles", "tap 47 16.4", "see Quick Start"]

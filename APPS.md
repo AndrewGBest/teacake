@@ -8,12 +8,13 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 144 of 144 on x86 and 141 of 141 on ARM.
+Working now: 152 of 152 on x86 and 149 of 149 on ARM.
 
 ## Tools
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
+| Acode | 1.13.11 | works | works |
 | Aegis | 3.4.3 | works | works |
 | Amaze | 3.11.5 | works | works |
 | AndroidMic | 2.2.12 | works | works |
@@ -26,6 +27,9 @@ Working now: 144 of 144 on x86 and 141 of 141 on ARM.
 | CajuScan | 1.0.11 | works | works |
 | Chord Reader 2 | 2.4.2 | works | works |
 | ConnectBot | 1.12.1-oss | works | works |
+| Daily Dozen | 30 | works | works |
+| DataBackup | 2.0.12 | works | works |
+| DataStats | 4.1.0 | works | works |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
@@ -41,10 +45,12 @@ Working now: 144 of 144 on x86 and 141 of 141 on ARM.
 | Identiconizer | 1.4 | works | works |
 | Invoice Ninja | 5.1.47 | works | works |
 | IR Blaster Remote | 3.3.2 | works | works |
+| Jamfish | 1.4.2 | works | works |
 | Joplin | 3.7.14 | works | works |
 | KDE Connect | 1.37.6 | works | works |
 | KeePassDX | 4.6.2 | works | works |
 | KISS Launcher | 3.30.3 | works | works |
+| LimeLog | 1.24.0 | works | works |
 | LocalSend | 1.19.1 | works | works |
 | LocalSend (in parts, for ARM only) | 1.19.1 | works | not tested |
 | Loop Habits | 2.3.2 | works | works |
@@ -59,7 +65,10 @@ Working now: 144 of 144 on x86 and 141 of 141 on ARM.
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Obtainium | 1.7.4 | works | works |
+| OpenCalc |  | not tested | not tested |
 | Openreads | 2.13.0 | works | works |
+| OpenVPN for Android |  | not tested | not tested |
+| PassVault | 2.2.5 | works | works |
 | Passwords to remember | 1.0.7 | works | works |
 | Persian Calendar | 10.2.0 | works | works |
 | Phocid | 20261214 | works | works |
@@ -69,6 +78,7 @@ Working now: 144 of 144 on x86 and 141 of 141 on ARM.
 | Tasks | 15.14.2 | works | works |
 | Termux | 0.119.0-beta.3 | works | works |
 | usageDirect Plus | 0.9.3 | works | works |
+| Valet | 5.3.0 | works | works |
 | Voice Recorder | 1.7.5 | works | works |
 
 ## Communication

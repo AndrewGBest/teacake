@@ -1,0 +1,157 @@
+From d7e236a1030bf1c354038b9af28bc7f1be83afbe Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 02:41:06 +0000
+Subject: [PATCH] TextUtils.concat keeps spans, the popup of a Spinner has the
+ app's color
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_widget_Spinner.c          | 45 ++++++++++++++++++-
+ src/api-impl/android/text/TextUtils.java      | 20 +++++++--
+ src/api-impl/android/widget/Spinner.java      | 22 +++++++++
+ 3 files changed, 83 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_widget_Spinner.c b/src/api-impl-jni/widgets/android_widget_Spinner.c
+index 42e59d9..197d54a 100644
+--- a/src/api-impl-jni/widgets/android_widget_Spinner.c
++++ b/src/api-impl-jni/widgets/android_widget_Spinner.c
+@@ -58,7 +58,7 @@ static void bind_listitem_cb(GtkListItemFactory *factory, GtkListItem *list_item
+ 	jobject view = _REF(J__SpinnerAdapter__getDropDownView(env, model->adapter, index, wrapper ? wrapper->jobj : NULL, model->jobject));
+ 	GtkWidget *child = gtk_widget_get_parent(GTK_WIDGET(_PTR(_GET_LONG_FIELD(view, "widget"))));
+ 	jobject background_drawable = _GET_OBJ_FIELD(this, "popupBackground", "Landroid/graphics/drawable/Drawable;");
+-	GdkPaintable *background_paintable = background_drawable ? GDK_PAINTABLE(_PTR(_GET_LONG_FIELD(background_drawable, "paintable"))) : NULL;
++	GdkPaintable *background_paintable = background_drawable && !_GET_BOOL_FIELD(this, "popupColored") ? GDK_PAINTABLE(_PTR(_GET_LONG_FIELD(background_drawable, "paintable"))) : NULL;
+ 	wrapper_widget_set_background(WRAPPER_WIDGET(child), background_paintable);
+ 	gtk_list_item_set_child(list_item, child);
+ 	(*env)->DeleteLocalRef(env, this);
+@@ -185,3 +185,46 @@ JNIEXPORT void JNICALL Java_android_widget_Spinner_native_1setBackgroundColor(JN
+ 	Java_android_view_View_native_1setBackgroundColor(env, this, widget_ptr, color);
+ 	clear_button_background(GTK_WIDGET(_PTR(widget_ptr)));
+ }
++
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
++static void set_widget_css(GtkWidget *widget, const char *css)
++{
++	GtkStyleContext *context = gtk_widget_get_style_context(widget);
++	GtkStyleProvider *old_provider = g_object_get_data(G_OBJECT(widget), "popup_style_provider");
++	if (old_provider)
++		gtk_style_context_remove_provider(context, old_provider);
++	GtkCssProvider *provider = NULL;
++	if (css) {
++		provider = gtk_css_provider_new();
++		gtk_css_provider_load_from_string(provider, css);
++		gtk_style_context_add_provider(context, GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++	}
++	g_object_set_data_full(G_OBJECT(widget), "popup_style_provider", provider, g_object_unref);
++}
++#pragma GCC diagnostic pop
++
++JNIEXPORT void JNICALL Java_android_widget_Spinner_native_1setPopupColor(JNIEnv *env, jobject this, jlong widget_ptr, jint color, jboolean dark)
++{
++	GtkWidget *list_view = find_list_view(GTK_WIDGET(_PTR(widget_ptr)));
++	GtkWidget *popover = list_view ? gtk_widget_get_ancestor(list_view, GTK_TYPE_POPOVER) : NULL;
++	if (!popover)
++		return;
++	g_autofree char *contents_css = color ? g_strdup_printf("* { background: #%06x; }", color & 0xFFFFFF) : NULL;
++	/* the color of the rows' text is the app's; GTK marks the chosen row and the one under the pointer with this one */
++	g_autofree char *list_css = color ? g_strdup_printf("* { background: none; color: %s; }", dark ? "white" : "black") : NULL;
++	/* the chosen row's color is the desktop theme's, a light one below the app's light text */
++	static GtkCssProvider *rows = NULL;
++	if (!rows) {
++		rows = gtk_css_provider_new();
++		gtk_css_provider_load_from_string(rows, ".atl-popup-colored row:selected { background: alpha(currentColor, 0.12); color: inherit; }"
++		                                        ".atl-popup-colored row:hover { background: alpha(currentColor, 0.08); color: inherit; }");
++		gtk_style_context_add_provider_for_display(gtk_widget_get_display(popover), GTK_STYLE_PROVIDER(rows), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++	}
++	if (color)
++		gtk_widget_add_css_class(popover, "atl-popup-colored");
++	else
++		gtk_widget_remove_css_class(popover, "atl-popup-colored");
++	set_widget_css(gtk_widget_get_first_child(popover), contents_css);
++	set_widget_css(list_view, list_css);
++}
+diff --git a/src/api-impl/android/text/TextUtils.java b/src/api-impl/android/text/TextUtils.java
+index 4c84069..03eb22c 100644
+--- a/src/api-impl/android/text/TextUtils.java
++++ b/src/api-impl/android/text/TextUtils.java
+@@ -669,14 +669,28 @@ public class TextUtils {
+ 		return s;
+ 	}
+ 
++	/* AOSP: spans stay, and the result is a Spanned as soon as one part is (OpenVPN casts it) */
+ 	public static CharSequence concat(CharSequence... array) {
++		if (array.length == 0)
++			return "";
++		if (array.length == 1)
++			return array[0];
++		boolean spanned = false;
++		for (CharSequence cs : array)
++			spanned |= cs instanceof Spanned;
++		if (spanned) {
++			SpannableStringBuilder ssb = new SpannableStringBuilder();
++			for (CharSequence cs : array)
++				ssb.append(cs == null ? "null" : cs);
++			return new SpannedString(ssb);
++		}
+ 		StringBuilder sb = new StringBuilder();
+-		for (CharSequence cs : array) {
++		for (CharSequence cs : array)
+ 			sb.append(cs);
+-		}
+-		return sb;
++		return sb.toString();
+ 	}
+ 
++
+ 	public static String substring(CharSequence s, int start, int end) {
+ 		return s.subSequence(start, end).toString();
+ 	}
+diff --git a/src/api-impl/android/widget/Spinner.java b/src/api-impl/android/widget/Spinner.java
+index 678acf4..37b75e7 100644
+--- a/src/api-impl/android/widget/Spinner.java
++++ b/src/api-impl/android/widget/Spinner.java
+@@ -75,6 +75,7 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 		/* the android:popupTheme attribute is not in ATL's android.R.styleable.Spinner, only the argument counts */
+ 		mPopupContext = popupTheme != null ? new android.view.ContextThemeWrapper(context, popupTheme) : context;
+ 		popupBackground = a.getDrawable(R.styleable.Spinner_popupBackground);
++		updatePopupColor(); // before a row is made
+ 		mDropDownWidth = a.getLayoutDimension(R.styleable.Spinner_dropDownWidth, ViewGroup.LayoutParams.WRAP_CONTENT);
+ 		a.recycle();
+ 	}
+@@ -93,6 +94,26 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 	}
+ 
+ 	private native void native_setSelection(long widget, int position);
++	private native void native_setPopupColor(long widget, int color, boolean dark);
++
++	/* The background belongs to the popup, which is GTK's: it gets the color in the middle of the drawable, where that
++	 * is opaque. Else each row draws the drawable (bind_listitem_cb()). */
++	private boolean popupColored;
++
++	private void updatePopupColor() {
++		int color = 0;
++		if (popupBackground != null) {
++			android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888);
++			android.graphics.Rect bounds = popupBackground.copyBounds();
++			popupBackground.setBounds(0, 0, 64, 64);
++			popupBackground.draw(new android.graphics.Canvas(bitmap));
++			popupBackground.setBounds(bounds);
++			color = bitmap.getPixel(32, 32);
++		}
++		popupColored = android.graphics.Color.alpha(color) == 255;
++		int popupColor = popupColored ? color : 0;
++		gtk(() -> native_setPopupColor(widget, popupColor, android.graphics.Color.luminance(popupColor) < 0.5f));
++	}
+ 
+ 	@Override
+ 	public void setAdapter(SpinnerAdapter adapter) {
+@@ -255,6 +276,7 @@ public class Spinner extends AbsSpinner implements android.content.DialogInterfa
+ 
+ 	public void setPopupBackgroundDrawable(Drawable background) {
+ 		popupBackground = background;
++		updatePopupColor();
+ 	}
+ 
+ 	public void setPopupBackgroundResource(int resId) {

@@ -1,0 +1,92 @@
+From fa04bbdb531262c52ebf3c60f545386863b0bc13 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 02:54:31 +0000
+Subject: [PATCH] Long words break like on Android, an EditText's selection for
+ other threads
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../widgets/android_widget_TextView.c         |  3 +++
+ src/api-impl/android/widget/EditText.java     | 19 +++++++++++++------
+ 2 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_widget_TextView.c b/src/api-impl-jni/widgets/android_widget_TextView.c
+index 2811ce8..0a2ab3d 100644
+--- a/src/api-impl-jni/widgets/android_widget_TextView.c
++++ b/src/api-impl-jni/widgets/android_widget_TextView.c
+@@ -45,6 +45,7 @@ JNIEXPORT jlong JNICALL Java_android_widget_TextView_native_1constructor(JNIEnv
+ 	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+ 	GtkWidget *label = gtk_label_new(text);
+ 	gtk_label_set_wrap(GTK_LABEL(label), TRUE);
++	gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR); // Android breaks a word that is wider than the view
+ 	gtk_label_set_xalign(GTK_LABEL(label), 0.f);
+ 	gtk_label_set_yalign(GTK_LABEL(label), 0.f);
+ 	gtk_widget_set_hexpand(label, TRUE);
+@@ -55,6 +56,7 @@ JNIEXPORT jlong JNICALL Java_android_widget_TextView_native_1constructor(JNIEnv
+ 
+ 	PangoAttrList *pango_attrs = pango_attr_list_new();
+ 	pango_attr_list_insert(pango_attrs, pango_attr_font_features_new("tnum"));
++	pango_attr_list_insert(pango_attrs, pango_attr_insert_hyphens_new(FALSE));
+ 	gtk_label_set_attributes(GTK_LABEL(label), pango_attrs);
+ 	pango_attr_list_unref(pango_attrs);
+ 
+@@ -309,6 +311,7 @@ JNIEXPORT void JNICALL Java_android_widget_TextView_native_1setMarkup(JNIEnv *en
+ 	(*env)->ReleaseStringUTFChars(env, markup_jstr, markup);
+ 
+ 	PangoAttrList *pango_attrs = pango_attr_list_new();
++	pango_attr_list_insert(pango_attrs, pango_attr_insert_hyphens_new(FALSE));
+ 	pango_attr_list_insert(pango_attrs, pango_attr_font_features_new("tnum"));
+ 	/* the list replaces the one of the label, which carries the size of the text (native_setTextSize);
+ 	 * the size spans of the markup are percentages of it. Without it every styled text had the default size. */
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 327419d..73edb4a 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -713,24 +713,28 @@ public class EditText extends TextView {
+ 	private native int[] native_getSelectionBounds(long widget);
+ 	private native void native_setSelectionBounds(long widget, int start, int end);
+ 
++	/* the selection for threads that must not ask GTK (OpenCalc inserts the digits from one); sendSelectionChanged()
++	 * keeps it up to date. No initializers: TextView's constructor may set the selection. */
++	private volatile int mLastSelectionStart, mLastSelectionEnd;
++
+ 	private int toUtf16(String s, int codePoints) {
+ 		return s.offsetByCodePoints(0, Math.max(0, Math.min(codePoints, s.codePointCount(0, s.length()))));
+ 	}
+ 
+ 	@Override
+ 	public int getSelectionStart() {
+-		if (!gtkReady()) // AOSP TextView.getSelectionStart() on the Editable
+-			return Selection.getSelectionStart(getText());
++		if (!gtkReady())
++			return Math.min(mLastSelectionStart, nativeText().length());
+ 		String s = native_getText(widget);
+-		return toUtf16(s, native_getSelectionBounds(widget)[0]);
++		return mLastSelectionStart = toUtf16(s, native_getSelectionBounds(widget)[0]);
+ 	}
+ 
+ 	@Override
+ 	public int getSelectionEnd() {
+ 		if (!gtkReady())
+-			return Selection.getSelectionEnd(getText());
++			return Math.min(mLastSelectionEnd, nativeText().length());
+ 		String s = native_getText(widget);
+-		return toUtf16(s, native_getSelectionBounds(widget)[1]);
++		return mLastSelectionEnd = toUtf16(s, native_getSelectionBounds(widget)[1]);
+ 	}
+ 
+ 	/* AOSP EditText.setSelection(): Selection.setSelection() on the text, which throws if the range is not in it */
+@@ -742,8 +746,11 @@ public class EditText extends TextView {
+ 			throw new IndexOutOfBoundsException("setSpan (" + start + " ... " + stop + ") ends beyond length " + length);
+ 		}
+ 		int gtkStart = s.codePointCount(0, start), gtkStop = s.codePointCount(0, stop);
+-		if (!gtkReady()) // for getSelectionStart()/End() there, as AOSP: the selection of the Editable
++		if (!gtkReady()) { // as AOSP: the selection of the Editable
+ 			Selection.setSelection(getText(), start, stop);
++			mLastSelectionStart = start;
++			mLastSelectionEnd = stop;
++		}
+ 		gtk(() -> native_setSelectionBounds(widget, gtkStart, gtkStop));
+ 	}
+ 
