@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 189 of 189 on x86 and 186 of 186 on ARM.
+Working now: 191 of 191 on x86 and 187 of 188 on ARM.
 
 ## Tools
 
@@ -45,7 +45,7 @@ Working now: 189 of 189 on x86 and 186 of 186 on ARM.
 | Fossify Notes | 1.7.0 | works | works |
 | GeoNotes | 1.8.0 | works | works |
 | GitNex | 15.1.0 | works | works |
-| Grace Launcher |  | not tested | not tested |
+| Grace Launcher | 1.3.2 | works | works |
 | Guitar Fretboard Trainer | 1.1 | works | works |
 | GymMane | 2.9.0 | works | works |
 | Home Assistant (with Google services) | 2026.12.3-full | works | works |
@@ -87,7 +87,7 @@ Working now: 189 of 189 on x86 and 186 of 186 on ARM.
 | phiola | 2.16 | works | works |
 | Phocid | 20261214 | works | works |
 | Reverb | 0.1.3 | works | works |
-| SatDump | 1.2.2 | works | works |
+| SatDump | 1.2.2 | works | **fails**: “METEOR HRPT” did not appear |
 | Spartathlon | 0.8.2 | works | works |
 | Super Productivity | 20.4.0 | works | works |
 | Syncthing-Lite | 2.0.0.1 | works | works |
@@ -95,6 +95,7 @@ Working now: 189 of 189 on x86 and 186 of 186 on ARM.
 | Termux | 0.119.0-beta.3 | works | works |
 | TSViewer | 2.1.0-foss | works | works |
 | Tuta | 373.261126.0 | works | works |
+| UnicodePad |  | not tested | not tested |
 | usageDirect Plus | 0.9.3 | works | works |
 | Valet | 5.3.0 | works | works |
 | Voice Recorder | 1.7.5 | works | works |
@@ -120,6 +121,7 @@ Working now: 189 of 189 on x86 and 186 of 186 on ARM.
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
+| AELF | 2.11.3 | works | works |
 | Feeder | 2.26.0 | works | works |
 | KOReader | v2026.07.1 | works | works |
 | Librera | 10.3.0-fdroid | works | works |

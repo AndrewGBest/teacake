@@ -1,0 +1,172 @@
+From 90a4b64acf29dc1157a055b5e277e993250aa751 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 15:41:44 +0000
+Subject: [PATCH] EditText: cursor and selection where GTK gives the touches to
+ another view
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/widgets/AtlEdit.c            | 24 ++++++++
+ src/api-impl-jni/widgets/AtlEdit.h            |  3 +
+ .../widgets/android_widget_EditText.c         |  9 +++
+ src/api-impl/android/widget/EditText.java     | 57 +++++++++++++++++++
+ 4 files changed, 93 insertions(+)
+
+diff --git a/src/api-impl-jni/widgets/AtlEdit.c b/src/api-impl-jni/widgets/AtlEdit.c
+index 95c67aa..0b638de 100644
+--- a/src/api-impl-jni/widgets/AtlEdit.c
++++ b/src/api-impl-jni/widgets/AtlEdit.c
+@@ -568,6 +568,30 @@ gboolean atl_edit_get_cursor(AtlEdit *edit, graphene_rect_t *rect)
+ 	return gtk_widget_compute_bounds(edit->view, GTK_WIDGET(edit), rect) && (graphene_rect_init(rect, rect->origin.x + x, rect->origin.y + y, 1, strong.height), TRUE);
+ }
+ 
++int atl_edit_get_offset_at(AtlEdit *edit, float x, float y)
++{
++	GtkWidget *inner = atl_edit_inner(GTK_WIDGET(edit));
++	graphene_point_t point;
++	if (!gtk_widget_compute_point(GTK_WIDGET(edit), inner, &GRAPHENE_POINT_INIT(x, y), &point))
++		return 0;
++	if (edit->text) {
++		/* a GtkText tells no one but the screen readers where its letters are */
++		unsigned int offset;
++		GtkAccessibleTextInterface *iface = GTK_ACCESSIBLE_TEXT_GET_IFACE(edit->text);
++		return iface->get_offset && iface->get_offset(GTK_ACCESSIBLE_TEXT(edit->text), &point, &offset) ? offset : 0;
++	}
++	int buffer_x, buffer_y;
++	GtkTextIter iter;
++	gtk_text_view_window_to_buffer_coords(GTK_TEXT_VIEW(edit->view), GTK_TEXT_WINDOW_WIDGET, point.x, point.y, &buffer_x, &buffer_y);
++	gtk_text_view_get_iter_at_position(GTK_TEXT_VIEW(edit->view), &iter, NULL, buffer_x, buffer_y);
++	/* the letter under the point; its right half belongs to the next one's edge */
++	GdkRectangle letter;
++	gtk_text_view_get_iter_location(GTK_TEXT_VIEW(edit->view), &iter, &letter);
++	if (!gtk_text_iter_ends_line(&iter) && letter.width > 0 && buffer_x > letter.x + letter.width / 2)
++		gtk_text_iter_forward_cursor_position(&iter);
++	return gtk_text_iter_get_offset(&iter);
++}
++
+ /* ---- spans ---- */
+ 
+ void atl_edit_set_spans(AtlEdit *edit, const struct atl_edit_span *spans, int count)
+diff --git a/src/api-impl-jni/widgets/AtlEdit.h b/src/api-impl-jni/widgets/AtlEdit.h
+index 09fe53f..f54433f 100644
+--- a/src/api-impl-jni/widgets/AtlEdit.h
++++ b/src/api-impl-jni/widgets/AtlEdit.h
+@@ -45,6 +45,9 @@ int atl_edit_get_content_height(AtlEdit *edit, int width);
+ /* the cursor's rectangle in the edit's coordinates */
+ gboolean atl_edit_get_cursor(AtlEdit *edit, graphene_rect_t *rect);
+ 
++/* the offset closest to a point in the edit's coordinates */
++int atl_edit_get_offset_at(AtlEdit *edit, float x, float y);
++
+ /* the look of a part of a text of several lines (the character spans); they replace the ones from before */
+ enum atl_edit_style {
+ 	ATL_EDIT_FOREGROUND, /* value: ARGB */
+diff --git a/src/api-impl-jni/widgets/android_widget_EditText.c b/src/api-impl-jni/widgets/android_widget_EditText.c
+index 11b6919..909ebde 100644
+--- a/src/api-impl-jni/widgets/android_widget_EditText.c
++++ b/src/api-impl-jni/widgets/android_widget_EditText.c
+@@ -187,6 +187,15 @@ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setSelectionBounds(J
+ 	atl_edit_select(edit, start, end);
+ }
+ 
++JNIEXPORT jint JNICALL Java_android_widget_EditText_native_1getOffsetAt(JNIEnv *env, jobject this, jlong widget_ptr, jfloat x, jfloat y)
++{
++	GtkWidget *edit = GTK_WIDGET(_PTR(widget_ptr));
++	graphene_point_t point;
++	if (!gtk_widget_compute_point(gtk_widget_get_parent(edit), edit, &GRAPHENE_POINT_INIT(x, y), &point))
++		return 0;
++	return atl_edit_get_offset_at(ATL_EDIT(edit), point.x, point.y);
++}
++
+ JNIEXPORT void JNICALL Java_android_widget_EditText_native_1setFiltered(JNIEnv *env, jobject this, jlong widget_ptr, jboolean filtered)
+ {
+ 	atl_edit_set_filtered(ATL_EDIT(_PTR(widget_ptr)), filtered);
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 0eb96ac..e04c204 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -273,12 +273,65 @@ public class EditText extends TextView {
+ 		if (!touchOnGtkPath) {
+ 			if (event.getActionMasked() == MotionEvent.ACTION_UP)
+ 				requestFocus();
++			placeCursor(event);
+ 			super.onTouchEvent(event);
+ 			return true;
+ 		}
+ 		return native_gtkEventPropagation();
+ 	}
+ 
++	/* What the GtkText does with a touch, for one that it does not get (Compose draws the views that it embeds in an
++	 * order of its own, UnicodePad), as AOSP's Editor: the mouse places the cursor when it goes down, and selects when
++	 * it is dragged, a finger places it when it goes up; a second click selects the word */
++	private int mTouchDownOffset;
++	private float mTouchDownX, mTouchDownY;
++	private long mTouchUpTime;
++	private boolean mTouchMoved, mTouchDouble;
++
++	private void placeCursor(MotionEvent event) {
++		final boolean mouse = event.isFromSource(InputDevice.SOURCE_MOUSE);
++		final int slop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
++		final boolean near = Math.abs(event.getX() - mTouchDownX) <= slop && Math.abs(event.getY() - mTouchDownY) <= slop;
++		switch (event.getActionMasked()) {
++			case MotionEvent.ACTION_DOWN:
++				mTouchDouble = near && event.getEventTime() - mTouchUpTime < android.view.ViewConfiguration.getDoubleTapTimeout();
++				mTouchDownX = event.getX();
++				mTouchDownY = event.getY();
++				mTouchDownOffset = offsetAt(event);
++				mTouchMoved = false;
++				if (mouse && !mTouchDouble)
++					setSelection(mTouchDownOffset);
++				break;
++			case MotionEvent.ACTION_MOVE:
++				mTouchMoved |= !near;
++				if (mouse && mTouchMoved)
++					setSelection(mTouchDownOffset, offsetAt(event));
++				break;
++			case MotionEvent.ACTION_UP:
++				mTouchUpTime = event.getEventTime();
++				if (mTouchMoved)
++					break;
++				if (mTouchDouble)
++					selectWordAt(mTouchDownOffset);
++				else if (!mouse && event.getEventTime() - event.getDownTime() < android.view.ViewConfiguration.getLongPressTimeout())
++					setSelection(mTouchDownOffset);
++				break;
++		}
++	}
++
++	private int offsetAt(MotionEvent event) {
++		return toUtf16(native_getText(widget), native_getOffsetAt(widget, event.getX(), event.getY()));
++	}
++
++	private void selectWordAt(int offset) {
++		final String text = nativeText();
++		final android.text.method.WordIterator words = getWordIterator();
++		words.setCharSequence(text, 0, text.length());
++		final int start = words.getBeginning(offset), end = words.getEnd(offset);
++		if (start != java.text.BreakIterator.DONE && end != java.text.BreakIterator.DONE && start < end)
++			setSelection(start, end);
++	}
++
+ 	/* As on AOSP the EditText has one Editable, made by the editable factory when the text is set; typing changes
+ 	 * it in place (sendTextChanged()), getText() returns it and the TextWatchers get it. An app that sets its own
+ 	 * factory (Notally: the factory hands out the note's body) so sees the typed text in its own buffer. */
+@@ -543,6 +596,8 @@ public class EditText extends TextView {
+ 	public boolean performLongClick() {
+ 		if (super.performLongClick())
+ 			return true;
++		if (!touchOnGtkPath)
++			setSelection(mTouchDownOffset);
+ 		if (!editTextSelection().performLongClickAtCursor())
+ 			return false;
+ 		performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+@@ -712,6 +767,8 @@ public class EditText extends TextView {
+ 
+ 	private native int[] native_getSelectionBounds(long widget);
+ 	private native void native_setSelectionBounds(long widget, int start, int end);
++	/* the character closest to a point of the view */
++	private native int native_getOffsetAt(long widget, float x, float y);
+ 
+ 	/* the selection for threads that must not ask GTK (OpenCalc inserts the digits from one); sendSelectionChanged()
+ 	 * keeps it up to date. No initializers: TextView's constructor may set the selection. */

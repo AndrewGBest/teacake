@@ -1,0 +1,286 @@
+From 5f003c3e689c1d04fe0c439b38b434b93c44a724 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 16:17:46 +0000
+Subject: [PATCH] eglSwapBuffers: do not wait for a main thread that waits for
+ the app's own lock
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/views/android_view_Display.c |  1 +
+ src/api-impl-jni/views/android_view_View.c    |  9 ++
+ .../widgets/android_view_SurfaceView.c        |  3 +
+ src/libandroid/choreographer.h                |  8 ++
+ src/libandroid/egl.c                          | 95 ++++++++++++++++++-
+ 5 files changed, 113 insertions(+), 3 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_Display.c b/src/api-impl-jni/views/android_view_Display.c
+index a90080b..f2b1453 100644
+--- a/src/api-impl-jni/views/android_view_Display.c
++++ b/src/api-impl-jni/views/android_view_Display.c
+@@ -172,6 +172,7 @@ static void enter_monitor_cb(GdkSurface *surface, GdkMonitor *monitor, gpointer
+ static void before_paint_cb(GdkFrameClock *clock, gpointer user_data)
+ {
+ 	atl_vsync_tick(gdk_frame_clock_get_frame_time(clock) * 1000);
++	atl_show_frames();
+ }
+ 
+ JNIEXPORT jlong JNICALL Java_android_view_Choreographer_native_1nextVsync(JNIEnv *env, jclass class, jlong last, jlong due)
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index b79ddfb..95870c8 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -6,6 +6,7 @@
+ #include "../defines.h"
+ #include "../util.h"
+ 
++#include "../../libandroid/choreographer.h"
+ #include "../app/android_app_Activity.h"
+ #include "../views/AndroidLayout.h"
+ #include "../widgets/AtlEdit.h"
+@@ -265,7 +266,9 @@ static bool call_ontouch_callback(WrapperWidget *wrapper, int action, struct poi
+ 	_SET_INT_FIELD(motion_event, "buttonState", button_state);
+ 	_SET_INT_FIELD(motion_event, "metaState", meta_state(event));
+ 
++	atl_main_thread_in_app(true);
+ 	ret = view_dispatch_motionevent(env, wrapper, phase, motion_event, event, action);
++	atl_main_thread_in_app(false);
+ 
+ 	(*env)->DeleteLocalRef(env, motion_event);
+ 
+@@ -292,7 +295,9 @@ static void call_hover_callback(jobject this, int action, float x, float y, floa
+ 	jfloatArray coords = (*env)->NewFloatArray(env, 4);
+ 	(*env)->SetFloatArrayRegion(env, coords, 0, 4, (jfloat[]){x, y, raw_x, raw_y});
+ 	jobject motion_event = J_new__MotionEvent(env, SOURCE_MOUSE, action, (jlong)timestamp, ids, coords);
++	atl_main_thread_in_app(true);
+ 	J__View__dispatchHoverEventFromNative(env, this, motion_event);
++	atl_main_thread_in_app(false);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+ 		(*env)->ExceptionClear(env);
+@@ -653,7 +658,9 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 	/* a GTK widget that scrolls by itself (ScrollView, WebView) handles the event on GTK's path */
+ 	GdkEvent *outer = synthetic_propagation_failed;
+ 	synthetic_propagation_failed = NULL;
++	atl_main_thread_in_app(true);
+ 	gboolean ret = J__View__dispatchGenericMotionEvent(env, this, motion_event) && !synthetic_propagation_failed;
++	atl_main_thread_in_app(false);
+ 	synthetic_propagation_failed = outer;
+ 	gtk_scroll_target = NULL;
+ 	if ((*env)->ExceptionCheck(env)) {
+@@ -750,7 +757,9 @@ static gboolean on_scroll_event(WrapperWidget *wrapper, GdkEvent *event)
+ 	GdkEvent *outer = synthetic_propagation_failed;
+ 	synthetic_propagation_failed = NULL;
+ 	gtk_scroll_target = NULL;
++	atl_main_thread_in_app(true);
+ 	gboolean handled = J__View__dispatchGenericMotionEvent(env, wrapper->jobj, motion_event);
++	atl_main_thread_in_app(false);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+ 		(*env)->ExceptionClear(env);
+diff --git a/src/api-impl-jni/widgets/android_view_SurfaceView.c b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+index 3abf01c..35adc71 100644
+--- a/src/api-impl-jni/widgets/android_view_SurfaceView.c
++++ b/src/api-impl-jni/widgets/android_view_SurfaceView.c
+@@ -3,6 +3,7 @@
+ #include "../defines.h"
+ #include "../util.h"
+ 
++#include "../../libandroid/choreographer.h"
+ #include "WrapperWidget.h"
+ #include "marshal.h"
+ 
+@@ -273,6 +274,7 @@ static gboolean update_surface(GtkWidget *dummy)
+ 	JNIEnv *env = get_jni_env();
+ 	jobject view = surface_view_get_view(env, dummy);
+ 	if (view) {
++		atl_main_thread_in_app(true);
+ 		if (!d->created) {
+ 			d->created = TRUE;
+ 			J__SurfaceView__surfaceCreated(env, view);
+@@ -282,6 +284,7 @@ static gboolean update_surface(GtkWidget *dummy)
+ 			d->height = height;
+ 			J__SurfaceView__surfaceChanged(env, view, 1 /*RGBA_8888*/, width, height);
+ 		}
++		atl_main_thread_in_app(false);
+ 		(*env)->DeleteLocalRef(env, view);
+ 	}
+ 
+diff --git a/src/libandroid/choreographer.h b/src/libandroid/choreographer.h
+index 6c0d816..14e2730 100644
+--- a/src/libandroid/choreographer.h
++++ b/src/libandroid/choreographer.h
+@@ -1,6 +1,7 @@
+ #ifndef CHOREOGRAPHER_H
+ #define CHOREOGRAPHER_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ /* The vsync of the app: the rhythm of its window's frame clock (choreographer.c). Times are CLOCK_MONOTONIC in ns. */
+@@ -18,4 +19,11 @@ void atl_vsync_set_period(int64_t period);
+ /* when the next frame of the app begins, not before due; last is the time of its last frame, 0 if there was none */
+ int64_t atl_vsync_next(int64_t last, int64_t due, double phase);
+ 
++/* around the main thread's calls of the app that may wait for a lock which the app's render thread holds in
++ * eglSwapBuffers() (egl.c) */
++void atl_main_thread_in_app(bool in_app);
++
++/* on the main thread: what the app has drawn goes to its widgets now (egl.c) */
++void atl_show_frames(void);
++
+ #endif
+diff --git a/src/libandroid/egl.c b/src/libandroid/egl.c
+index 3d0c8ef..cb4fa7c 100644
+--- a/src/libandroid/egl.c
++++ b/src/libandroid/egl.c
+@@ -15,6 +15,7 @@
+ #include <drm/drm_fourcc.h>
+ #include <errno.h>
+ #include <poll.h>
++#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <sys/eventfd.h>
+ #include <sys/mman.h>
+@@ -25,6 +26,7 @@
+ #include "../api-impl-jni/widgets/android_view_SurfaceView.h"
+ 
+ #include "../api-impl-jni/util.h"
++#include "choreographer.h"
+ #include "hardware_buffer.h"
+ #include "native_window.h"
+ #include "ndk_jni.h"
+@@ -514,6 +516,7 @@ struct _ATLSurface {
+ 	struct atl_surface_buffer *back_buffer;
+ 	struct atl_surface_buffer *front_buffer;
+ 	GAsyncQueue *vsync;
++	gboolean frame_early; /* eglSwapBuffers() did not wait for the last frame to be shown, wait_for_frame() */
+ 	GAsyncQueue *unused_buffers;
+ 	gboolean destroyed;
+ 	/* the window of a Surface of another process (ANativeWindow.remote_fd): the buffers go there instead of to a
+@@ -970,6 +973,7 @@ EGLBoolean bionic_eglDestroySurface(EGLDisplay display, EGLSurface surface)
+ 				glDeleteTextures(1, &atl_surface->buffers[i].gl_texture);
+ 		}
+ 		g_mutex_unlock(&egl_image_lock);
++		g_idle_add_once((GSourceOnceFunc)(void *)atl_show_frames, NULL); /* lets go of it */
+ 		for (int i = 0; i < CONSUMER_SLOTS; i++) {
+ 			if (atl_surface->slots[i].gl_framebuffer)
+ 				glDeleteFramebuffers(1, &atl_surface->slots[i].gl_framebuffer);
+@@ -1407,9 +1411,86 @@ static void destroy_texture(void *data)
+ 	g_object_unref(buffer->surface);
+ }
+ 
++#define FRAME_SHOWN GINT_TO_POINTER(1) /* in ATLSurface.vsync */
+ static void frame_callback(SurfaceViewWidget *surface_view_widget)
+ {
+-	g_async_queue_push(surface_view_widget->frame_callback_data, GINT_TO_POINTER(1));
++	g_async_queue_push(surface_view_widget->frame_callback_data, FRAME_SHOWN);
++}
++
++/* eglSwapBuffers() waits until the main thread draws the last frame. On Android the wait is for the display, which goes
++ * on without the app's main thread, and apps count on that: SDL2 holds a lock during eglSwapBuffers() that its main
++ * thread takes for each touch, so that both would stand still until the wait gives up, in every frame in which the
++ * pointer moves. So a main thread that has been in the app's code for input or for its surface for a while is no longer
++ * waited for. Not one that is just busy: with software rendering it always is, and the game would draw for nothing.
++ * The next wait makes up for the frame that was not waited for, so that there are no more frames than are shown. */
++#define MAIN_THREAD_STUCK       500 /* us */
++#define MAIN_THREAD_STUCK_AGAIN 2000
++#define MAIN_THREAD_IN_APP GINT_TO_POINTER(2)
++static _Atomic gint64 main_in_app_since; /* the main thread is in atl_main_thread_in_app() since then, or 0 */
++static GMutex frame_waiters_lock;
++static GSList *frame_waiters; /* the vsync queues */
++static GSList *shown_surfaces; /* the main thread's: those that have shown a frame */
++static gboolean queue_texture(gpointer data);
++
++/* A frame goes to its widget in an idle callback. When input comes first, or the window's next frame begins, it goes
++ * there right away, or the next one would replace it. */
++void atl_show_frames(void)
++{
++	for (GSList *item = shown_surfaces, *next; item; item = next) {
++		ATLSurface *atl_surface = item->data;
++		next = item->next;
++		if (atl_surface->destroyed) {
++			shown_surfaces = g_slist_delete_link(shown_surfaces, item);
++			g_object_unref(atl_surface);
++		} else if (g_atomic_pointer_get(&atl_surface->front_buffer) && !atl_surface->surface_view_widget->frame_callback) {
++			queue_texture(g_object_ref(atl_surface));
++		}
++	}
++}
++
++void atl_main_thread_in_app(bool in_app)
++{
++	static int depth; /* the main thread's only */
++	if (in_app ? depth++ : --depth)
++		return;
++	if (!in_app) {
++		atomic_store(&main_in_app_since, 0);
++		return;
++	}
++	atl_show_frames();
++	atomic_store(&main_in_app_since, g_get_monotonic_time());
++	g_mutex_lock(&frame_waiters_lock);
++	for (GSList *waiter = frame_waiters; waiter; waiter = waiter->next)
++		g_async_queue_push(waiter->data, MAIN_THREAD_IN_APP);
++	g_mutex_unlock(&frame_waiters_lock);
++}
++
++static void wait_for_frame(ATLSurface *atl_surface)
++{
++	GAsyncQueue *queue = atl_surface->vsync;
++	const gint64 end = g_get_monotonic_time() + 50000;
++	g_mutex_lock(&frame_waiters_lock);
++	frame_waiters = g_slist_prepend(frame_waiters, queue);
++	g_mutex_unlock(&frame_waiters_lock);
++	for (;;) {
++		gint64 in_app_since = atomic_load(&main_in_app_since), now = g_get_monotonic_time();
++		gint64 until = in_app_since ? MIN(end, in_app_since + (atl_surface->frame_early ? MAIN_THREAD_STUCK_AGAIN : MAIN_THREAD_STUCK)) : end;
++		gpointer item = until > now ? g_async_queue_timeout_pop(queue, until - now) : g_async_queue_try_pop(queue);
++		if (item == FRAME_SHOWN) {
++			if (!atl_surface->frame_early)
++				break;
++			atl_surface->frame_early = FALSE; /* that was the one not waited for */
++		} else if (!item && g_get_monotonic_time() >= end) {
++			atl_surface->frame_early = FALSE;
++			break;
++		} else if (!item && in_app_since && in_app_since == atomic_load(&main_in_app_since)) {
++			atl_surface->frame_early = TRUE;
++			break;
++		}
++	}
++	g_mutex_lock(&frame_waiters_lock);
++	frame_waiters = g_slist_remove(frame_waiters, queue);
++	g_mutex_unlock(&frame_waiters_lock);
+ }
+ 
+ static gboolean queue_texture(gpointer data)
+@@ -1449,6 +1530,12 @@ static gboolean queue_texture(gpointer data)
+ 		gdk_gl_context_clear_current();
+ 	}
+ 	g_mutex_unlock(&egl_image_lock);
++	if (!g_slist_find(shown_surfaces, atl_surface))
++		shown_surfaces = g_slist_prepend(shown_surfaces, g_object_ref(atl_surface));
++	/* the frame that this one replaces is not shown any more. Not in general: a window that is not drawn at all, as a
++	 * minimized one, is to slow the app down */
++	if (atl_surface->frame_early && atl_surface->surface_view_widget->frame_callback == frame_callback && atl_surface->surface_view_widget->frame_callback_data == atl_surface->vsync)
++		frame_callback(atl_surface->surface_view_widget);
+ 	atl_surface->surface_view_widget->frame_callback_data = atl_surface->vsync;
+ 	atl_surface->surface_view_widget->frame_callback = frame_callback;
+ 	surface_view_widget_set_texture(atl_surface->surface_view_widget, gdk_gl_texture_builder_build(buffer->texture_builder, destroy_texture, buffer), TRUE);
+@@ -1480,12 +1567,14 @@ EGLBoolean bionic_eglSwapBuffers(EGLDisplay display, EGLSurface surface)
+ 
+ 	glFlush();
+ 	if (atl_surface->back_buffer) {
+-		g_async_queue_timeout_pop(atl_surface->vsync, 50000); // 50ms
++		wait_for_frame(atl_surface);
+ 		/* A frame that the main thread did not get to show yet is replaced, and its buffer is free again. Each buffer
+ 		 * is shown once: one that came back twice would be drawn into, or made again, while GTK reads it */
+ 		struct atl_surface_buffer *skipped = g_atomic_pointer_exchange(&atl_surface->front_buffer, atl_surface->back_buffer);
+-		if (skipped)
++		if (skipped) {
+ 			g_async_queue_push(atl_surface->unused_buffers, skipped);
++			atl_surface->frame_early = FALSE; /* nothing to make up for, it is never shown */
++		}
+ 		atl_surface->back_buffer = NULL;
+ 		g_idle_add_full(G_PRIORITY_HIGH_IDLE + 20, queue_texture, g_object_ref(atl_surface), NULL);
+ 	}

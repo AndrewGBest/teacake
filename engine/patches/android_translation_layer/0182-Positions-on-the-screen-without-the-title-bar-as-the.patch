@@ -1,0 +1,276 @@
+From 7c330b94aaa50675fc921b3a8e0940188c1cba3a Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 16:29:14 +0000
+Subject: [PATCH] Positions on the screen: without the title bar, as the
+ display's size (UnicodePad's tour)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/app/android_app_Activity.c   |  3 +-
+ .../content/android_content_Context.c         |  5 +-
+ src/api-impl-jni/util.c                       | 34 ++++++++++
+ src/api-impl-jni/util.h                       |  2 +
+ src/api-impl-jni/views/android_view_View.c    | 66 ++++++++++---------
+ src/api-impl/android/view/View.java           |  7 +-
+ .../internal/view/FloatingActionMode.java     |  2 +-
+ 7 files changed, 79 insertions(+), 40 deletions(-)
+
+diff --git a/src/api-impl-jni/app/android_app_Activity.c b/src/api-impl-jni/app/android_app_Activity.c
+index afc1fbf..8a6b144 100644
+--- a/src/api-impl-jni/app/android_app_Activity.c
++++ b/src/api-impl-jni/app/android_app_Activity.c
+@@ -1239,10 +1239,11 @@ static gboolean on_touch_outside(GtkEventControllerLegacy *controller, GdkEvent
+ 		return FALSE;
+ 	if (point.x >= 0 && point.y >= 0 && point.x < gtk_widget_get_width(page) && point.y < gtk_widget_get_height(page))
+ 		return FALSE;
++	atl_surface_to_screen(native, &x, &y);
+ 	JNIEnv *env = get_jni_env();
+ 	jobject decor = WRAPPER_WIDGET(page)->jobj;
+ 	jobject motion_event = J_new__MotionEvent__single(env, type == GDK_TOUCH_BEGIN || type == GDK_TOUCH_END ? SOURCE_TOUCHSCREEN : SOURCE_MOUSE,
+-	                                                  action, (jlong)gdk_event_get_time(event), point.x, point.y, x - nx, y - ny);
++	                                                  action, (jlong)gdk_event_get_time(event), point.x, point.y, x, y);
+ 	(*env)->CallBooleanMethod(env, decor, _METHOD(_CLASS(decor), "dispatchTouchEvent", "(Landroid/view/MotionEvent;)Z"), motion_event);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+diff --git a/src/api-impl-jni/content/android_content_Context.c b/src/api-impl-jni/content/android_content_Context.c
+index 7fdb326..5411f43 100644
+--- a/src/api-impl-jni/content/android_content_Context.c
++++ b/src/api-impl-jni/content/android_content_Context.c
+@@ -201,10 +201,7 @@ static void appearance_read(void)
+ JNIEXPORT void JNICALL Java_android_content_Context_native_1updateDisplaySize(JNIEnv *env, jclass this, jlong window_ptr)
+ {
+ 	GtkWidget *window = _PTR(window_ptr);
+-	/* without the title bar, and without the navigation bar, which is in a box below the activities (main.c) */
+-	GtkWidget *content = gtk_window_get_child(GTK_WINDOW(window));
+-	if (GTK_IS_BOX(content))
+-		content = gtk_widget_get_first_child(content);
++	GtkWidget *content = atl_window_content(GTK_WINDOW(window));
+ 	jclass display = (*env)->FindClass(env, "android/view/Display");
+ 	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_width", "I"), gtk_widget_get_width(content));
+ 	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_height", "I"), gtk_widget_get_height(content));
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 3476a86..380ff0e 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -1084,6 +1084,40 @@ jobject intent_deserialize(JNIEnv *env, GVariant *variant)
+ 	return intent;
+ }
+ 
++/* the part of the window that belongs to the app: without the title bar and the frame. It is the app's screen,
++ * whose size native_updateDisplaySize() in android_content_Context.c takes. The navigation bar is in a box below it. */
++GtkWidget *atl_window_content(GtkWindow *toplevel)
++{
++	GtkWidget *content = gtk_window_get_child(toplevel);
++	if (GTK_IS_BOX(content))
++		content = gtk_widget_get_first_child(content);
++	return content;
++}
++
++/* From a position on the surface of native, such as gdk_event_get_position() gives, to one on the app's screen, as
++ * getRawX() and getLocationOnScreen() give it. Apps take the screen's origin for that of their window: they place
++ * views in the decor view there and compare positions with the size of the display. */
++void atl_surface_to_screen(GtkNative *native, double *x, double *y)
++{
++	while (GTK_IS_POPOVER(native)) {
++		GdkSurface *surface = gtk_native_get_surface(native);
++		GtkWidget *parent = gtk_widget_get_parent(GTK_WIDGET(native));
++		if (surface && GDK_IS_POPUP(surface)) {
++			*x += gdk_popup_get_position_x(GDK_POPUP(surface));
++			*y += gdk_popup_get_position_y(GDK_POPUP(surface));
++		}
++		native = parent ? gtk_widget_get_native(parent) : NULL;
++	}
++	GtkWidget *content = GTK_IS_WINDOW(native) ? atl_window_content(GTK_WINDOW(native)) : NULL;
++	graphene_point_t origin;
++	double off_x, off_y;
++	if (!content || !gtk_widget_compute_point(content, GTK_WIDGET(native), &GRAPHENE_POINT_INIT(0, 0), &origin))
++		return;
++	gtk_native_get_surface_transform(native, &off_x, &off_y);
++	*x -= origin.x + off_x;
++	*y -= origin.y + off_y;
++}
++
+ /* a point of the widget in the surface of its window; a widget in a popup (a popover has a surface
+  * of its own) is placed by the popup's position on its parent's surface, like a view in a popup
+  * window on Android, whose location on screen includes the position of the popup */
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index e515ac5..da1af3c 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -106,6 +106,8 @@ extern struct atl_display_info atl_display_info;
+ void atl_display_info_init(GtkWidget *window);
+ PangoContext *atl_pango_context_hinted(void);
+ gboolean atl_pango_layout_placeholder(PangoLayout *layout, guint index, float place[4]);
++GtkWidget *atl_window_content(GtkWindow *toplevel);
++void atl_surface_to_screen(GtkNative *native, double *x, double *y);
+ gboolean atl_compute_point_in_window(GtkWidget *widget, const graphene_point_t *point_in, graphene_point_t *point_out);
+ /* the angle in degrees within [0, 360): GSK adds 360 to a negative one, and aborts when a tiny one (-0.000001) becomes
+  * 360 by rounding */
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 95870c8..6152e9e 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -506,6 +506,7 @@ static gboolean on_pointer_event(GtkEventControllerLegacy *event_controller, Gdk
+ 	gdk_event_get_position(event, &raw_x, &raw_y);
+ 	x = raw_x, y = raw_y;
+ 	transform_coords_to_widget_relative(widget, &x, &y);
++	atl_surface_to_screen(gtk_widget_get_native(widget), &raw_x, &raw_y);
+ 
+ 	if (!pointers[id].id) {
+ 		/* if this is a new sequence, add a slot for it */
+@@ -647,6 +648,7 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 	hacky_get_cursor_position(widget, &raw_x, &raw_y);
+ 	x = raw_x, y = raw_y;
+ 	transform_coords_to_widget_relative(widget, &x, &y);
++	atl_surface_to_screen(gtk_widget_get_native(widget), &raw_x, &raw_y);
+ 
+ 	if (scroll_unit == GDK_SCROLL_UNIT_SURFACE) {
+ 		dx /= MAGIC_SCROLL_FACTOR;
+@@ -746,10 +748,12 @@ static gboolean on_scroll_event(WrapperWidget *wrapper, GdkEvent *event)
+ 		dx /= MAGIC_SCROLL_FACTOR;
+ 		dy /= MAGIC_SCROLL_FACTOR;
+ 	}
+-	double raw_x, raw_y;
+-	hacky_get_cursor_position(GTK_WIDGET(wrapper), &raw_x, &raw_y); // scroll events carry no position
+-	double x = raw_x, y = raw_y;
++	double surface_x, surface_y;
++	hacky_get_cursor_position(GTK_WIDGET(wrapper), &surface_x, &surface_y); // scroll events carry no position
++	double x = surface_x, y = surface_y;
+ 	transform_coords_to_widget_relative(GTK_WIDGET(wrapper), &x, &y);
++	double raw_x = surface_x, raw_y = surface_y;
++	atl_surface_to_screen(gtk_widget_get_native(GTK_WIDGET(wrapper)), &raw_x, &raw_y);
+ 
+ 	JNIEnv *env = get_jni_env();
+ 	J__InputTrace__scroll(env, wrapper->jobj, (jint)(dx * 100), (jint)(dy * 100));
+@@ -783,7 +787,7 @@ static gboolean on_scroll_event(WrapperWidget *wrapper, GdkEvent *event)
+ 	GtkNative *native = gtk_widget_get_native(GTK_WIDGET(wrapper));
+ 	double off_x, off_y;
+ 	gtk_native_get_surface_transform(native, &off_x, &off_y);
+-	for (GtkWidget *w = gtk_widget_pick(GTK_WIDGET(native), raw_x - off_x, raw_y - off_y, GTK_PICK_DEFAULT); w && w != GTK_WIDGET(native); w = gtk_widget_get_parent(w)) {
++	for (GtkWidget *w = gtk_widget_pick(GTK_WIDGET(native), surface_x - off_x, surface_y - off_y, GTK_PICK_DEFAULT); w && w != GTK_WIDGET(native); w = gtk_widget_get_parent(w)) {
+ 		if (WRAPPER_IS_WIDGET(w) && g_object_get_data(G_OBJECT(w), "scroll_controller") && WRAPPER_WIDGET(w)->hover_x && WRAPPER_WIDGET(w)->hover_y)
+ 			call_hover_callback(WRAPPER_WIDGET(w)->jobj, ACTION_HOVER_MOVE, WRAPPER_WIDGET(w)->hover_x, WRAPPER_WIDGET(w)->hover_y, WRAPPER_WIDGET(w)->hover_x, WRAPPER_WIDGET(w)->hover_y, gdk_event_get_time(event));
+ 		if (w == GTK_WIDGET(wrapper))
+@@ -792,24 +796,25 @@ static gboolean on_scroll_event(WrapperWidget *wrapper, GdkEvent *event)
+ 	return true;
+ }
+ 
+-/* the pointer position in surface coordinates, like gdk_event_get_position(); GTK also emits
+- * crossing signals without an event (when a widget appears under the pointer, for instance) */
++/* the pointer position on the app's screen; GTK also emits crossing signals without an event (when a widget appears
++ * under the pointer, for instance) */
+ static void get_raw_position(GtkEventControllerMotion *controller, WrapperWidget *wrapper, double x, double y, double *raw_x, double *raw_y)
+ {
++	GtkNative *native = gtk_widget_get_native(GTK_WIDGET(wrapper));
+ 	GdkEvent *event = controller ? gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller)) : NULL;
+ 	if (event) {
+ 		gdk_event_get_position(event, raw_x, raw_y);
+-		return;
+-	}
+-	GtkNative *native = gtk_widget_get_native(GTK_WIDGET(wrapper));
+-	graphene_point_t p = GRAPHENE_POINT_INIT(x, y);
+-	double off_x = 0, off_y = 0;
+-	if (native) {
+-		gtk_widget_compute_point(GTK_WIDGET(wrapper), GTK_WIDGET(native), &GRAPHENE_POINT_INIT(x, y), &p);
+-		gtk_native_get_surface_transform(native, &off_x, &off_y);
++	} else {
++		graphene_point_t p = GRAPHENE_POINT_INIT(x, y);
++		double off_x = 0, off_y = 0;
++		if (native) {
++			gtk_widget_compute_point(GTK_WIDGET(wrapper), GTK_WIDGET(native), &GRAPHENE_POINT_INIT(x, y), &p);
++			gtk_native_get_surface_transform(native, &off_x, &off_y);
++		}
++		*raw_x = p.x + off_x;
++		*raw_y = p.y + off_y;
+ 	}
+-	*raw_x = p.x + off_x;
+-	*raw_y = p.y + off_y;
++	atl_surface_to_screen(native, raw_x, raw_y);
+ }
+ 
+ /* The pointer moving into a window is a motion for Android's InputDispatcher, which hands it to the window as
+@@ -1487,22 +1492,19 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1setBackgroundDrawable(JNIE
+ JNIEXPORT jboolean JNICALL Java_android_view_View_native_1getGlobalVisibleRect(JNIEnv *env, jobject this, jlong widget_ptr, jobject rect)
+ {
+ 	GtkWidget *widget = gtk_widget_get_parent(GTK_WIDGET(_PTR(widget_ptr)));
+-	graphene_point_t point_in = {0, 0};
+-	graphene_point_t point_out;
+-	gboolean ret;
+-	ret = atl_compute_point_in_window(widget, &point_in, &point_out);
+-	if (!ret)
+-		return false;
+-	_SET_INT_FIELD(rect, "left", point_out.x);
+-	_SET_INT_FIELD(rect, "top", point_out.y);
+ 	/* the size of the view as laid out (AOSP: mRight - mLeft, mBottom - mTop); the GTK size of a native
+ 	 * widget is its content box without the CSS padding the view's padding becomes */
+-	point_in = (graphene_point_t){_GET_INT_FIELD(this, "right") - _GET_INT_FIELD(this, "left"), _GET_INT_FIELD(this, "bottom") - _GET_INT_FIELD(this, "top")};
+-	ret = atl_compute_point_in_window(widget, &point_in, &point_out);
+-	if (!ret)
++	graphene_point_t start, end;
++	if (!atl_compute_point_in_window(widget, &GRAPHENE_POINT_INIT(0, 0), &start) ||
++	    !atl_compute_point_in_window(widget, &GRAPHENE_POINT_INIT(_GET_INT_FIELD(this, "right") - _GET_INT_FIELD(this, "left"),
++	                                                              _GET_INT_FIELD(this, "bottom") - _GET_INT_FIELD(this, "top")), &end))
+ 		return false;
+-	_SET_INT_FIELD(rect, "right", point_out.x);
+-	_SET_INT_FIELD(rect, "bottom", point_out.y);
++	double x = 0, y = 0;
++	atl_surface_to_screen(GTK_NATIVE(gtk_widget_get_root(widget)), &x, &y);
++	_SET_INT_FIELD(rect, "left", start.x + x);
++	_SET_INT_FIELD(rect, "top", start.y + y);
++	_SET_INT_FIELD(rect, "right", end.x + x);
++	_SET_INT_FIELD(rect, "bottom", end.y + y);
+ 	return true;
+ }
+ 
+@@ -1903,7 +1905,11 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1getWindowVisibleDisplayFra
+ {
+ 	int width;
+ 	int height;
+-	gtk_window_get_default_size(window, &width, &height);
++	GtkWidget *content = atl_window_content(window);
++	width = content ? gtk_widget_get_width(content) : 0;
++	height = content ? gtk_widget_get_height(content) : 0;
++	if (width <= 0 || height <= 0) // not laid out yet
++		gtk_window_get_default_size(window, &width, &height);
+ 	_SET_INT_FIELD(rect, "left", 0);
+ 	_SET_INT_FIELD(rect, "top", 0);
+ 	_SET_INT_FIELD(rect, "right", width);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 03bb5de..425dad4 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -2875,9 +2875,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 		return root.windowToken;
+ 	}
+ 
+-	/* AOSP: the location in the window, whose origin is that of the root view. ATL's getLocationOnScreen() is in
+-	 * the surface of the toplevel (with the window frame and the header bar), so the root view's location there
+-	 * comes off; popups placed with showAtLocation() take window coordinates */
++	/* AOSP: the location in the window, whose origin is that of the root view. The root view of a popup or
++	 * a dialog is not at the origin of the screen, so its location there comes off; popups placed with showAtLocation() take window coordinates */
+ 	public void getLocationInWindow(int[] location) {
+ 		getLocationOnScreen(location);
+ 		final View root = getRootView();
+@@ -6715,7 +6714,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	/* as AOSP: from the view's coordinates to those of its window (Compose positions its popups by
+ 	 * this on API 29+) */
+ 	/* AOSP ViewRootImpl.transformMatrixToGlobal()/transformMatrixToLocal(): the position of the root view's window on
+-	 * screen (mAttachInfo.mWindowLeft/Top). ATL's screen is the surface of the toplevel (getLocationOnScreen()), and the
++	 * screen (mAttachInfo.mWindowLeft/Top). ATL's screen is the toplevel without its title bar (getLocationOnScreen()), and the
+ 	 * window begins where its root view is, so that the matrix agrees with getLocationOnScreen() and getLocationInWindow():
+ 	 * Compose takes a view's location in the window as transformMatrixToGlobal() minus (location on screen - location in
+ 	 * window) of the root view, and places its popups there */
+diff --git a/src/api-impl/com/android/internal/view/FloatingActionMode.java b/src/api-impl/com/android/internal/view/FloatingActionMode.java
+index f495f3a..c51ffe8 100644
+--- a/src/api-impl/com/android/internal/view/FloatingActionMode.java
++++ b/src/api-impl/com/android/internal/view/FloatingActionMode.java
+@@ -159,7 +159,7 @@ public final class FloatingActionMode extends ActionMode {
+         mOriginatingView.getLocationOnScreen(mViewPositionOnScreen);
+         mOriginatingView.getRootView().getLocationOnScreen(mRootViewPositionOnScreen);
+         mOriginatingView.getGlobalVisibleRect(mViewRectOnScreen);
+-        // ATL: getGlobalVisibleRect() is on the screen already (the toplevel's surface), not in the window
++        // ATL: getGlobalVisibleRect() is on the screen already (the toplevel without its title bar), not in the window
+ 
+         if (forceRepositionToolbar
+                 || !Arrays.equals(mViewPositionOnScreen, mPreviousViewPositionOnScreen)

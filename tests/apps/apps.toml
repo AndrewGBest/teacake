@@ -1006,7 +1006,7 @@ steps = ["tap testclip", "tap PLAY FROM", "wait 3", "moves"]
 name = "SatDump"
 package = "org.satdump.SatDump"
 kind = "tool"
-steps = ["see Search pipelines", "wait 2", "tap 20 11", "wait 1", "type meteor", "see METEOR HRPT"]
+steps = ["see Search pipelines", "wait 6", "tap 20 11", "wait 1", "type meteor", "see METEOR HRPT"]
 
 [[app]]
 name = "Cube Run"
@@ -1179,3 +1179,9 @@ name = "AELF"
 package = "co.epitre.aelf_lectures"
 kind = "reading"
 steps = ["see AUJOURD"]
+
+[[app]]
+name = "UnicodePad"
+package = "jp.ddo.hotmist.unicodepad"
+kind = "tool"
+steps = ["see Basic Latin", "tap SKIP", "wait 1", "tap 50 16", "wait 1", "type cookies today", "wait 1", "tap 1 16", "wait 1", "type Fresh", "see Freshcookies"]
