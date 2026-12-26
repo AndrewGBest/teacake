@@ -1,0 +1,120 @@
+From 1165c1dc8ccac74ee4a8258d55cae5a5b8703ec3 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 07:15:54 +0000
+Subject: [PATCH] Say that an app ended itself when it called System.exit(1)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/cli.py       | 7 ++++---
+ src/apk_starter/gui_model.py | 6 +++---
+ src/apk_starter/run.py       | 8 +++++++-
+ tests/test_gui_model.py      | 1 +
+ 4 files changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/src/apk_starter/cli.py b/src/apk_starter/cli.py
+index a9487d1..f5381c7 100644
+--- a/src/apk_starter/cli.py
++++ b/src/apk_starter/cli.py
+@@ -808,7 +808,7 @@ def _start(paths: Paths, args, level: str | None, into: Path | None, tail: list[
+                 rc = run_atl(cmd, confined.child_env(child_env), None, {}, ended, confined.apply, renew)
+         else:
+             rc = run_atl(cmd, child_env, None, {}, ended)
+-        _tell_crash(env, info.label, rc, ended.get("gpu_lost", False))
++        _tell_crash(env, info.label, rc, ended.get("gpu_lost", False), ended.get("itself", False))
+         return rc
+     finally:
+         if running is not None:                     # the app can be opened again while this process still compiles
+@@ -981,11 +981,12 @@ def refresh_menu_entries(paths: Paths, lang: str | None, renewing: Callable[[str
+     return renewed
+ 
+ 
+-def _tell_crash(env: Mapping[str, str], label: str, rc: int, gpu_lost: bool = False) -> None:
++def _tell_crash(env: Mapping[str, str], label: str, rc: int, gpu_lost: bool = False,
++                itself: bool = False) -> None:
+     """Started from the menu entry, a crash ends the window without a word: say it in a small window. The
+     starter's window says it itself for the apps it starts (APK_STARTER_FROM_WINDOW)."""
+     from .gui_model import crash_meaning
+-    meaning = crash_meaning(True, rc, gpu_lost)
++    meaning = crash_meaning(True, rc, gpu_lost, itself)
+     if meaning is None or env.get("APK_STARTER_FROM_WINDOW"):
+         return
+     from . import install_request
+diff --git a/src/apk_starter/gui_model.py b/src/apk_starter/gui_model.py
+index 6d61ddf..fd45dbd 100644
+--- a/src/apk_starter/gui_model.py
++++ b/src/apk_starter/gui_model.py
+@@ -147,10 +147,10 @@ def details_layout(width: int) -> int:
+ SIGNALS = {6: "SIGABRT", 9: "SIGKILL", 11: "SIGSEGV", 15: "SIGTERM"}
+ 
+ 
+-def crash_meaning(exited: bool, status: int, gpu_lost: bool = False) -> str | None:
++def crash_meaning(exited: bool, status: int, gpu_lost: bool = False, itself: bool = False) -> str | None:
+     """What the end of an app means (Spec 14), None for a normal end: exit 0 or SIGTERM. `status` is the exit code
+     of `apk-starter PACKAGE` (128+N when ATL died of signal N) or, if it did not exit, its signal; `gpu_lost`: the
+-    graphics driver had reported a lost GPU."""
++    graphics driver had reported a lost GPU; `itself`: the app called System.exit()."""
+     signal = None if exited else status
+     if exited and 128 < status < 128 + 65:
+         signal = status - 128
+@@ -162,7 +162,7 @@ def crash_meaning(exited: bool, status: int, gpu_lost: bool = False) -> str | No
+     if signal is None:
+         if status == 10:
+             return _("Exit code 10: crash (an exception the app did not catch)")
+-        if status == 1:
++        if status == 1 and not itself:
+             return _("Exit code 1: a function that ATL does not support yet")
+         return _("Exit code {code}: the app ended itself with this code").format(code=status)
+     if signal == 11:
+diff --git a/src/apk_starter/run.py b/src/apk_starter/run.py
+index de662d0..942d460 100644
+--- a/src/apk_starter/run.py
++++ b/src/apk_starter/run.py
+@@ -28,6 +28,7 @@ MAX_RESTARTS = 5        # per start, against an app that restarts in a loop
+ # status: ART's line for a fatal signal (runtime_common.cc HandleUnexpectedSignalCommonDump; when the dump itself
+ # faults, the handler is re-entered and hard-exits with status 1), and the graphics driver losing the GPU.
+ FATAL_SIGNAL_RE = re.compile(rb"Fatal signal (\d{1,2}) \(SIG")
++SELF_EXIT_RE = re.compile(rb"System\.exit called, status: \d+")      # ART: the app itself asked for the end
+ GPU_LOST_RE = re.compile(rb"VK_ERROR_DEVICE_LOST|GPU faulted or hung")
+ SCAN_OVERLAP = 64       # a line split between two reads
+ 
+@@ -97,7 +98,8 @@ def run_atl(cmd: list[str], env: dict[str, str], log: Path | None, header: dict[
+             ended: dict | None = None, confine: Callable[[], None] | None = None,
+             renew: Callable[[], tuple[dict[str, str], Callable[[], None] | None]] | None = None) -> int:
+     """ATL's exit status (128+N for signal N, also when ART reported a fatal signal N and then hard-exited);
+-    `ended` gets "gpu_lost": True if the graphics driver reported a lost GPU;
++    `ended` gets "gpu_lost": True if the graphics driver reported a lost GPU, and "itself": True if
++    the app called System.exit();
+     `confine` runs in the new process before ATL (confine.py);
+     `renew` gives the environment and `confine` anew when the app starts again: the user may have allowed more."""
+     logf = None
+@@ -128,6 +130,8 @@ def run_atl(cmd: list[str], env: dict[str, str], log: Path | None, header: dict[
+         rc = -seen["signal"]
+     if ended is not None and seen.get("gpu_lost"):
+         ended["gpu_lost"] = True
++    if ended is not None and seen.get("itself"):
++        ended["itself"] = True
+     sig_name = None
+     if rc < 0:
+         try:
+@@ -201,6 +205,8 @@ def _run_once(cmd: list[str], env: dict[str, str], log: Path | None, logf, seen:
+                 seen.setdefault("signal", int(m.group(1)))
+             if GPU_LOST_RE.search(text):
+                 seen["gpu_lost"] = True
++            if SELF_EXIT_RE.search(text):
++                seen["itself"] = True
+             tail = text[-SCAN_OVERLAP:]
+         rc = proc.wait()
+     finally:
+diff --git a/tests/test_gui_model.py b/tests/test_gui_model.py
+index 13b5226..62b62ca 100644
+--- a/tests/test_gui_model.py
++++ b/tests/test_gui_model.py
+@@ -106,6 +106,7 @@ def test_crash_meaning_only_for_real_crashes():
+     assert crash_meaning(True, 0) is None and crash_meaning(True, 128 + 15) is None and crash_meaning(False, 15) is None
+     assert "10" in crash_meaning(True, 10) and "ATL" in crash_meaning(True, 1)
+     assert "3" in crash_meaning(True, 3)
++    assert "itself" in crash_meaning(True, 1, itself=True) and crash_meaning(True, 0, itself=True) is None
+     assert crash_meaning(True, 128 + 11).startswith("SIGSEGV") and crash_meaning(False, 6).startswith("SIGABRT")
+     assert "memory" in crash_meaning(True, 128 + 9)
+     assert "GPU" in crash_meaning(True, 128 + 11, gpu_lost=True) and crash_meaning(True, 0, gpu_lost=True) is None

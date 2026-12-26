@@ -1,0 +1,39 @@
+From 8e5e37618c77f380561dfbcf54aa8676469dde10 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 07:15:54 +0000
+Subject: [PATCH] SSLContext TLSv1 and TLSv1.1 talk TLSv1.2, as on Android,
+ where the native library lacks the old versions
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../java/com/wolfssl/provider/jsse/WolfSSLProvider.java  | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLProvider.java b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLProvider.java
+index e9271ace..55f67493 100644
+--- a/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLProvider.java
++++ b/external/wolfssljni/src/java/com/wolfssl/provider/jsse/WolfSSLProvider.java
+@@ -119,13 +119,22 @@ public final class WolfSSLProvider extends Provider {
+                 "com.wolfssl.provider.jsse.WolfSSLKeyManager");
+ 
+         /* TLS connection Contexts */
++        /* On Android a "TLSv1" or "TLSv1.1" context also talks TLSv1.2
++         * (Conscrypt's NativeCrypto.TLSV1_PROTOCOLS), so without the old
++         * versions in the native library TLSv1.2 remains */
+         if (WolfSSL.TLSv1Enabled()) {
+             put("SSLContext.TLSv1",
+                     "com.wolfssl.provider.jsse.WolfSSLContext$TLSV1_Context");
++        } else if (WolfSSL.TLSv12Enabled()) {
++            put("SSLContext.TLSv1",
++                    "com.wolfssl.provider.jsse.WolfSSLContext$TLSV12_Context");
+         }
+         if (WolfSSL.TLSv11Enabled()) {
+             put("SSLContext.TLSv1.1",
+                     "com.wolfssl.provider.jsse.WolfSSLContext$TLSV11_Context");
++        } else if (WolfSSL.TLSv12Enabled()) {
++            put("SSLContext.TLSv1.1",
++                    "com.wolfssl.provider.jsse.WolfSSLContext$TLSV12_Context");
+         }
+         if (WolfSSL.TLSv12Enabled()) {
+             put("SSLContext.TLSv1.2",

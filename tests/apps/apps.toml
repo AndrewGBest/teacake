@@ -1061,3 +1061,23 @@ name = "Little File Explorer"
 package = "com.martinmimigames.simplefileexplorer"
 kind = "tool"
 steps = ["see Alarms", "tap 98 10", "see New folder", "tap 94 30", "see Enter folder name"]
+
+# brings a newer Commons Codec than the one of the engine
+[[app]]
+name = "Syncthing-Lite"
+package = "com.github.catfriend1.syncthinglite"
+kind = "tool"
+steps = ["see Welcome to Syncthing", "tap 93 96", "see Enter a Syncthing device ID"]
+
+# asks for the connection type "TLSv1" by name
+[[app]]
+name = "Nomad"
+package = "com.dfa.hubzilla_android"
+kind = "tool"
+steps = ["see hub", "wait 3", "see hub"]
+
+[[app]]
+name = "Lexica"
+package = "com.serwylo.lexica"
+kind = "game"
+steps = ["see New Game", "tap 40 82", "see Words|Score|Time|0/\\d"]

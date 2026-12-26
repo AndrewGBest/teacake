@@ -1,0 +1,76 @@
+From aa7635ea4eaa17c0c5448cf28b2522e925ee9ebc Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 07:29:44 +0000
+Subject: [PATCH] An app's own copy of Apache HTTP, Commons, JUnit or Hamcrest
+ comes before the boot class path's
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ art/runtime/class_linker.cc | 32 ++++++++++++++++++++++++++++++--
+ 1 file changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/art/runtime/class_linker.cc b/art/runtime/class_linker.cc
+index 5bb451dd..3e1ea7cb 100644
+--- a/art/runtime/class_linker.cc
++++ b/art/runtime/class_linker.cc
+@@ -2721,6 +2721,25 @@ bool ClassLinker::FindClassInSharedLibraries(ScopedObjectAccessAlreadyRunnable&
+   return true;
+ }
+ 
++// Libraries on this boot class path that Android apps do not see there: org.apache.http.legacy (with
++// its copies of Commons Codec and Commons Logging) and the test libraries are shared libraries on
++// Android, which an app only gets if its manifest asks, and Hamcrest is not there at all. An app that
++// brings its own, often newer, copy must get that one, so class loaders look here last for them.
++static bool IsOptionalPlatformClass(const char* descriptor) {
++  static constexpr const char* kPrefixes[] = {
++      "Lorg/apache/commons/", "Lorg/apache/http/", "Ljunit/", "Lorg/hamcrest/",
++  };
++  if (descriptor[0] != 'L' || (descriptor[1] != 'o' && descriptor[1] != 'j')) {
++    return false;
++  }
++  for (const char* prefix : kPrefixes) {
++    if (strncmp(descriptor, prefix, strlen(prefix)) == 0) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ bool ClassLinker::FindClassInBaseDexClassLoader(ScopedObjectAccessAlreadyRunnable& soa,
+                                                 Thread* self,
+                                                 const char* descriptor,
+@@ -2729,7 +2748,10 @@ bool ClassLinker::FindClassInBaseDexClassLoader(ScopedObjectAccessAlreadyRunnabl
+                                                 /*out*/ ObjPtr<mirror::Class>* result) {
+   // Termination case: boot class loader.
+   if (IsBootClassLoader(soa, class_loader.Get())) {
+-    *result = FindClassInBootClassLoaderClassPath(self, descriptor, hash);
++    // FindClass() asks the boot class path for an optional class once no class loader has it.
++    *result = IsOptionalPlatformClass(descriptor)
++        ? nullptr
++        : FindClassInBootClassLoaderClassPath(self, descriptor, hash);
+     return true;
+   }
+ 
+@@ -2767,7 +2789,9 @@ bool ClassLinker::FindClassInBaseDexClassLoader(ScopedObjectAccessAlreadyRunnabl
+     //    - shared libraries
+     //    - class loader dex files
+     //    - parent
+-    *result = FindClassInBootClassLoaderClassPath(self, descriptor, hash);
++    *result = IsOptionalPlatformClass(descriptor)
++        ? nullptr
++        : FindClassInBootClassLoaderClassPath(self, descriptor, hash);
+     if (*result != nullptr) {
+       return true;  // The class is part of the boot class path.
+     }
+@@ -2944,6 +2968,10 @@ ObjPtr<mirror::Class> ClassLinker::FindClass(Thread* self,
+     ScopedObjectAccessUnchecked soa(self);
+     bool known_hierarchy =
+         FindClassInBaseDexClassLoader(soa, self, descriptor, hash, class_loader, &result_ptr);
++    if (known_hierarchy && result_ptr == nullptr && !self->IsExceptionPending() &&
++        IsOptionalPlatformClass(descriptor)) {
++      result_ptr = FindClassInBootClassLoaderClassPath(self, descriptor, hash);
++    }
+     if (result_ptr != nullptr) {
+       // The chain was understood and we found the class. We still need to add the class to
+       // the class table to protect from racy programs that can try and redefine the path list
