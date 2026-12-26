@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 163 of 163 on x86 and 160 of 160 on ARM.
+Working now: 172 of 172 on x86 and 169 of 169 on ARM.
 
 ## Tools
 
@@ -56,6 +56,7 @@ Working now: 163 of 163 on x86 and 160 of 160 on ARM.
 | KeePassDX | 4.6.2 | works | works |
 | KISS Launcher | 3.30.3 | works | works |
 | LimeLog | 1.24.0 | works | works |
+| Little File Explorer | 4.18 | works | works |
 | LocalSend | 1.19.1 | works | works |
 | LocalSend (in parts, for ARM only) | 1.19.1 | works | not tested |
 | Loop Habits | 2.3.2 | works | works |
@@ -73,9 +74,11 @@ Working now: 163 of 163 on x86 and 160 of 160 on ARM.
 | OpenCalc | 3.2.0 | works | works |
 | Openreads | 2.13.0 | works | works |
 | OpenVPN for Android | 0.7.69 | works | works |
+| PaperCraft | 0.13.4 | works | works |
 | PassVault | 2.2.5 | works | works |
 | Passwords to remember | 1.0.7 | works | works |
 | Persian Calendar | 10.2.0 | works | works |
+| phiola | 2.16 | works | works |
 | Phocid | 20261214 | works | works |
 | Reverb | 0.1.3 | works | works |
 | SatDump | 1.2.2 | works | works |
@@ -92,6 +95,7 @@ Working now: 163 of 163 on x86 and 160 of 160 on ARM.
 
 | App | Version | x86 | ARM |
 |---|---|---|---|
+| AndStatus | 62.03 | works | works |
 | Conversations | 2.21.5+free | works | works |
 | Element | 1.6.62 | works | works |
 | FluffyChat | 2.11.6 | works | works |
@@ -129,6 +133,7 @@ Working now: 163 of 163 on x86 and 160 of 160 on ARM.
 | AntennaPod (in parts) | 3.13.0 | works | not tested |
 | Auxio | 4.1.5 | works | works |
 | Fossify Gallery | 1.14.3 | works | works |
+| Helio | 3.18 | works | works |
 | Image Toolbox | 4.1.0-foss | works | works |
 | Jellyfin | 2.7.3 | works | works |
 | Karasu | 1.85.0.995 | works | works |
@@ -187,10 +192,14 @@ Working now: 163 of 163 on x86 and 160 of 160 on ARM.
 | AAAAXY | 1.8.34+20261016.4235.88c7a979 | works | works |
 | Antimine | 17.6.3 F | works | works |
 | Baby Dots | 1.10.0 | works | works |
+| Braincup | 3.9.0 | works | works |
 | Chess | v2.7.0 | works | works |
+| Collective Club Maze | first | works | works |
+| Cube Run | 2.9-beta1 | works | works |
 | Destination Sol | 2.1.0 | works | works |
 | Dolphin | 2603a | works | works |
 | DroidFish | 1.90 | works | works |
+| Flicky Bee | 1.3 | works | works |
 | FreeCell | 2.2 | works | works |
 | Freedoom | 0.4.3 | works | works |
 | Futoshiki | 1.4 | works | works |

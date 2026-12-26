@@ -1,0 +1,55 @@
+From 189997a21aab8a41fdc21138fa94a1a57c5e8ea9 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 06:59:58 +0000
+Subject: [PATCH] Measure text on worker threads without rounding glyph widths,
+ like the labels that show it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/util.c | 5 +++++
+ src/api-impl-jni/util.h | 1 +
+ 2 files changed, 6 insertions(+)
+
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 7b74a48..ee23a39 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -315,6 +315,7 @@ void atl_display_info_init(GtkWidget *window)
+ 	atl_display_info.pango_resolution = pango_cairo_context_get_resolution(context);
+ 	const cairo_font_options_t *options = pango_cairo_context_get_font_options(context);
+ 	atl_display_info.pango_font_options = options ? cairo_font_options_copy(options) : NULL;
++	atl_display_info.pango_round_glyph_positions = pango_context_get_round_glyph_positions(context);
+ #ifdef GDK_WINDOWING_WAYLAND
+ 	if (GDK_IS_WAYLAND_DISPLAY(display)) {
+ 		atl_display_info.is_wayland = TRUE;
+@@ -565,6 +566,9 @@ PangoContext *atl_pango_context(void)
+ 		if (atl_display_info.pango_resolution)
+ 			pango_cairo_context_set_resolution(context, atl_display_info.pango_resolution);
+ 		pango_cairo_context_set_font_options(context, atl_display_info.pango_font_options);
++		/* a new context rounds the width of each glyph to whole pixels; a text measured like that does not fit
++		 * the label that shows it (React Native measures on its own threads) */
++		pango_context_set_round_glyph_positions(context, atl_display_info.pango_round_glyph_positions);
+ 		g_private_set(&thread_pango_context, context);
+ 	}
+ 	static GPrivate thread_app_fonts;
+@@ -595,6 +599,7 @@ PangoContext *atl_pango_context_hinted(void)
+ 		pango_context_set_language(context, pango_context_get_language(base));
+ 		pango_cairo_context_set_resolution(context, pango_cairo_context_get_resolution(base));
+ 		pango_cairo_context_set_font_options(context, options);
++		pango_context_set_round_glyph_positions(context, pango_context_get_round_glyph_positions(base));
+ 		cairo_font_options_destroy(options);
+ 		g_private_set(&thread_hinted_pango_context, context);
+ 	}
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index 063bcdf..4c3f136 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -98,6 +98,7 @@ struct atl_display_info {
+ 	int scale_factor; /* of the window */
+ 	double pango_resolution; /* of the window's PangoContext, for the PangoContexts of other threads */
+ 	cairo_font_options_t *pango_font_options;
++	gboolean pango_round_glyph_positions;
+ };
+ extern struct atl_display_info atl_display_info;
+ void atl_display_info_init(GtkWidget *window);
