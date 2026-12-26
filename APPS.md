@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 175 of 175 on x86 and 172 of 172 on ARM.
+Working now: 177 of 177 on x86 and 174 of 174 on ARM.
 
 ## Tools
 
@@ -59,6 +59,7 @@ Working now: 175 of 175 on x86 and 172 of 172 on ARM.
 | Little File Explorer | 4.18 | works | works |
 | LocalSend | 1.19.1 | works | works |
 | LocalSend (in parts, for ARM only) | 1.19.1 | works | not tested |
+| LoloTrans |  | not tested | not tested |
 | Loop Habits | 2.3.2 | works | works |
 | LukeLauncher | 2.0.4 | works | works |
 | MA Passwords | v2.7.0 | works | works |
@@ -103,6 +104,7 @@ Working now: 175 of 175 on x86 and 172 of 172 on ARM.
 | FluffyChat | 2.11.6 | works | works |
 | Forkgram | 13.4.7.0 | works | works |
 | K-9 Mail | 26.1 | works | works |
+| Kite | 1.0.118 | works | works |
 | Mastodon | 2.13.8 | works | works |
 | Nextcloud Talk | 25.2.1 | works | works |
 | SimpleX | 7.1.10 | works | works |
@@ -192,12 +194,14 @@ Working now: 175 of 175 on x86 and 172 of 172 on ARM.
 |---|---|---|---|
 | 2048 | 1.4.2 | works | works |
 | AAAAXY | 1.8.34+20261016.4235.88c7a979 | works | works |
+| Andropolis | 0.1.7 | works | works |
 | Antimine | 17.6.3 F | works | works |
 | Baby Dots | 1.10.0 | works | works |
 | Braincup | 3.9.0 | works | works |
 | Chess | v2.7.0 | works | works |
 | Collective Club Maze | first | works | works |
 | Cube Run | 2.9-beta1 | works | works |
+| DartsTrainer |  | not tested | not tested |
 | Destination Sol | 2.1.0 | works | works |
 | Dolphin | 2603a | works | works |
 | DroidFish | 1.90 | works | works |

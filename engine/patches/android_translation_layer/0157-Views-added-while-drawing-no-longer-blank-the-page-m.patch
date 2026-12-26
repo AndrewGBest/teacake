@@ -1,0 +1,158 @@
+From 1c55c049255991757b902c95c3132fe979c60e01 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 09:11:18 +0000
+Subject: [PATCH] Views added while drawing no longer blank the page; menus do
+ not lay out the window without end
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../views/android_view_ViewGroup.c             | 14 ++++++++++++++
+ .../views/android_view_ViewTreeObserver.c      |  2 +-
+ src/api-impl/android/view/View.java            |  9 +++++++++
+ .../android/view/ViewTreeObserver.java         | 18 ++++++++++++++++++
+ .../android/view/WindowManagerImpl.java        | 16 +++++++++++++++-
+ 5 files changed, 57 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_ViewGroup.c b/src/api-impl-jni/views/android_view_ViewGroup.c
+index 2ff53ba..3ff1386 100644
+--- a/src/api-impl-jni/views/android_view_ViewGroup.c
++++ b/src/api-impl-jni/views/android_view_ViewGroup.c
+@@ -9,6 +9,18 @@
+ #include "../generated_headers/android_view_View.h"
+ #include "../generated_headers/android_view_ViewGroup.h"
+ 
++extern int snapshot_in_progress;
++
++/* Compose adds the view of a ripple while the page is drawn. GTK then wants a layout first and would leave the page
++ * out from there on: it is drawn as it was laid out, and laid out again for the next frame. */
++static void children_changed(GtkWidget *parent)
++{
++	if (!snapshot_in_progress)
++		return;
++	atl_ensure_widget_snapshotability(parent);
++	atl_safe_gtk_widget_queue_resize(parent);
++}
++
+ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1addView(JNIEnv *env, jobject this, jlong widget, jlong child, jint index, jobject layout_params)
+ {
+ 	if (layout_params) {
+@@ -44,6 +56,7 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1addView(JNIEnv *env,
+ 	if (gtk_widget_get_parent(child_wrapper) == parent && gtk_widget_get_next_sibling(child_wrapper) == iter)
+ 		return;
+ 	gtk_widget_insert_before(child_wrapper, parent, iter);
++	children_changed(parent);
+ 	wrapper_widget_update_overflow(child_wrapper);
+ 	/* GTK only adds the parent's INSENSITIVE state on reparenting, it never clears it. A view moved
+ 	 * out of an insensitive (INVISIBLE) container would stay untouchable, so recompute the state. */
+@@ -56,6 +69,7 @@ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1addView(JNIEnv *env,
+ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1removeView(JNIEnv *env, jobject this, jlong widget, jlong child)
+ {
+ 	gtk_widget_unparent(gtk_widget_get_parent(GTK_WIDGET(_PTR(child))));
++	children_changed(GTK_WIDGET(_PTR(widget)));
+ }
+ 
+ JNIEXPORT void JNICALL Java_android_view_ViewGroup_native_1drawChildren(JNIEnv *env, jobject this, jlong widget_ptr, jlong snapshot_ptr)
+diff --git a/src/api-impl-jni/views/android_view_ViewTreeObserver.c b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+index 971932c..0acfa4d 100644
+--- a/src/api-impl-jni/views/android_view_ViewTreeObserver.c
++++ b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+@@ -23,7 +23,7 @@ static void on_global_layout_callback(GdkFrameClock *clock, jobject view_tree_ob
+ 		return;
+ 	}
+ 	_SET_LONG_FIELD(view_tree_observer, "onGlobalLayout_frame", frame);
+-	J__ViewTreeObserver__dispatchOnGlobalLayout(env, view_tree_observer);
++	J__ViewTreeObserver__onLayoutPhase(env, view_tree_observer);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+ 		(*env)->ExceptionClear(env);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 6f8814f..97e755d 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3318,6 +3318,15 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	/** Helper function to be called from GTKs LayoutManager via JNI */
+ 	@Export
+ 	private void layoutInternal(int width, int height) {
++		if (sLayoutDepth == 0) {
++			View root = this;
++			while (root.parent instanceof View)
++				root = (View)root.parent;
++			if (WindowManagerImpl.isRoot(root) && (root != this || (width == oldWidth && height == oldHeight)))
++				ViewTreeObserver.sAddedWindowLaidOut = true;
++			else
++				ViewTreeObserver.sLaidOut = true;
++		}
+ 		sLayoutDepth++;
+ 		try {
+ 			layoutInternalImpl(width, height);
+diff --git a/src/api-impl/android/view/ViewTreeObserver.java b/src/api-impl/android/view/ViewTreeObserver.java
+index 7c69bef..83deb2c 100644
+--- a/src/api-impl/android/view/ViewTreeObserver.java
++++ b/src/api-impl/android/view/ViewTreeObserver.java
+@@ -983,6 +983,24 @@ public final class ViewTreeObserver {
+ 	 * not attached to a Window or in the GONE state.
+ 	 */
+ 	@Export
++	private void onLayoutPhase() {
++		/* On AOSP each window has an observer of its own; here the windows added to the app's window (Compose's
++		 * menus) share its layout phase. One that is only laid out again in its old size is no news to the
++		 * listeners: Compose's menus listen to the page below them and update their window each time, which
++		 * lays it out again, without end. */
++		if (sAddedWindowLaidOut && !sLaidOut) {
++			sAddedWindowLaidOut = false;
++			return;
++		}
++		sAddedWindowLaidOut = false;
++		sLaidOut = false;
++		dispatchOnGlobalLayout();
++	}
++
++	/* what was laid out since the listeners were told last (View.layoutInternal()) */
++	static boolean sLaidOut;
++	static boolean sAddedWindowLaidOut;
++
+ 	public final void dispatchOnGlobalLayout() {
+ 		// NOTE: because of the use of CopyOnWriteArrayList, we *must* use an iterator to
+ 		// perform the dispatching. The iterator is a safe guard against listeners that
+diff --git a/src/api-impl/android/view/WindowManagerImpl.java b/src/api-impl/android/view/WindowManagerImpl.java
+index 3ec845f..32f1aa0 100644
+--- a/src/api-impl/android/view/WindowManagerImpl.java
++++ b/src/api-impl/android/view/WindowManagerImpl.java
+@@ -29,6 +29,7 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 
+ 		/* like AOSP's ViewRootImpl.mTraversalScheduled: a layout of the window is pending */
+ 		boolean traversalScheduled;
++		int[] place; // what native_updateViewLayout() was last called with
+ 
+ 		@Override
+ 		public android.view.ViewParent getParent() {
+@@ -197,6 +198,11 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 		});
+ 	}
+ 
++	/* the view is the root of an added window */
++	static boolean isRoot(View view) {
++		return view.parent instanceof WindowViewParent;
++	}
++
+ 	private static void show(View view, WindowManager.LayoutParams windowParams) {
+ 		/* as on AOSP, a focusable window that is not FLAG_NOT_TOUCH_MODAL takes all touches, also
+ 		 * those outside of it (Compose's popups dismiss themselves on these) */
+@@ -258,7 +264,15 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 			return;
+ 		}
+ 		native_setLook(view.gtkWidget(), windowParams.alpha, (windowParams.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0);
+-		native_updateViewLayout(view.gtkWidget(), absoluteGravity(view, windowParams), windowParams.x, windowParams.y, windowParams.width, windowParams.height);
++		/* as in AOSP's performTraversals(), a window that keeps its place and size is not laid out again:
++		 * Compose's menus update the window from their onLayout(), which would follow without end */
++		int gravity = absoluteGravity(view, windowParams);
++		int[] place = {gravity, windowParams.x, windowParams.y, windowParams.width, windowParams.height,
++		               displayFrame.width(), displayFrame.height(), view.getWidth(), view.getHeight()};
++		if (java.util.Arrays.equals(place, parent.place))
++			return;
++		parent.place = place;
++		native_updateViewLayout(view.gtkWidget(), gravity, windowParams.x, windowParams.y, windowParams.width, windowParams.height);
+ 	}
+ 
+ 	@Override

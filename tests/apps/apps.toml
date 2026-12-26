@@ -1036,7 +1036,7 @@ steps = ["see GET STARTED", "tap LEARN MORE", "wait 2", "see AndStatus"]
 name = "Flicky Bee"
 package = "org.lettucepie.flickybee"
 kind = "game"
-steps = ["see Distance", "tap 50 60", "wait 8", "see Score"]
+steps = ["see Options", "tap 50 60", "wait 8", "gone Options"]
 
 [[app]]
 name = "Collective Club Maze"
@@ -1095,3 +1095,15 @@ name = "Kite"
 package = "app.kite"
 kind = "communication"
 steps = ["see Manage accounts"]
+
+[[app]]
+name = "LoloTrans"
+package = "de.lolo.lolotrans"
+kind = "tool"
+steps = ["see Accessibility service", "tap 95 80", "see Portuguese", "tap Portuguese", "gone Dutch", "see Accessibility service"]
+
+[[app]]
+name = "DartsTrainer"
+package = "eu.dartstrainer.app.twa"
+kind = "game"
+steps = ["see Double out|Add player"]

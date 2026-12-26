@@ -1,0 +1,76 @@
+From 27cd1401839d5f5fa2a2d799a937199ac5bce371 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 08:52:40 +0000
+Subject: [PATCH] Web pages packed as apps open in their own window; no layout
+ during a text view's constructor
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/ContextImpl.java          | 3 +++
+ src/api-impl/android/content/pm/PackageParser.java | 7 +++++++
+ src/api-impl/android/widget/TextView.java          | 5 +++++
+ 3 files changed, 15 insertions(+)
+
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index 11a11bb..93eac62 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -364,6 +364,9 @@ public final class ContextImpl extends Context {
+ 			return null;
+ 		boolean web = "http".equals(scheme) || "https".equals(scheme);
+ 		boolean forUs = this.atl_loaded_app.pkg.packageName.equals(intent.getPackage());
++		/* a custom tab is meant for a browser: a web page packed as an app would open itself without end */
++		if (web && !forUs && intent.hasExtra("android.support.customtabs.extra.SESSION"))
++			return null;
+ 		String className = null;
+ 		int best = 0;
+ 		for (PackageParser.Activity activity : this.atl_loaded_app.pkg.activities) {
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 00b395e..d740d9d 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -3520,6 +3520,13 @@ public class PackageParser {
+ 			}
+ 		}
+ 
++		/* A web page packed as an app (a "trusted web activity") shows its page in the custom tab of a browser app,
++		 * and without one in a tab of any browser, unless it asks for the way of Android Browser Helper that
++		 * keeps it an app: a WebView in a window of its own. There is no browser app here. */
++		if (data != null && ("android.support.customtabs.trusted.DEFAULT_URL".equals(name)
++		                     || "android.support.customtabs.trusted.FALLBACK_STRATEGY".equals(name)))
++			data.putString("android.support.customtabs.trusted.FALLBACK_STRATEGY", "webview");
++
+ 		sa.recycle();
+ 
+ 		XmlUtils.skipCurrentTag(parser);
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 28692c0..933db8a 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -115,6 +115,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 	private CharSequence mTransformed = "";
+ 	private BufferType mBufferType = BufferType.NORMAL;
+ 	private static final int ELLIPSIZE_NOT_SET = -1;
++	private boolean mFirstTextSet;
++
+ 	private static final int ELLIPSIZE_NONE = 0;
+ 	private static final int ELLIPSIZE_START = 1;
+ 	private static final int ELLIPSIZE_MIDDLE = 2;
+@@ -146,6 +148,7 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 			} else if (getClass().getClassLoader() != TextView.class.getClassLoader()) {
+ 				setText(""); // as AOSP, where every text view sets its text here: Iconify's prepare themselves in it
+ 			}
++			mFirstTextSet = true;
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_hint)) {
+ 				setHint(a.getText(com.android.internal.R.styleable.TextView_hint));
+ 			}
+@@ -1663,6 +1666,8 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 	}
+ 
+ 	public Layout getLayout() {
++		if (!mFirstTextSet)
++			return null; // as AOSP: apps' setText(), called from the constructor, tell by it that their own fields are not set yet
+ 		if (mParagraphText)
+ 			return paragraphLayout();
+ 		return new BoringLayout(getText(), getPaint(), getWidth(), Layout.Alignment.ALIGN_NORMAL, 1, 0, new BoringLayout.Metrics(), false);

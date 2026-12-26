@@ -1,0 +1,161 @@
+From 90766fef3f0a5a12137bb6f7edd55561fa76ac69 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 09:20:11 +0000
+Subject: [PATCH] Open menus cause no layouts any more
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../views/android_view_ViewTreeObserver.c     |  4 ++-
+ src/api-impl/android/view/View.java           |  6 ++--
+ .../android/view/ViewTreeObserver.java        | 29 +++++++++----------
+ .../android/view/WindowManagerGlobal.java     |  6 ++++
+ .../android/view/WindowManagerImpl.java       |  8 +++--
+ 5 files changed, 30 insertions(+), 23 deletions(-)
+
+diff --git a/src/api-impl-jni/views/android_view_ViewTreeObserver.c b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+index 0acfa4d..465c145 100644
+--- a/src/api-impl-jni/views/android_view_ViewTreeObserver.c
++++ b/src/api-impl-jni/views/android_view_ViewTreeObserver.c
+@@ -13,6 +13,8 @@ static gboolean request_layout_phase(GtkWidget *window, GdkFrameClock *clock, gp
+ static void on_global_layout_callback(GdkFrameClock *clock, jobject view_tree_observer)
+ {
+ 	JNIEnv *env = get_jni_env();
++	if (!J__ViewTreeObserver__isLayoutNews(env, view_tree_observer))
++		return;
+ 	/* On AOSP a layout that a listener requests is done in the next frame, after this one is drawn. GTK does it
+ 	 * right away and tells the listeners again: one that requests a layout each time (SuperTuxKart, for its
+ 	 * SurfaceView) would keep the window from being drawn at all. So they are told once in each frame, and the
+@@ -23,7 +25,7 @@ static void on_global_layout_callback(GdkFrameClock *clock, jobject view_tree_ob
+ 		return;
+ 	}
+ 	_SET_LONG_FIELD(view_tree_observer, "onGlobalLayout_frame", frame);
+-	J__ViewTreeObserver__onLayoutPhase(env, view_tree_observer);
++	J__ViewTreeObserver__dispatchOnGlobalLayout(env, view_tree_observer);
+ 	if ((*env)->ExceptionCheck(env)) {
+ 		(*env)->ExceptionDescribe(env);
+ 		(*env)->ExceptionClear(env);
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index 97e755d..9868dbb 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -3207,7 +3207,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 	protected void onLayout(boolean changed, int l, int t, int r, int b) {}
+ 
+ 	private boolean layouted = false;
+-	private boolean in_layout = false;
++	boolean in_layout = false;
+ 
+ 	/* AOSP View.setFrame(): sets the view's bounds and tells whether they changed. ATL calls onSizeChanged() from its
+ 	 * own layout path (after GTK has allocated the widget), not from here. */
+@@ -3322,9 +3322,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
+ 			View root = this;
+ 			while (root.parent instanceof View)
+ 				root = (View)root.parent;
+-			if (WindowManagerImpl.isRoot(root) && (root != this || (width == oldWidth && height == oldHeight)))
+-				ViewTreeObserver.sAddedWindowLaidOut = true;
+-			else
++			if (!WindowManagerImpl.isRoot(root) || (root == this && (width != oldWidth || height != oldHeight)))
+ 				ViewTreeObserver.sLaidOut = true;
+ 		}
+ 		sLayoutDepth++;
+diff --git a/src/api-impl/android/view/ViewTreeObserver.java b/src/api-impl/android/view/ViewTreeObserver.java
+index 83deb2c..0799e94 100644
+--- a/src/api-impl/android/view/ViewTreeObserver.java
++++ b/src/api-impl/android/view/ViewTreeObserver.java
+@@ -978,29 +978,26 @@ public final class ViewTreeObserver {
+ 	}
+ 
+ 	/**
+-	 * Notifies registered listeners that a global layout happened. This can be called
+-	 * manually if you are forcing a layout on a View or a hierarchy of Views that are
+-	 * not attached to a Window or in the GONE state.
++	 * On AOSP each window has an observer of its own; here the windows added to the app's window (Compose's menus)
++	 * share its layout phase. One that is only laid out again in its old size is no news to the listeners: Compose's
++	 * menus listen to the page below them and update their window each time, which lays it out again, without end.
+ 	 */
+ 	@Export
+-	private void onLayoutPhase() {
+-		/* On AOSP each window has an observer of its own; here the windows added to the app's window (Compose's
+-		 * menus) share its layout phase. One that is only laid out again in its old size is no news to the
+-		 * listeners: Compose's menus listen to the page below them and update their window each time, which
+-		 * lays it out again, without end. */
+-		if (sAddedWindowLaidOut && !sLaidOut) {
+-			sAddedWindowLaidOut = false;
+-			return;
+-		}
+-		sAddedWindowLaidOut = false;
++	private boolean isLayoutNews() {
++		boolean news = sLaidOut || !WindowManagerGlobal.getInstance().hasViews();
+ 		sLaidOut = false;
+-		dispatchOnGlobalLayout();
++		return news;
+ 	}
+ 
+-	/* what was laid out since the listeners were told last (View.layoutInternal()) */
++	/* a layout since the listeners were told last, but for the one above (View.layoutInternal()) */
+ 	static boolean sLaidOut;
+-	static boolean sAddedWindowLaidOut;
+ 
++	/**
++	 * Notifies registered listeners that a global layout happened. This can be called
++	 * manually if you are forcing a layout on a View or a hierarchy of Views that are
++	 * not attached to a Window or in the GONE state.
++	 */
++	@Export
+ 	public final void dispatchOnGlobalLayout() {
+ 		// NOTE: because of the use of CopyOnWriteArrayList, we *must* use an iterator to
+ 		// perform the dispatching. The iterator is a safe guard against listeners that
+diff --git a/src/api-impl/android/view/WindowManagerGlobal.java b/src/api-impl/android/view/WindowManagerGlobal.java
+index 2ac4508..f9e2774 100644
+--- a/src/api-impl/android/view/WindowManagerGlobal.java
++++ b/src/api-impl/android/view/WindowManagerGlobal.java
+@@ -47,6 +47,12 @@ public class WindowManagerGlobal {
+ 		}
+ 	}
+ 
++	boolean hasViews() {
++		synchronized (mLock) {
++			return !mViews.isEmpty();
++		}
++	}
++
+ 	void viewAdded(View view) {
+ 		synchronized (mLock) {
+ 			mViews.add(view);
+diff --git a/src/api-impl/android/view/WindowManagerImpl.java b/src/api-impl/android/view/WindowManagerImpl.java
+index 32f1aa0..d6d6abd 100644
+--- a/src/api-impl/android/view/WindowManagerImpl.java
++++ b/src/api-impl/android/view/WindowManagerImpl.java
+@@ -229,7 +229,10 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 	@Override
+ 	public void updateViewLayout(View view, android.view.ViewGroup.LayoutParams params) {
+ 		Slog.v(TAG, "updateViewLayout(" + view + ", " + params + ") called");
+-		view.setLayoutParams(params);
++		if (view.in_layout)
++			view.applyLayoutParams(params); // AOSP does not lay out a window again that asks for it in its own layout, as Compose's menus do
++		else
++			view.setLayoutParams(params);
+ 		/* as on AOSP (ViewRootImpl.setLayoutParams() -> scheduleTraversals()), the window is measured
+ 		 * and placed later, not within this call: Compose's popups call it from their own layout pass,
+ 		 * which a measure here re-enters ("performMeasureAndLayout called during measure layout") */
+@@ -252,10 +255,10 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 	private static void performUpdateViewLayout(View view) {
+ 		Rect displayFrame = new Rect();
+ 		view.getWindowVisibleDisplayFrame(displayFrame);
+-		view.internalSetDefaultMeasureSpec(View.MeasureSpec.AT_MOST | displayFrame.width(), View.MeasureSpec.AT_MOST | displayFrame.height());
+ 		WindowManager.LayoutParams windowParams = (WindowManager.LayoutParams)view.getLayoutParams();
+ 		WindowViewParent parent = (WindowViewParent)view.parent;
+ 		if (parent.unseen) {
++			view.internalSetDefaultMeasureSpec(View.MeasureSpec.AT_MOST | displayFrame.width(), View.MeasureSpec.AT_MOST | displayFrame.height());
+ 			parent.unseen = isUnseen(windowParams);
+ 			if (parent.unseen)
+ 				layoutUnseen(view, parent);
+@@ -272,6 +275,7 @@ public class WindowManagerImpl implements WindowManager, ViewManager {
+ 		if (java.util.Arrays.equals(place, parent.place))
+ 			return;
+ 		parent.place = place;
++		view.internalSetDefaultMeasureSpec(View.MeasureSpec.AT_MOST | displayFrame.width(), View.MeasureSpec.AT_MOST | displayFrame.height());
+ 		native_updateViewLayout(view.gtkWidget(), gravity, windowParams.x, windowParams.y, windowParams.width, windowParams.height);
+ 	}
+ 
