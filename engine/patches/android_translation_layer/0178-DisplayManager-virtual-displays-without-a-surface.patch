@@ -1,0 +1,149 @@
+From e0122e7abfe465bc58760ed98a7f025c149a5bab Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 15:17:53 +0000
+Subject: [PATCH] DisplayManager: virtual displays without a surface
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../hardware/display/DisplayManager.java      | 12 ++--
+ .../hardware/display/VirtualDisplay.java      | 56 ++++++++++++++++++-
+ src/api-impl/android/view/Display.java        |  2 +-
+ 3 files changed, 61 insertions(+), 9 deletions(-)
+
+diff --git a/src/api-impl/android/hardware/display/DisplayManager.java b/src/api-impl/android/hardware/display/DisplayManager.java
+index c5f9a55..522cce5 100644
+--- a/src/api-impl/android/hardware/display/DisplayManager.java
++++ b/src/api-impl/android/hardware/display/DisplayManager.java
+@@ -142,8 +142,8 @@ public final class DisplayManager {
+ 
+ 	/* AOSP DisplayManager.createVirtualDisplay(): VirtualDisplayConfig.Builder checks the arguments, then
+ 	 * DisplayManagerGlobal.createVirtualDisplayWrapper() returns null when the display service gives no display
+-	 * id ("Could not create virtual display"); ATL has no display service that creates virtual displays (as
+-	 * MediaProjection.createVirtualDisplay()) */
++	 * id ("Could not create virtual display"). ATL has no display service that draws into a surface, but a display
++	 * without one shows nothing on Android either (VirtualDisplay) */
+ 	public VirtualDisplay createVirtualDisplay(String name, int width, int height, int densityDpi,
+ 	                                           android.view.Surface surface, int flags) {
+ 		return createVirtualDisplay(name, width, height, densityDpi, surface, flags, null, null);
+@@ -164,12 +164,14 @@ public final class DisplayManager {
+ 		if (densityDpi <= 0) {
+ 			throw new IllegalArgumentException("Virtual display density must be positive");
+ 		}
++		if (surface == null)
++			return VirtualDisplay.createOff(name, width, height, densityDpi);
+ 		android.util.Log.e("DisplayManager", "Could not create virtual display: " + name);
+ 		return null;
+ 	}
+ 
+ 	/* AOSP DisplayManager.createVirtualDisplay(VirtualDisplayConfig, Handler, Callback): same outcome as the
+-	 * argument variant (the config was already checked by its Builder), no display service -> null */
++	 * argument variant (the config was already checked by its Builder) */
+ 	public VirtualDisplay createVirtualDisplay(VirtualDisplayConfig config) {
+ 		return createVirtualDisplay(config, null, null);
+ 	}
+@@ -178,8 +180,8 @@ public final class DisplayManager {
+ 		if (config == null) {
+ 			throw new IllegalArgumentException("config must not be null");
+ 		}
+-		android.util.Log.e("DisplayManager", "Could not create virtual display: " + config.getName());
+-		return null;
++		return createVirtualDisplay(config.getName(), config.getWidth(), config.getHeight(), config.getDensityDpi(),
++		                            config.getSurface(), config.getFlags(), callback, handler);
+ 	}
+ 
+ 	/* AOSP DisplayManager.MATCH_CONTENT_FRAMERATE_* */
+diff --git a/src/api-impl/android/hardware/display/VirtualDisplay.java b/src/api-impl/android/hardware/display/VirtualDisplay.java
+index 8ce78a6..829711c 100644
+--- a/src/api-impl/android/hardware/display/VirtualDisplay.java
++++ b/src/api-impl/android/hardware/display/VirtualDisplay.java
+@@ -1,16 +1,64 @@
+ package android.hardware.display;
+ 
++import android.util.DisplayMetrics;
+ import android.view.Display;
+ import android.view.Surface;
++import java.util.concurrent.atomic.AtomicInteger;
+ 
+-/* AOSP core/java/android/hardware/display/VirtualDisplay.java. ATL's display service creates no virtual
+- * displays (MediaProjection never exists, see MediaProjectionManager.getMediaProjection()), so no instance
+- * is handed out; the members keep AOSP's local state without DisplayManagerGlobal. */
++/* AOSP core/java/android/hardware/display/VirtualDisplay.java. ATL composes no second display, so the only
++ * virtual displays are those without a surface, which show nothing on Android either: apps use them to create
++ * views (WebViews, mostly) before there is an activity. The members keep AOSP's local state without
++ * DisplayManagerGlobal. */
+ public final class VirtualDisplay {
+ 	private final Display mDisplay;
+ 	private Object mToken;
+ 	private Surface mSurface;
+ 
++	/* a private display without a surface: its state is off (AOSP VirtualDisplayAdapter) */
++	private static final class OffDisplay extends Display {
++		private static final AtomicInteger sNextId = new AtomicInteger(DEFAULT_DISPLAY + 2); // AOSP: the ids after the built-in displays
++
++		private final int mId = sNextId.getAndIncrement();
++		private final String mName;
++		private int mWidth;
++		private int mHeight;
++		private int mDensityDpi;
++
++		OffDisplay(String name, int width, int height, int densityDpi) {
++			mName = name;
++			set(width, height, densityDpi);
++		}
++
++		void set(int width, int height, int densityDpi) {
++			mWidth = width;
++			mHeight = height;
++			mDensityDpi = densityDpi;
++		}
++
++		@Override public int getDisplayId() { return mId; }
++		@Override public String getName() { return mName; }
++		@Override public int getState() { return STATE_OFF; }
++		@Override public int getFlags() { return FLAG_PRIVATE; }
++		@Override public int getWidth() { return mWidth; }
++		@Override public int getHeight() { return mHeight; }
++		@Override public int getRawWidth() { return mWidth; }
++		@Override public int getRawHeight() { return mHeight; }
++
++		@Override
++		public void getMetrics(DisplayMetrics outMetrics) {
++			outMetrics.widthPixels = mWidth;
++			outMetrics.heightPixels = mHeight;
++			outMetrics.densityDpi = mDensityDpi;
++			outMetrics.density = mDensityDpi / (float)DisplayMetrics.DENSITY_DEFAULT;
++			outMetrics.scaledDensity = outMetrics.density;
++			outMetrics.xdpi = outMetrics.ydpi = mDensityDpi;
++		}
++	}
++
++	static VirtualDisplay createOff(String name, int width, int height, int densityDpi) {
++		return new VirtualDisplay(new OffDisplay(name, width, height, densityDpi), new Object(), null);
++	}
++
+ 	VirtualDisplay(Display display, Object token, Surface surface) {
+ 		mDisplay = display;
+ 		mToken = token;
+@@ -31,6 +79,8 @@ public final class VirtualDisplay {
+ 	}
+ 
+ 	public void resize(int width, int height, int densityDpi) {
++		if (mDisplay instanceof OffDisplay)
++			((OffDisplay)mDisplay).set(width, height, densityDpi);
+ 	}
+ 
+ 	public void release() {
+diff --git a/src/api-impl/android/view/Display.java b/src/api-impl/android/view/Display.java
+index 898e01b..06c4420 100644
+--- a/src/api-impl/android/view/Display.java
++++ b/src/api-impl/android/view/Display.java
+@@ -6,7 +6,7 @@ import android.graphics.Rect;
+ import android.util.DisplayMetrics;
+ 
+ @Export
+-public final class Display {
++public class Display /* final in AOSP; VirtualDisplay has one of its own */ {
+ 	// constants of API 36 that native code and reflection look up by name
+ 	public static final int FLAG_PRESENTATION = 8;
+ 	public static final int FLAG_PRIVATE = 4;

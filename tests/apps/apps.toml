@@ -1167,3 +1167,15 @@ name = "Focus"
 package = "com.focus.launcher"
 kind = "tool"
 steps = ["see Reclaim your time", "tap 50 66", "see Finish setting up"]
+
+[[app]]
+name = "Grace Launcher"
+package = "com.galaxyrio.gracelauncher"
+kind = "tool"
+steps = ["see Home screen", "tap App list", "gone Widget screen"]
+
+[[app]]
+name = "AELF"
+package = "co.epitre.aelf_lectures"
+kind = "reading"
+steps = ["see AUJOURD"]

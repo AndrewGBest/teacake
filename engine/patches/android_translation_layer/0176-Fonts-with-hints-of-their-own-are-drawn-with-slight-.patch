@@ -1,0 +1,55 @@
+From ce87c98f4b718f768fdbf0d5699acc285c31cbd0 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 14:48:42 +0000
+Subject: [PATCH] Fonts with hints of their own are drawn with slight hinting:
+ whole letters, even spacing
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/graphics/android_graphics_Paint.c | 4 ++--
+ src/api-impl-jni/util.c                            | 9 ++++++---
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl-jni/graphics/android_graphics_Paint.c b/src/api-impl-jni/graphics/android_graphics_Paint.c
+index 3160f4d..b536cfa 100644
+--- a/src/api-impl-jni/graphics/android_graphics_Paint.c
++++ b/src/api-impl-jni/graphics/android_graphics_Paint.c
+@@ -578,8 +578,8 @@ static bool font_has_own_hinting(PangoFont *font)
+ /* The PangoContext to draw the paint's text in the font desc with. Android's Skia loads glyphs with FreeType with
+  * hinting for HINTING_ON (the default, SkFontHinting::kNormal: FT_LOAD_TARGET_NORMAL) but never with the autohinter
+  * (FT_LOAD_NO_AUTOHINT, SkFontHost_FreeType.cpp), and without hinting for HINTING_OFF. ATL draws text without hinting
+- * (main.c); with HINTING_ON a font that hints itself is drawn with a context with full hinting (FT_LOAD_TARGET_NORMAL
+- * in cairo), a font without hints stays unhinted. The font is the one Pango chooses for the description on top of the
++ * (main.c); with HINTING_ON a font that hints itself is drawn with a context with slight hinting (see
++ * atl_pango_context_hinted()), a font without hints stays unhinted. The font is the one Pango chooses for the description on top of the
+  * context's (as a PangoLayout does: without a family that is Roboto, the default font); the answer is kept in the
+  * paint for that description. */
+ PangoContext *android_paint_pango_context(struct AndroidPaint *paint, const PangoFontDescription *desc)
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index 2fcbbe6..3476a86 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -689,8 +689,11 @@ PangoContext *atl_pango_context(void)
+ 
+ static GPrivate thread_hinted_pango_context = G_PRIVATE_INIT(g_object_unref);
+ 
+-/* Like atl_pango_context(), with the same font map, resolution and font options, but full hinting: for the text of
+- * a Paint with HINTING_ON in a font that hints itself (android_paint_pango_context()) */
++/* Like atl_pango_context(), with the same font map, resolution and font options, but slight hinting: for the text of
++ * a Paint with HINTING_ON in a font that hints itself (android_paint_pango_context()). With full or medium hinting
++ * GTK 4.24 puts each glyph at whole pixels and cuts the right edge of some (the n of "Home screen" in Josefin Sans,
++ * Grace Launcher); slight hinting moves outlines up and down only, as FreeType's interpreter for a font's own hints
++ * does on Android. */
+ PangoContext *atl_pango_context_hinted(void)
+ {
+ 	PangoContext *context = g_private_get(&thread_hinted_pango_context);
+@@ -698,7 +701,7 @@ PangoContext *atl_pango_context_hinted(void)
+ 	if (!context) {
+ 		const cairo_font_options_t *base_options = pango_cairo_context_get_font_options(base);
+ 		cairo_font_options_t *options = base_options ? cairo_font_options_copy(base_options) : cairo_font_options_create();
+-		cairo_font_options_set_hint_style(options, CAIRO_HINT_STYLE_FULL);
++		cairo_font_options_set_hint_style(options, CAIRO_HINT_STYLE_SLIGHT);
+ 		context = pango_font_map_create_context(pango_context_get_font_map(base));
+ 		pango_context_set_font_description(context, pango_context_get_font_description(base));
+ 		pango_context_set_language(context, pango_context_get_language(base));

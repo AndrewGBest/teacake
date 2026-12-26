@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 187 of 187 on x86 and 184 of 184 on ARM.
+Working now: 189 of 189 on x86 and 186 of 186 on ARM.
 
 ## Tools
 
@@ -37,7 +37,7 @@ Working now: 187 of 187 on x86 and 184 of 184 on ARM.
 | engender | 1.5.1 | works | works |
 | Etar | 1.0.59 | works | works |
 | Ferngeist | 1.8.4 | works | works |
-| Focus |  | not tested | not tested |
+| Focus | 1.1.128 | works | works |
 | Fossify Calculator | 1.4.0 | works | works |
 | Fossify Calendar | 1.12.2 | works | works |
 | Fossify Clock | 1.6.0 | works | works |
@@ -45,6 +45,7 @@ Working now: 187 of 187 on x86 and 184 of 184 on ARM.
 | Fossify Notes | 1.7.0 | works | works |
 | GeoNotes | 1.8.0 | works | works |
 | GitNex | 15.1.0 | works | works |
+| Grace Launcher |  | not tested | not tested |
 | Guitar Fretboard Trainer | 1.1 | works | works |
 | GymMane | 2.9.0 | works | works |
 | Home Assistant (with Google services) | 2026.12.3-full | works | works |
@@ -74,7 +75,7 @@ Working now: 187 of 187 on x86 and 184 of 184 on ARM.
 | Muzei | 3.7.1 | works | works |
 | Nextcloud | 35.1.1 | works | works |
 | Nomad | 0.8.16 | works | works |
-| Noto |  | not tested | not tested |
+| Noto | 2.2.3 | works | works |
 | Obtainium | 1.7.4 | works | works |
 | OpenCalc | 3.2.0 | works | works |
 | Openreads | 2.13.0 | works | works |

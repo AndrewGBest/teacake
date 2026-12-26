@@ -1,0 +1,27 @@
+From 512735c2e38b4094b2da368600793fee3846318d Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 15:04:14 +0000
+Subject: [PATCH] View: draw a view again that was scaled to nothing
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/views/android_view_View.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 5ae0cda..b79ddfb 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -1346,7 +1346,11 @@ JNIEXPORT void JNICALL Java_android_view_View_native_1layout(JNIEnv *env, jobjec
+ 	GskTransform *transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(allocation.x, allocation.y));
+ 	/* a matrix without inverse (scale 0) draws nothing, but AOSP hit-tests the view as if it had no matrix
+ 	 * (View.getInverseMatrix() falls back to the identity); GTK would invert it to NaN and pick the view anywhere */
++	gboolean was_singular = wrapper->singular_matrix;
+ 	wrapper->singular_matrix = wrapper->jobj && _GET_BOOL_FIELD(wrapper->jobj, "hasTransform") && (atl_view_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleX")) == 0 || atl_view_scale(_GET_FLOAT_FIELD(wrapper->jobj, "scaleY")) == 0);
++	/* GTK keeps what a widget drew when only its transform changes; for a view that was scaled to nothing that is nothing */
++	if (wrapper->singular_matrix != was_singular)
++		gtk_widget_queue_draw(widget);
+ 	if (wrapper->singular_matrix) {
+ 		gsk_transform_unref(transform);
+ 		transform = gsk_transform_translate(NULL, &GRAPHENE_POINT_INIT(l, t));

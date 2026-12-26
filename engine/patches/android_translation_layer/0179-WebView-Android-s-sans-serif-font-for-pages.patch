@@ -1,0 +1,131 @@
+From f0f31dcd797e3ac3c3e77702b6b8cc0d0384785a Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 15:21:46 +0000
+Subject: [PATCH] WebView: Android's sans-serif font for pages
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ meson.build                                   |  6 +++--
+ .../widgets/android_webkit_WebView.c          |  3 +++
+ src/api-impl/android/webkit/WebSettings.java  |  9 ++++++--
+ src/webext/atl_webext.c                       | 23 +++++++++++++++++++
+ 4 files changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index e85528e..5d39300 100644
+--- a/meson.build
++++ b/meson.build
+@@ -224,9 +224,10 @@ subdir('protocol')
+ webext_dir = get_option('libdir') / 'android_translation_layer/webext'
+ # ATL finds its data, its WebView extension and a native bridge installed with it relative to the directory of
+ # libtranslation_layer_main.so (atl_install_path()), so that the installation can be moved as a whole (AppImage)
++webext_dir_abs = get_option('prefix') / webext_dir
+ natives_dir = get_option('prefix') / get_option('libdir') / 'java/dex/android_translation_layer/natives'
+ datadir_rel = fs.relative_to(get_option('prefix') / get_option('datadir'), natives_dir)
+-webext_rel = fs.relative_to(get_option('prefix') / webext_dir, natives_dir)
++webext_rel = fs.relative_to(webext_dir_abs, natives_dir)
+ native_bridge = get_option('native_bridge')
+ if native_bridge.startswith(get_option('prefix') + '/')
+ 	native_bridge = fs.relative_to(native_bridge, natives_dir)
+@@ -427,7 +428,8 @@ shared_library('atl_media', [
+ 
+ # the web process extension of WebView (shouldInterceptRequest), loaded by WebKit's web process
+ shared_module('atl_webext', 'src/webext/atl_webext.c',
+-              dependencies: dependency('webkitgtk-web-process-extension-6.0'),
++              dependencies: [ dependency('webkitgtk-web-process-extension-6.0'), dependency('fontconfig'), dependency('dl') ],
++              c_args: '-DATL_FONTS_DIR="' + fs.relative_to(get_option('prefix') / get_option('datadir') / 'atl/fonts', webext_dir_abs) + '"',
+               install: true,
+               install_dir: webext_dir)
+ 
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index f972b1f..e7cc72d 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -2561,6 +2561,9 @@ JNIEXPORT jlong JNICALL Java_android_webkit_WebView_native_1constructor(JNIEnv *
+ 	}
+ 	WebKitSettings *settings = webkit_settings_new();
+ 	webkit_settings_set_enable_smooth_scrolling(settings, FALSE);
++	// Android's fonts; atl_webext.c brings Roboto to the web process
++	webkit_settings_set_default_font_family(settings, "Roboto");
++	webkit_settings_set_sans_serif_font_family(settings, "Roboto");
+ 	// getUserMedia() is there in Android's WebView (the page asks, onPermissionRequest() decides)
+ 	webkit_settings_set_enable_media_stream(settings, TRUE);
+ 	enable_chromium_features(settings);
+diff --git a/src/api-impl/android/webkit/WebSettings.java b/src/api-impl/android/webkit/WebSettings.java
+index 8529222..bb4e59b 100644
+--- a/src/api-impl/android/webkit/WebSettings.java
++++ b/src/api-impl/android/webkit/WebSettings.java
+@@ -296,11 +296,16 @@ public class WebSettings {
+ 		return allowFileAccessFromFileURLs;
+ 	}
+ 
++	/* Android's sans-serif is Roboto (native_constructor() has set it already); to WebKit it is the desktop's font */
++	private static String webKitFont(String font) {
++		return "sans-serif".equals(font) ? "Roboto" : font;
++	}
++
+ 	/* AOSP WebSettings.setStandardFontFamily(): WebKit default-font-family */
+ 	public void setStandardFontFamily(String font) {
+ 		standardFontFamily = font;
+ 		if (webView != null && font != null)
+-			webView.setWebKitSetting("default-font-family", font);
++			webView.setWebKitSetting("default-font-family", webKitFont(font));
+ 	}
+ 
+ 	public String getStandardFontFamily() {
+@@ -322,7 +327,7 @@ public class WebSettings {
+ 	public void setSansSerifFontFamily(String font) {
+ 		sansSerifFontFamily = font;
+ 		if (webView != null && font != null)
+-			webView.setWebKitSetting("sans-serif-font-family", font);
++			webView.setWebKitSetting("sans-serif-font-family", webKitFont(font));
+ 	}
+ 
+ 	public String getSansSerifFontFamily() {
+diff --git a/src/webext/atl_webext.c b/src/webext/atl_webext.c
+index 1172d78..bf1255e 100644
+--- a/src/webext/atl_webext.c
++++ b/src/webext/atl_webext.c
+@@ -14,9 +14,11 @@
+  * scripts, each run as a script of its own. */
+ 
+ #define _GNU_SOURCE
++#include <dlfcn.h>
+ #include <fcntl.h>
+ #include <string.h>
+ #include <unistd.h>
++#include <fontconfig/fontconfig.h>
+ #include <gio/gio.h>
+ #include <gio/gunixsocketaddress.h>
+ #include <webkit/webkit-web-process-extension.h>
+@@ -201,8 +203,29 @@ static void page_created_cb(WebKitWebProcessExtension *extension, WebKitWebPage
+ 	g_signal_connect(page, "user-message-received", G_CALLBACK(user_message_received_cb), NULL);
+ }
+ 
++/* Roboto for the pages, as add_android_fonts() does it for the app: pages name it, and it is Android's sans-serif */
++static void add_roboto(void)
++{
++	Dl_info info;
++	if (!dladdr(add_roboto, &info) || !info.dli_fname)
++		return;
++	g_autofree char *dir = g_path_get_dirname(info.dli_fname);
++	g_autofree char *path = g_build_filename(dir, ATL_FONTS_DIR, "Roboto-Regular.ttf", NULL);
++	if (!FcConfigAppFontAddFile(FcConfigGetCurrent(), (const FcChar8 *)path))
++		return;
++	/* the names that fonts.xml of AOSP's frameworks/base gives sans-serif too */
++	static const char *const names[] = {"Arial", "Helvetica", "Tahoma", "Verdana"};
++	g_autoptr(GString) rules = g_string_new("<?xml version=\"1.0\"?><!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\"><fontconfig>");
++	for (int i = 0; i < G_N_ELEMENTS(names); i++)
++		g_string_append_printf(rules, "<match target=\"pattern\"><test name=\"family\" qual=\"first\"><string>%s</string></test>"
++		                       "<edit name=\"family\" mode=\"assign\" binding=\"same\"><string>Roboto</string></edit></match>", names[i]);
++	g_string_append(rules, "</fontconfig>");
++	FcConfigParseAndLoadFromMemory(FcConfigGetCurrent(), (const FcChar8 *)rules->str, FcTrue);
++}
++
+ G_MODULE_EXPORT void webkit_web_process_extension_initialize_with_user_data(WebKitWebProcessExtension *extension, GVariant *user_data)
+ {
++	add_roboto();
+ 	g_autoptr(GSocketClient) client = g_socket_client_new();
+ 	/* the path can be longer than the 107 bytes a socket's address has room for (see intercept_setup()) */
+ 	g_autofree char *dir = g_path_get_dirname(g_variant_get_string(user_data, NULL));
