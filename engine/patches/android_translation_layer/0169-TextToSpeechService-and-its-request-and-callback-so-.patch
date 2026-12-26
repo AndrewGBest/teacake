@@ -1,0 +1,301 @@
+From 345334ccc87c1923275e1ecd9bdbdaaf83dac95f Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 12:21:25 +0000
+Subject: [PATCH] TextToSpeechService and its request and callback, so apps
+ that bring a speech engine open (SmartVoice); a Bluetooth name without BlueZ
+ (Resticopia)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../android/bluetooth/BluetoothAdapter.java   |   5 +-
+ .../android/speech/tts/SynthesisCallback.java |  22 +++
+ .../android/speech/tts/SynthesisRequest.java  |  66 ++++++++
+ .../speech/tts/TextToSpeechService.java       | 143 ++++++++++++++++++
+ src/api-impl/meson.build                      |   3 +
+ 5 files changed, 238 insertions(+), 1 deletion(-)
+ create mode 100644 src/api-impl/android/speech/tts/SynthesisCallback.java
+ create mode 100644 src/api-impl/android/speech/tts/SynthesisRequest.java
+ create mode 100644 src/api-impl/android/speech/tts/TextToSpeechService.java
+
+diff --git a/src/api-impl/android/bluetooth/BluetoothAdapter.java b/src/api-impl/android/bluetooth/BluetoothAdapter.java
+index 8869316..5e3b917 100644
+--- a/src/api-impl/android/bluetooth/BluetoothAdapter.java
++++ b/src/api-impl/android/bluetooth/BluetoothAdapter.java
+@@ -218,8 +218,11 @@ public final class BluetoothAdapter {
+ 		return service().getAddress();
+ 	}
+ 
++	/* AOSP keeps the name while Bluetooth is off and names the device after its model at first; without BlueZ there is
++	 * no name to ask for (Resticopia) */
+ 	public String getName() {
+-		return service().getName();
++		String name = service().getName();
++		return name != null ? name : android.os.Build.MODEL;
+ 	}
+ 
+ 	/** @hide */
+diff --git a/src/api-impl/android/speech/tts/SynthesisCallback.java b/src/api-impl/android/speech/tts/SynthesisCallback.java
+new file mode 100644
+index 0000000..daf7941
+--- /dev/null
++++ b/src/api-impl/android/speech/tts/SynthesisCallback.java
+@@ -0,0 +1,22 @@
++package android.speech.tts;
++
++/** AOSP frameworks/base core/java/android/speech/tts/SynthesisCallback.java: where a speech engine puts its sound */
++public interface SynthesisCallback {
++	public int getMaxBufferSize();
++
++	public int start(int sampleRateInHz, int audioFormat, int channelCount);
++
++	public int audioAvailable(byte[] buffer, int offset, int length);
++
++	public int done();
++
++	public void error();
++
++	public void error(int errorCode);
++
++	public boolean hasStarted();
++
++	public boolean hasFinished();
++
++	default void rangeStart(int markerInFrames, int start, int end) {}
++}
+diff --git a/src/api-impl/android/speech/tts/SynthesisRequest.java b/src/api-impl/android/speech/tts/SynthesisRequest.java
+new file mode 100644
+index 0000000..cdc47b9
+--- /dev/null
++++ b/src/api-impl/android/speech/tts/SynthesisRequest.java
+@@ -0,0 +1,66 @@
++package android.speech.tts;
++
++import android.os.Bundle;
++
++/** AOSP frameworks/base core/java/android/speech/tts/SynthesisRequest.java: what a speech engine is asked to say */
++public final class SynthesisRequest {
++	private final CharSequence mText;
++	private final Bundle mParams;
++	private String mVoiceName;
++	private String mLanguage;
++	private String mCountry;
++	private String mVariant;
++	private int mSpeechRate = 100; // TextToSpeech.Engine.DEFAULT_RATE and DEFAULT_PITCH
++	private int mPitch = 100;
++	private int mCallerUid;
++
++	public SynthesisRequest(String text, Bundle params) {
++		this((CharSequence)text, params);
++	}
++
++	public SynthesisRequest(CharSequence text, Bundle params) {
++		mText = text;
++		mParams = new Bundle(params); // AOSP: a copy, the request is unmodifiable
++	}
++
++	@Deprecated
++	public String getText() {
++		return mText.toString();
++	}
++
++	public CharSequence getCharSequenceText() {
++		return mText;
++	}
++
++	public String getVoiceName() {
++		return mVoiceName;
++	}
++
++	public String getLanguage() {
++		return mLanguage;
++	}
++
++	public String getCountry() {
++		return mCountry;
++	}
++
++	public String getVariant() {
++		return mVariant;
++	}
++
++	public int getSpeechRate() {
++		return mSpeechRate;
++	}
++
++	public int getPitch() {
++		return mPitch;
++	}
++
++	public Bundle getParams() {
++		return mParams;
++	}
++
++	public int getCallerUid() {
++		return mCallerUid;
++	}
++}
+diff --git a/src/api-impl/android/speech/tts/TextToSpeechService.java b/src/api-impl/android/speech/tts/TextToSpeechService.java
+new file mode 100644
+index 0000000..5d10d9b
+--- /dev/null
++++ b/src/api-impl/android/speech/tts/TextToSpeechService.java
+@@ -0,0 +1,143 @@
++package android.speech.tts;
++
++import android.app.Service;
++import android.content.Intent;
++import android.os.IBinder;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.MissingResourceException;
++import java.util.Set;
++
++/**
++ * AOSP frameworks/base core/java/android/speech/tts/TextToSpeechService.java: the base of an app's speech engine. ATL's
++ * TextToSpeech speaks with the engine of the computer and apps do not see each other, so nothing binds to such a
++ * service; the class lets the app that brings one run (SmartVoice).
++ */
++public abstract class TextToSpeechService extends Service {
++	@Override
++	public void onCreate() {
++		super.onCreate();
++		/* AOSP: the default language is loaded at the start */
++		Locale locale = Locale.getDefault();
++		onLoadLanguage(iso3Language(locale), iso3Country(locale), locale.getVariant());
++	}
++
++	private static String iso3Language(Locale locale) {
++		try {
++			return locale.getISO3Language();
++		} catch (MissingResourceException e) {
++			return "";
++		}
++	}
++
++	private static String iso3Country(Locale locale) {
++		try {
++			return locale.getISO3Country();
++		} catch (MissingResourceException e) {
++			return "";
++		}
++	}
++
++	protected abstract int onIsLanguageAvailable(String lang, String country, String variant);
++
++	protected abstract String[] onGetLanguage();
++
++	protected abstract int onLoadLanguage(String lang, String country, String variant);
++
++	protected abstract void onStop();
++
++	protected abstract void onSynthesizeText(SynthesisRequest request, SynthesisCallback callback);
++
++	protected Set<String> onGetFeaturesForLanguage(String lang, String country, String variant) {
++		return new HashSet<String>();
++	}
++
++	private int getExpectedLanguageAvailableStatus(Locale locale) {
++		if (!locale.getVariant().isEmpty())
++			return TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE;
++		return locale.getCountry().isEmpty() ? TextToSpeech.LANG_AVAILABLE : TextToSpeech.LANG_COUNTRY_AVAILABLE;
++	}
++
++	public List<Voice> onGetVoices() {
++		// AOSP: a voice for each locale the engine supports completely
++		List<Voice> voices = new ArrayList<Voice>();
++		for (Locale locale : Locale.getAvailableLocales()) {
++			try {
++				if (onIsLanguageAvailable(locale.getISO3Language(), locale.getISO3Country(), locale.getVariant()) != getExpectedLanguageAvailableStatus(locale))
++					continue;
++			} catch (MissingResourceException e) {
++				continue; // no three letter code, so the engine cannot support it
++			}
++			Set<String> features = onGetFeaturesForLanguage(locale.getISO3Language(), locale.getISO3Country(), locale.getVariant());
++			String name = onGetDefaultVoiceNameFor(locale.getISO3Language(), locale.getISO3Country(), locale.getVariant());
++			voices.add(new Voice(name, locale, Voice.QUALITY_NORMAL, Voice.LATENCY_NORMAL, false, features));
++		}
++		return voices;
++	}
++
++	public String onGetDefaultVoiceNameFor(String lang, String country, String variant) {
++		Locale locale;
++		switch (onIsLanguageAvailable(lang, country, variant)) {
++			case TextToSpeech.LANG_AVAILABLE:
++				locale = new Locale(lang);
++				break;
++			case TextToSpeech.LANG_COUNTRY_AVAILABLE:
++				locale = new Locale(lang, country);
++				break;
++			case TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE:
++				locale = new Locale(lang, country, variant);
++				break;
++			default:
++				return null;
++		}
++		String name = TextToSpeechService.toLanguageTag(locale);
++		return onIsValidVoiceName(name) == TextToSpeech.SUCCESS ? name : null;
++	}
++
++	/* AOSP: TtsEngines.normalizeTTSLocale(locale).toLanguageTag(), which turns three letter codes to two letter ones */
++	private static String toLanguageTag(Locale locale) {
++		String language = locale.getLanguage();
++		String country = locale.getCountry();
++		for (String two : Locale.getISOLanguages()) {
++			if (iso3Language(new Locale(two)).equals(language))
++				language = two;
++		}
++		for (String two : Locale.getISOCountries()) {
++			if (iso3Country(new Locale("", two)).equals(country))
++				country = two;
++		}
++		return new Locale(language, country, locale.getVariant()).toLanguageTag();
++	}
++
++	public int onLoadVoice(String voiceName) {
++		Locale locale = Locale.forLanguageTag(voiceName);
++		try {
++			int available = onIsLanguageAvailable(locale.getISO3Language(), locale.getISO3Country(), locale.getVariant());
++			if (available != getExpectedLanguageAvailableStatus(locale))
++				return TextToSpeech.ERROR;
++			onLoadLanguage(locale.getISO3Language(), locale.getISO3Country(), locale.getVariant());
++			return TextToSpeech.SUCCESS;
++		} catch (MissingResourceException e) {
++			return TextToSpeech.ERROR;
++		}
++	}
++
++	public int onIsValidVoiceName(String voiceName) {
++		Locale locale = Locale.forLanguageTag(voiceName);
++		if (locale == null)
++			return TextToSpeech.ERROR;
++		try {
++			int available = onIsLanguageAvailable(locale.getISO3Language(), locale.getISO3Country(), locale.getVariant());
++			return available == getExpectedLanguageAvailableStatus(locale) ? TextToSpeech.SUCCESS : TextToSpeech.ERROR;
++		} catch (MissingResourceException e) {
++			return TextToSpeech.ERROR;
++		}
++	}
++
++	@Override
++	public IBinder onBind(Intent intent) {
++		return null;
++	}
++}
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 6eb6bd3..1bc8e5f 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -1945,7 +1945,10 @@ srcs = [
+ 	'android/speech/SpeechRecognizer.java',
+ 	'android/speech/tts/ATLSpeaker.java',
+ 	'android/speech/tts/ATLVoices.java',
++	'android/speech/tts/SynthesisCallback.java',
++	'android/speech/tts/SynthesisRequest.java',
+ 	'android/speech/tts/TextToSpeech.java',
++	'android/speech/tts/TextToSpeechService.java',
+ 	'android/speech/tts/UtteranceProgressListener.java',
+ 	'android/speech/tts/Voice.java',
+ 	'android/telecom/Call.java',

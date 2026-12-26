@@ -1,0 +1,81 @@
+From 6883bf9840274b670315abc5f877c066e1e30913 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 12:14:24 +0000
+Subject: [PATCH] WebView: Chrome 140, the Content-Type of answers (Starling),
+ whole asset URLs in asset pages (Tor VPN)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl-jni/widgets/android_webkit_WebView.c | 3 +++
+ src/api-impl/android/webkit/WebSettings.java      | 6 +++---
+ src/api-impl/android/webkit/WebView.java          | 4 ++--
+ src/webext/atl_webext.c                           | 6 ++++++
+ 4 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/src/api-impl-jni/widgets/android_webkit_WebView.c b/src/api-impl-jni/widgets/android_webkit_WebView.c
+index b03aaf4..f972b1f 100644
+--- a/src/api-impl-jni/widgets/android_webkit_WebView.c
++++ b/src/api-impl-jni/widgets/android_webkit_WebView.c
+@@ -667,6 +667,9 @@ static void intercept_respond(WebKitURISchemeRequest *request, GBytes *bytes)
+ 				soup_message_headers_append(headers, *header, g_strstrip(policy ? policy : colon + 1));
+ 			}
+ 		}
++		/* like Chromium's WebView; "X-Content-Type-Options: nosniff" is checked against the header (Starling) */
++		if (line[2][0])
++			soup_message_headers_replace(headers, "Content-Type", line[2]);
+ 		/* on Android the response belongs to the URL the page asked for; here the scheme is another origin, which
+ 		 * the page's fetch() and XMLHttpRequest may read only with this */
+ 		if (!soup_message_headers_get_one(headers, "Access-Control-Allow-Origin"))
+diff --git a/src/api-impl/android/webkit/WebSettings.java b/src/api-impl/android/webkit/WebSettings.java
+index 5cf52ca..8529222 100644
+--- a/src/api-impl/android/webkit/WebSettings.java
++++ b/src/api-impl/android/webkit/WebSettings.java
+@@ -93,12 +93,12 @@ public class WebSettings {
+ 	}
+ 
+ 	/* the string of an Android System WebView, built from what ATL reports as android.os.Build. Apps read the Chrome
+-	 * major version from it (Jellyfin refuses below 80); 120 is the last Chrome whose reduced user agent still names
+-	 * the model. WebKitGTK sends it too (WebView sets it on its WebKitSettings), so the app's pages see the user
++	 * major version from it (Jellyfin refuses below 80, Starling below 133); WebKitGTK 2.54 has what web pages may
++	 * expect from Chrome 140. WebKitGTK sends it too (WebView sets it on its WebKitSettings), so the app's pages see the user
+ 	 * agent the app was told about */
+ 	static String defaultUserAgent() {
+ 		return "Mozilla/5.0 (Linux; Android " + android.os.Build.VERSION.RELEASE + "; " + android.os.Build.MODEL + " Build/" +
+-		       android.os.Build.ID + "; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36";
++		       android.os.Build.ID + "; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/140.0.0.0 Mobile Safari/537.36";
+ 	}
+ 
+ 	public static String getDefaultUserAgent(android.content.Context context) {
+diff --git a/src/api-impl/android/webkit/WebView.java b/src/api-impl/android/webkit/WebView.java
+index 6f5ac31..82d5227 100644
+--- a/src/api-impl/android/webkit/WebView.java
++++ b/src/api-impl/android/webkit/WebView.java
+@@ -2324,8 +2324,8 @@ public class WebView extends android.widget.AbsoluteLayout implements ViewGroup.
+ 	public static android.content.pm.PackageInfo getCurrentWebViewPackage() {
+ 		android.content.pm.PackageInfo info = new android.content.pm.PackageInfo();
+ 		info.packageName = "org.webkit.webkitgtk";
+-		info.versionName = "120.0.6099.230";
+-		info.versionCode = 609923000;
++		info.versionName = "140.0.7339.207";
++		info.versionCode = 733920700;
+ 		return info;
+ 	}
+ 
+diff --git a/src/webext/atl_webext.c b/src/webext/atl_webext.c
+index 70d281b..1172d78 100644
+--- a/src/webext/atl_webext.c
++++ b/src/webext/atl_webext.c
+@@ -39,6 +39,12 @@ static void lost_connection(GError *error)
+ static gboolean send_request_cb(WebKitWebPage *page, WebKitURIRequest *request, WebKitURIResponse *redirected_response, gpointer user_data)
+ {
+ 	const char *uri = webkit_uri_request_get_uri(request);
++	/* a page of the app's assets may name others with their whole URL on Android (Tor VPN's help) */
++	if (g_str_has_prefix(uri, "file:///android_asset/")) {
++		g_autofree char *asset = g_strconcat("android-asset:///assets/", uri + strlen("file:///android_asset/"), NULL);
++		webkit_uri_request_set_uri(request, asset);
++		return FALSE;
++	}
+ 	if (!connection || redirected_response || !(g_str_has_prefix(uri, "http:") || g_str_has_prefix(uri, "https:")))
+ 		return FALSE;
+ 	const char *method = webkit_uri_request_get_http_method(request);
