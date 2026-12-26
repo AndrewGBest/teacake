@@ -1,0 +1,89 @@
+From caa8f86e8b0897a6c3576e4be3259228409f7f67 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 04:32:19 +0000
+Subject: [PATCH] NativeActivity keeps drawing when the app sets views of its
+ own (SatDump)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/app/NativeActivity.java | 28 +++++++++++++++++++-
+ src/api-impl/android/view/Window.java        | 12 ++++++++-
+ 2 files changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/app/NativeActivity.java b/src/api-impl/android/app/NativeActivity.java
+index 827f4a5..c10e359 100644
+--- a/src/api-impl/android/app/NativeActivity.java
++++ b/src/api-impl/android/app/NativeActivity.java
+@@ -30,6 +30,8 @@ import android.view.InputQueue;
+ import android.view.Surface;
+ import android.view.SurfaceHolder;
+ import android.view.SurfaceView;
++import android.view.View;
++import android.view.ViewGroup;
+ import android.view.ViewTreeObserver.OnGlobalLayoutListener;
+ // import android.view.inputmethod.InputMethodManager;
+ import java.io.File;
+@@ -122,6 +124,30 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback2,
+ 		}
+ 	}
+ 
++	/* On Android the window's surface is the native code's, and views that the app sets nevertheless (SatDump: a text
++	 * field for the on-screen keyboard) are laid out and get focus but are never drawn. Here the native code draws to
++	 * a view, which has to stay, above the app's. */
++	@Override
++	public void setContentView(View view) {
++		if (mNativeContentView == null || view == mNativeContentView || getWindow().atlGetSurfaceCallback() != this) {
++			super.setContentView(view);
++			return;
++		}
++		ViewGroup parent = (ViewGroup) mNativeContentView.getParent();
++		if (atl_content != null)
++			parent.removeView(atl_content);
++		atl_content = view;
++		if (view != null)
++			parent.addView(view, 0);
++	}
++
++	@Override
++	public void setContentView(int layoutResID) {
++		setContentView(getLayoutInflater().inflate(layoutResID, null));
++	}
++
++	private View atl_content;
++
+ 	@Override
+ 	protected void onCreate(Bundle savedInstanceState) {
+ 		String libname = "main";
+@@ -130,7 +156,7 @@ public class NativeActivity extends Activity implements SurfaceHolder.Callback2,
+ 
+ 		//mIMM = (InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
+ 
+-		//getWindow().takeSurface(this);
++		getWindow().takeSurface(this);
+ 		getWindow().takeInputQueue(this);
+ 		//getWindow().setFormat(PixelFormat.RGB_565);
+ 		//getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED
+diff --git a/src/api-impl/android/view/Window.java b/src/api-impl/android/view/Window.java
+index aad28c2..29572ee 100644
+--- a/src/api-impl/android/view/Window.java
++++ b/src/api-impl/android/view/Window.java
+@@ -1541,7 +1541,17 @@ public class Window {
+ 		dispatchWindowAttributesChanged(params);
+ 	}
+ 
+-	public void takeSurface(SurfaceHolder.Callback2 callback) {}
++	/* ATL: NativeActivity, the usual caller, draws to a view of its own instead; see its setContentView() */
++	private SurfaceHolder.Callback2 atl_surface_callback;
++
++	public void takeSurface(SurfaceHolder.Callback2 callback) {
++		atl_surface_callback = callback;
++	}
++
++	/** @hide */
++	public SurfaceHolder.Callback2 atlGetSurfaceCallback() {
++		return atl_surface_callback;
++	}
+ 
+ 	/* AOSP PhoneWindow.setStatusBarColor()/setNavigationBarColor(): ATL's window has no system bars to color, the
+ 	 * colors are kept for the getters (initially the theme's, as PhoneWindow.generateLayout() reads them) */

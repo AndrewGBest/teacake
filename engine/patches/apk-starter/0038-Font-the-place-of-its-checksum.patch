@@ -1,0 +1,41 @@
+From 3629c731069764c554c0be09f298b5de9a7af853 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 04:19:26 +0000
+Subject: [PATCH] Font: the place of its checksum
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/androidroot.py | 3 ++-
+ tests/test_launch.py           | 2 +-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+index 78b7b4b..c6e470b 100644
+--- a/src/apk_starter/androidroot.py
++++ b/src/apk_starter/androidroot.py
+@@ -146,10 +146,11 @@ def _renamed(font: Path, family: str) -> bytes:
+     header = data[:4] + struct.pack(">4H", len(contents), 16 << power, power, 16 * (len(contents) - (1 << power)))
+     start, body = 12 + 16 * len(contents), b""
+     for tag, content in sorted(contents.items()):
++        if tag == b"head":
++            at = start + len(body) + 8
+         header += tag + struct.pack(">3I", checksum(content), start + len(body), len(content))
+         body += content + b"\0" * (-len(content) % 4)
+     whole = bytearray(header + body)
+-    at = start + body.index(contents[b"head"]) + 8
+     whole[at:at + 4] = struct.pack(">I", (0xb1b0afba - checksum(bytes(whole))) & 0xffffffff)
+     return bytes(whole)
+ 
+diff --git a/tests/test_launch.py b/tests/test_launch.py
+index 0e6f433..488df85 100644
+--- a/tests/test_launch.py
++++ b/tests/test_launch.py
+@@ -1,6 +1,6 @@
++import struct
+ from pathlib import Path
+ 
+-import struct
+ import pytest
+ 
+ from apk_starter.apkinfo import ApkInfo

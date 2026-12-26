@@ -8,7 +8,7 @@ app that fails stays in the list.
 "Works" means that these steps worked, not that every part of the app does. The
 machines have no graphics card, so this says nothing about graphics drivers.
 
-Working now: 157 of 157 on x86 and 154 of 154 on ARM.
+Working now: 159 of 159 on x86 and 156 of 156 on ARM.
 
 ## Tools
 
@@ -29,7 +29,7 @@ Working now: 157 of 157 on x86 and 154 of 154 on ARM.
 | Chord Reader 2 | 2.4.2 | works | works |
 | ConnectBot | 1.12.1-oss | works | works |
 | Daily Dozen | 30 | works | works |
-| Dashchan |  | not tested | not tested |
+| Dashchan | 3.1.4 | works | works |
 | DataBackup | 2.0.12 | works | works |
 | DataStats | 4.1.0 | works | works |
 | Electrum | 4.9.0 | works | works |
@@ -199,7 +199,7 @@ Working now: 157 of 157 on x86 and 154 of 154 on ARM.
 | Mindustry | 8-fdroid-160.8 | works | works |
 | mobapp-game | v0.9.8 | works | works |
 | Moonlight | 12.2 | works | works |
-| Open Golf |  | not tested | not tested |
+| Open Golf | 1.0 | works | works |
 | Open Surge | 6.1.3.0-fdroid | works | works |
 | OpenTTD | 14.1.rev128 | works | works |
 | osu! | 2026.1223.1-lazer | works | works |

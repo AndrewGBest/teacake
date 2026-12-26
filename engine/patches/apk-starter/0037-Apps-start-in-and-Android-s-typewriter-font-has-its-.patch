@@ -1,0 +1,127 @@
+From dd844f438c3d91a6a0fe398f3ea426b5bd15dabc Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 04:16:46 +0000
+Subject: [PATCH] Apps start in "/", and Android's typewriter font has its own
+ family name (Tuta, Emacs)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/apk_starter/androidroot.py | 40 +++++++++++++++++++++++++++++++++-
+ src/apk_starter/run.py         |  4 +++-
+ tests/test_launch.py           | 18 +++++++++++++++
+ 3 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/src/apk_starter/androidroot.py b/src/apk_starter/androidroot.py
+index 94123fc..78b7b4b 100644
+--- a/src/apk_starter/androidroot.py
++++ b/src/apk_starter/androidroot.py
+@@ -77,6 +77,8 @@ FONTS = {
+     "NotoColorEmoji.ttf": ("emoji", "und-Zsye"),
+     "NotoSansSymbols-Regular-Subsetted2.ttf": ("sans:regular:charset=2939", "und-Zsym"),    # arrows of games
+ }
++# The fonts whose family name is asked for as well, not only the file's
++NAMED = {"DroidSansMono.ttf": "Droid Sans Mono"}
+ # Other names for the families, as in Android's fonts.xml (frameworks/base/data/fonts/fonts.xml)
+ ALIASES = (("sans-serif-thin", 100), ("sans-serif-light", 300), ("sans-serif-medium", 500), ("sans-serif-black", 900),
+            ("arial", 0), ("helvetica", 0), ("tahoma", 0), ("verdana", 0), ("sans-serif-condensed", 0))
+@@ -119,6 +121,39 @@ def _time_zones(zoneinfo: Path, root: Path) -> None:
+     _link(root / TZDATA[1], os.path.relpath(file, (root / TZDATA[1]).parent))
+ 
+ 
++def _renamed(font: Path, family: str) -> bytes:
++    """A TrueType font under another family name (Emacs looks for the name inside the files), b"" if it is another kind
++    of font. OpenType spec, "Organization of an OpenType Font" and "name"."""
++    data = font.read_bytes()
++    count = int.from_bytes(data[4:6], "big")
++    tables = {data[at:at + 4]: struct.unpack(">2I", data[at + 8:at + 16]) for at in range(12, 12 + 16 * count, 16)}
++    if data[:4] != b"\0\1\0\0" or b"glyf" not in tables:
++        return b""
++    contents = {tag: data[start:start + length] for tag, (start, length) in tables.items() if tag != b"DSIG"}
++    records, strings = b"", b""
++    for number, text in ((1, family), (2, "Regular"), (4, family), (6, family.replace(" ", ""))):
++        value = text.encode("utf-16-be")
++        records += struct.pack(">6H", 3, 1, 0x409, number, len(value), len(strings))
++        strings += value
++    contents[b"name"] = struct.pack(">3H", 0, 4, 6 + len(records)) + records + strings
++
++    def checksum(part: bytes) -> int:
++        part += b"\0" * (-len(part) % 4)
++        return sum(struct.unpack(f">{len(part) // 4}I", part)) & 0xffffffff
++
++    contents[b"head"] = contents[b"head"][:8] + bytes(4) + contents[b"head"][12:]        # its sum over the whole file
++    power = len(contents).bit_length() - 1
++    header = data[:4] + struct.pack(">4H", len(contents), 16 << power, power, 16 * (len(contents) - (1 << power)))
++    start, body = 12 + 16 * len(contents), b""
++    for tag, content in sorted(contents.items()):
++        header += tag + struct.pack(">3I", checksum(content), start + len(body), len(content))
++        body += content + b"\0" * (-len(content) % 4)
++    whole = bytearray(header + body)
++    at = start + body.index(contents[b"head"]) + 8
++    whole[at:at + 4] = struct.pack(">I", (0xb1b0afba - checksum(bytes(whole))) & 0xffffffff)
++    return bytes(whole)
++
++
+ def _fonts(paths: Paths, system: Path) -> None:
+     """/system/fonts and the list of its fonts, /system/etc/fonts.xml, which Flutter's apps read."""
+     folder = system / "fonts"
+@@ -133,7 +168,10 @@ def _fonts(paths: Paths, system: Path) -> None:
+         file, _, index = process.communicate()[0].partition("\n")
+         # A collection of fonts only if it is one: games ask for the font of a language by its number in there
+         if file and (not name.endswith(".ttc") or file.endswith((".ttc", ".otc"))):
+-            (folder / name).symlink_to(file)
++            if not (own := name in NAMED and _renamed(Path(file), NAMED[name])):
++                (folder / name).symlink_to(file)
++            else:
++                (folder / name).write_bytes(own)
+             found[name] = file, int(index or 0) & 0xffff      # above it: a variable font's named instance
+     roboto = paths.prefix / "share/atl/fonts/Roboto-Regular.ttf"
+     if roboto.is_file():
+diff --git a/src/apk_starter/run.py b/src/apk_starter/run.py
+index c985849..de662d0 100644
+--- a/src/apk_starter/run.py
++++ b/src/apk_starter/run.py
+@@ -153,8 +153,10 @@ def _run_once(cmd: list[str], env: dict[str, str], log: Path | None, logf, seen:
+     """One ATL process: its exit status (negative: the signal) and the last byte of its output; `seen` gets
+     the fatal signal ART reported and whether the GPU was lost. The output goes on to stderr (and the log)."""
+     try:
++        # As on Android, where apps start in "/": Tuta finds its page only there, and the home folder's name is no app's
++        # business
+         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+-                                preexec_fn=confine)
++                                preexec_fn=confine, cwd="/")
+     except FileNotFoundError:
+         if logf:
+             logf.close()
+diff --git a/tests/test_launch.py b/tests/test_launch.py
+index d19852f..0e6f433 100644
+--- a/tests/test_launch.py
++++ b/tests/test_launch.py
+@@ -1,5 +1,6 @@
+ from pathlib import Path
+ 
++import struct
+ import pytest
+ 
+ from apk_starter.apkinfo import ApkInfo
+@@ -113,3 +114,20 @@ def test_what_gtk_draws_with(tmp_path):
+     (tmp_path / "nvidiactl").touch()
+     choose_graphics(env, tmp_path)
+     assert env == {"GSK_RENDERER": "gl", "GDK_DISABLE": "vulkan"}
++
++
++def test_font_gets_the_family_name_of_androids(tmp_path):
++    from apk_starter.androidroot import _renamed
++    head = bytes(8) + b"\1\2\3\4" + bytes(42)
++    tables = {b"glyf": b"abcde", b"head": head, b"name": b"old"}
++    start, directory, body = 12 + 16 * len(tables), b"", b""
++    for tag, content in tables.items():
++        directory += tag + struct.pack(">3I", 0, start + len(body), len(content))
++        body += content + bytes(-len(content) % 4)
++    font = tmp_path / "font.ttf"
++    font.write_bytes(b"\0\1\0\0" + struct.pack(">4H", len(tables), 0, 0, 0) + directory + body)
++    made = _renamed(font, "Droid Sans Mono")
++    assert "Droid Sans Mono".encode("utf-16-be") in made and b"old" not in made
++    assert sum(struct.unpack(f">{len(made) // 4}I", made)) & 0xffffffff == 0xb1b0afba     # as the spec asks for
++    font.write_bytes(b"OTTO" + font.read_bytes()[4:])
++    assert _renamed(font, "Droid Sans Mono") == b""

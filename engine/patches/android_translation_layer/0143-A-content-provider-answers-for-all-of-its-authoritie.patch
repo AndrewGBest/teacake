@@ -1,0 +1,91 @@
+From e6fda812b6ace8d76a0395b2a01803762cde187c Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 04:16:46 +0000
+Subject: [PATCH] A content provider answers for all of its authorities (Nova
+ Video Player)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ src/api-impl/android/atl/ATLLoadedAppManager.java |  2 +-
+ src/api-impl/android/content/ContentProvider.java | 15 +++++++++++----
+ .../android/content/pm/PackageManager.java        |  3 ++-
+ 3 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+index 1b229df..a84212b 100644
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -321,7 +321,7 @@ public final class ATLLoadedAppManager {
+ 				continue;
+ 			}
+ 			for (PackageParser.Provider provider : pkg.providers) {
+-				if (provider.info.exported && authority.equals(provider.info.authority)) {
++				if (provider.info.exported && android.content.ContentProvider.atlHasAuthority(provider.info, authority)) {
+ 					return provider;
+ 				}
+ 			}
+diff --git a/src/api-impl/android/content/ContentProvider.java b/src/api-impl/android/content/ContentProvider.java
+index b70de3f..51d7921 100644
+--- a/src/api-impl/android/content/ContentProvider.java
++++ b/src/api-impl/android/content/ContentProvider.java
+@@ -91,8 +91,10 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
+ 				continue;
+ 			}
+ 			installed_at_start.add(provider_parsed);
+-			atl_providers.put(provider_parsed.info.authority,
+-			                  new ATLProvider(primary, provider_parsed));
++			ATLProvider installed = new ATLProvider(primary, provider_parsed);
++			/* one provider may answer for several names (Nova Video Player's "...video;...scraper") */
++			for (String authority : provider_parsed.info.authority.split(";"))
++				atl_providers.put(authority, installed);
+ 		}
+ 		// getContentProvider() initializes the content providers,
+ 		// we also opportunistically remove the ones that failed to load
+@@ -113,10 +115,15 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
+ 		return atlProvider == null ? null : atlProvider.getContentProvider();
+ 	}
+ 
++	/** @hide whether a provider answers for this authority; the manifest may give it several, separated by ";" */
++	public static boolean atlHasAuthority(android.content.pm.ProviderInfo info, String authority) {
++		return info.authority != null && java.util.Arrays.asList(info.authority.split(";")).contains(authority);
++	}
++
+ 	/* an enabled provider of the app with this authority that runs in this process */
+ 	private static PackageParser.Provider ownEnabledProvider(String authority) {
+ 		for (PackageParser.Provider p : ATLLoadedApp.getPrimaryApplication().pkg.providers) {
+-			if (p.info.authority == null || !java.util.Arrays.asList(p.info.authority.split(";")).contains(authority))
++			if (!atlHasAuthority(p.info, authority))
+ 				continue;
+ 			String process_name = p.info.processName != null ? p.info.processName : ATLProcess.mainProcessName();
+ 			if (process_name.equals(ATLProcess.myProcessName()) && !installed_at_start.contains(p)
+@@ -129,7 +136,7 @@ public abstract class ContentProvider implements ComponentCallbacks2 {
+ 	/* the process an own provider of the app runs in, if that is another process */
+ 	private static String otherProviderProcess(String authority) {
+ 		for (PackageParser.Provider p : ATLLoadedApp.getPrimaryApplication().pkg.providers) {
+-			if (p.info.authority == null || !java.util.Arrays.asList(p.info.authority.split(";")).contains(authority))
++			if (!atlHasAuthority(p.info, authority))
+ 				continue;
+ 			String process_name = p.info.processName != null ? p.info.processName : ATLProcess.mainProcessName();
+ 			return process_name.equals(ATLProcess.myProcessName()) ? null : process_name;
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 3c1f51d..a29dcc9 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -22,6 +22,7 @@ import android.annotation.SdkConstant;
+ import android.annotation.SdkConstant.SdkConstantType;
+ import android.atl.ATLLoadedApp;
+ import android.atl.ATLLoadedAppManager;
++import android.content.ContentProvider;
+ import android.content.ComponentName;
+ import android.content.Context;
+ import android.content.Intent;
+@@ -3654,7 +3655,7 @@ public class PackageManager {
+ 	 */
+ 	public ProviderInfo resolveContentProvider(String authority, int flags) {
+ 		for (PackageParser.Provider p : ATLLoadedApp.getPrimaryApplication().pkg.providers) {
+-			if (p.info.authority.equals(authority))
++			if (ContentProvider.atlHasAuthority(p.info, authority))
+ 				return p.info;
+ 		}
+ 

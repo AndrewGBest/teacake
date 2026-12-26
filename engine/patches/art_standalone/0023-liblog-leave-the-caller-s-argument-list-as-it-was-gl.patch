@@ -1,0 +1,30 @@
+From 8c909fb98e7013f1da9b92b2c4d2ec6a9a7caf33 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 04:32:19 +0000
+Subject: [PATCH] liblog: leave the caller's argument list as it was (glmark2
+ on x86)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ system/core/liblog/logd_write.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/system/core/liblog/logd_write.c b/system/core/liblog/logd_write.c
+index 78521b93..62957bce 100644
+--- a/system/core/liblog/logd_write.c
++++ b/system/core/liblog/logd_write.c
+@@ -288,7 +288,12 @@ int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap)
+     if (!__android_log_is_loggable(prio, tag, ANDROID_LOG_VERBOSE))
+         return -EPERM;
+ 
+-    vsnprintf(buf, LOG_BUF_SIZE, fmt, ap);
++    /* A copy, as some callers use their list again afterwards (glmark2). On ARM, where a va_list is passed by
++     * value, that works. */
++    va_list copy;
++    va_copy(copy, ap);
++    vsnprintf(buf, LOG_BUF_SIZE, fmt, copy);
++    va_end(copy);
+ 
+     return __android_log_write(prio, tag, buf);
+ }

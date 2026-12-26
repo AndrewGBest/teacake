@@ -983,3 +983,27 @@ name = "Dashchan"
 package = "com.mishiranu.dashchan"
 kind = "tool"
 steps = ["see Preferences", "see Autohide"]
+
+[[app]]
+name = "Emacs"
+package = "org.gnu.emacs"
+kind = "tool"
+steps = ["see Emacs Tutorial"]
+
+[[app]]
+name = "Tuta"
+package = "de.tutao.tutanota"
+kind = "tool"
+steps = ["see Add account"]
+
+[[app]]
+name = "Nova Video Player"
+package = "org.courville.nova"
+kind = "media"
+steps = ["tap testclip", "tap PLAY FROM", "wait 3", "moves"]
+
+[[app]]
+name = "SatDump"
+package = "org.satdump.SatDump"
+kind = "tool"
+steps = ["see Search pipelines", "wait 2", "tap 20 11", "wait 1", "type meteor", "see METEOR HRPT"]

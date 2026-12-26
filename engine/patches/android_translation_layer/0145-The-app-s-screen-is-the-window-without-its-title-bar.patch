@@ -1,0 +1,527 @@
+From 589a596294616faca27815dae0f8afe04b153b54 Mon Sep 17 00:00:00 2001
+From: Teacake <teacake@oncrumpet.com>
+Date: Sat, 26 Dec 2026 04:46:55 +0000
+Subject: [PATCH] The app's screen is the window without its title bar; lists,
+ text fields and spinners save their state; AudioSystem (Nova Video Player)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HGFb9udYkYiW5QeehJAhda
+---
+ .../content/android_content_Context.c         |   8 +-
+ src/api-impl/android/media/AudioSystem.java   |  28 ++++
+ src/api-impl/android/widget/AbsListView.java  | 142 ++++++++++++++++++
+ src/api-impl/android/widget/AbsSpinner.java   |  62 ++++++++
+ src/api-impl/android/widget/EditText.java     |   5 +
+ src/api-impl/android/widget/TextView.java     |  83 +++++++++-
+ src/api-impl/meson.build                      |   1 +
+ src/main-executable/main.c                    |  51 ++++---
+ 8 files changed, 359 insertions(+), 21 deletions(-)
+ create mode 100644 src/api-impl/android/media/AudioSystem.java
+
+diff --git a/src/api-impl-jni/content/android_content_Context.c b/src/api-impl-jni/content/android_content_Context.c
+index a54828b..8faf33d 100644
+--- a/src/api-impl-jni/content/android_content_Context.c
++++ b/src/api-impl-jni/content/android_content_Context.c
+@@ -201,9 +201,13 @@ static void appearance_read(void)
+ JNIEXPORT void JNICALL Java_android_content_Context_native_1updateConfigFromWindow(JNIEnv *env, jclass this, jlong window_ptr, jobject config)
+ {
+ 	GtkWidget *window = _PTR(window_ptr);
++	/* without the title bar, and without the navigation bar, which is in a box below the activities (main.c) */
++	GtkWidget *content = gtk_window_get_child(GTK_WINDOW(window));
++	if (GTK_IS_BOX(content))
++		content = gtk_widget_get_first_child(content);
+ 	jclass display = (*env)->FindClass(env, "android/view/Display");
+-	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_width", "I"), gtk_widget_get_width(window));
+-	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_height", "I"), gtk_widget_get_height(window));
++	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_width", "I"), gtk_widget_get_width(content));
++	(*env)->SetStaticIntField(env, display, _STATIC_FIELD_ID(display, "window_height", "I"), gtk_widget_get_height(content));
+ 	GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+ 	GdkMonitor *monitor = surface ? gdk_display_get_monitor_at_surface(gtk_widget_get_display(window), surface) : NULL;
+ 	if (!monitor)
+diff --git a/src/api-impl/android/media/AudioSystem.java b/src/api-impl/android/media/AudioSystem.java
+new file mode 100644
+index 0000000..36fc553
+--- /dev/null
++++ b/src/api-impl/android/media/AudioSystem.java
+@@ -0,0 +1,28 @@
++package android.media;
++
++/* Android's hidden class for its sound service, whose name and functions the native code of video players knows (Nova
++ * Video Player's engine looks up getOutputLatency()) */
++public class AudioSystem {
++	public static final int STREAM_DEFAULT = -1;
++	public static final int STREAM_VOICE_CALL = 0;
++	public static final int STREAM_SYSTEM = 1;
++	public static final int STREAM_RING = 2;
++	public static final int STREAM_MUSIC = 3;
++	public static final int STREAM_ALARM = 4;
++	public static final int STREAM_NOTIFICATION = 5;
++
++	private AudioSystem() {}
++
++	/** @return the latency of the output in milliseconds */
++	public static int getOutputLatency(int stream) {
++		return AudioManager.OUTPUT_LATENCY_MS;
++	}
++
++	public static int getPrimaryOutputSamplingRate() {
++		return Integer.parseInt(AudioManager.OUTPUT_SAMPLE_RATE);
++	}
++
++	public static int getPrimaryOutputFrameCount() {
++		return Integer.parseInt(AudioManager.OUTPUT_FRAMES_PER_BUFFER);
++	}
++}
+diff --git a/src/api-impl/android/widget/AbsListView.java b/src/api-impl/android/widget/AbsListView.java
+index bc57086..1855fad 100644
+--- a/src/api-impl/android/widget/AbsListView.java
++++ b/src/api-impl/android/widget/AbsListView.java
+@@ -16,6 +16,8 @@
+ 
+ package android.widget;
+ 
++import android.os.Parcel;
++import android.os.Parcelable;
+ import android.content.Context;
+ import android.content.res.TypedArray;
+ import android.graphics.Canvas;
+@@ -2220,6 +2222,146 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+ 		}
+ 	}
+ 
++	/* AOSP's (android-14 AbsListView), without a filter's text and AOSP's mPendingSync: the place in the list */
++	static class SavedState extends BaseSavedState {
++		long selectedId;
++		long firstId;
++		int viewTop;
++		int position;
++		int height;
++		boolean inActionMode;
++		int checkedItemCount;
++		SparseBooleanArray checkState;
++		LongSparseArray<Integer> checkIdState;
++
++		SavedState(Parcelable superState) {
++			super(superState);
++		}
++
++		private SavedState(Parcel in) {
++			super(in);
++			selectedId = in.readLong();
++			firstId = in.readLong();
++			viewTop = in.readInt();
++			position = in.readInt();
++			height = in.readInt();
++			inActionMode = in.readByte() != 0;
++			checkedItemCount = in.readInt();
++			checkState = in.readSparseBooleanArray();
++			final int N = in.readInt();
++			if (N > 0) {
++				checkIdState = new LongSparseArray<Integer>();
++				for (int i = 0; i < N; i++) {
++					final long key = in.readLong();
++					checkIdState.put(key, in.readInt());
++				}
++			}
++		}
++
++		@Override
++		public void writeToParcel(Parcel out, int flags) {
++			super.writeToParcel(out, flags);
++			out.writeLong(selectedId);
++			out.writeLong(firstId);
++			out.writeInt(viewTop);
++			out.writeInt(position);
++			out.writeInt(height);
++			out.writeByte((byte)(inActionMode ? 1 : 0));
++			out.writeInt(checkedItemCount);
++			out.writeSparseBooleanArray(checkState);
++			final int N = checkIdState != null ? checkIdState.size() : 0;
++			out.writeInt(N);
++			for (int i = 0; i < N; i++) {
++				out.writeLong(checkIdState.keyAt(i));
++				out.writeInt(checkIdState.valueAt(i));
++			}
++		}
++
++		public static final Parcelable.Creator<SavedState> CREATOR = new Parcelable.Creator<SavedState>() {
++			@Override
++			public SavedState createFromParcel(Parcel in) {
++				return new SavedState(in);
++			}
++
++			@Override
++			public SavedState[] newArray(int size) {
++				return new SavedState[size];
++			}
++		};
++	}
++
++	@Override
++	public Parcelable onSaveInstanceState() {
++		dismissPopup();
++		SavedState ss = new SavedState(super.onSaveInstanceState());
++		boolean haveChildren = getChildCount() > 0 && mItemCount > 0;
++		long selectedId = getSelectedItemId();
++		ss.selectedId = selectedId;
++		ss.height = getHeight();
++		if (selectedId >= 0) {
++			ss.viewTop = mSelectedTop;
++			ss.position = getSelectedItemPosition();
++			ss.firstId = INVALID_POSITION;
++		} else if (haveChildren && mFirstPosition > 0) {
++			// Remember the position of the first child, but not when the list is at its top: new items there stay in view
++			ss.viewTop = getChildAt(0).getTop();
++			ss.position = Math.min(mFirstPosition, mItemCount - 1);
++			ss.firstId = mAdapter.getItemId(ss.position);
++		} else {
++			ss.viewTop = 0;
++			ss.firstId = INVALID_POSITION;
++			ss.position = 0;
++		}
++		ss.inActionMode = mChoiceMode == CHOICE_MODE_MULTIPLE_MODAL && mChoiceActionMode != null;
++		if (mCheckStates != null)
++			ss.checkState = mCheckStates.clone();
++		if (mCheckedIdStates != null) {
++			final LongSparseArray<Integer> idState = new LongSparseArray<Integer>();
++			for (int i = 0; i < mCheckedIdStates.size(); i++)
++				idState.put(mCheckedIdStates.keyAt(i), mCheckedIdStates.valueAt(i));
++			ss.checkIdState = idState;
++		}
++		ss.checkedItemCount = mCheckedItemCount;
++		return ss;
++	}
++
++	@Override
++	public void onRestoreInstanceState(Parcelable state) {
++		if (!(state instanceof SavedState)) {
++			super.onRestoreInstanceState(state);
++			return;
++		}
++		SavedState ss = (SavedState)state;
++		super.onRestoreInstanceState(ss.getSuperState());
++		mDataChanged = true;
++		mSyncHeight = ss.height;
++		if (ss.selectedId >= 0) {
++			mNeedSync = true;
++			mSyncRowId = ss.selectedId;
++			mSyncPosition = ss.position;
++			mSpecificTop = ss.viewTop;
++			mSyncMode = SYNC_SELECTED_POSITION;
++		} else if (ss.firstId >= 0) {
++			setSelectedPositionInt(INVALID_POSITION);
++			// Do this before setting mNeedSync since setNextSelectedPosition looks at mNeedSync
++			setNextSelectedPositionInt(INVALID_POSITION);
++			mSelectorPosition = INVALID_POSITION;
++			mNeedSync = true;
++			mSyncRowId = ss.firstId;
++			mSyncPosition = ss.position;
++			mSpecificTop = ss.viewTop;
++			mSyncMode = SYNC_FIRST_POSITION;
++		}
++		if (ss.checkState != null)
++			mCheckStates = ss.checkState;
++		if (ss.checkIdState != null)
++			mCheckedIdStates = ss.checkIdState;
++		mCheckedItemCount = ss.checkedItemCount;
++		if (ss.inActionMode && mChoiceMode == CHOICE_MODE_MULTIPLE_MODAL && mMultiChoiceModeCallback != null)
++			mChoiceActionMode = startActionMode(mMultiChoiceModeCallback);
++		requestLayout();
++	}
++
+ 	@Override
+ 	protected void onDetachedFromWindow() {
+ 		super.onDetachedFromWindow();
+diff --git a/src/api-impl/android/widget/AbsSpinner.java b/src/api-impl/android/widget/AbsSpinner.java
+index 9d8d85f..64c8eef 100644
+--- a/src/api-impl/android/widget/AbsSpinner.java
++++ b/src/api-impl/android/widget/AbsSpinner.java
+@@ -16,6 +16,8 @@
+ 
+ package android.widget;
+ 
++import android.os.Parcel;
++import android.os.Parcelable;
+ import android.content.Context;
+ import android.content.res.TypedArray;
+ import android.database.DataSetObserver;
+@@ -355,6 +357,66 @@ public abstract class AbsSpinner extends AdapterView<SpinnerAdapter> {
+ 		return INVALID_POSITION;
+ 	}
+ 
++	static class SavedState extends BaseSavedState {
++		long selectedId;
++		int position;
++
++		SavedState(Parcelable superState) {
++			super(superState);
++		}
++
++		SavedState(Parcel in) {
++			super(in);
++			selectedId = in.readLong();
++			position = in.readInt();
++		}
++
++		@Override
++		public void writeToParcel(Parcel out, int flags) {
++			super.writeToParcel(out, flags);
++			out.writeLong(selectedId);
++			out.writeInt(position);
++		}
++
++		public static final Parcelable.Creator<SavedState> CREATOR = new Parcelable.Creator<SavedState>() {
++			@Override
++			public SavedState createFromParcel(Parcel in) {
++				return new SavedState(in);
++			}
++
++			@Override
++			public SavedState[] newArray(int size) {
++				return new SavedState[size];
++			}
++		};
++	}
++
++	@Override
++	public Parcelable onSaveInstanceState() {
++		SavedState ss = new SavedState(super.onSaveInstanceState());
++		ss.selectedId = getSelectedItemId();
++		ss.position = ss.selectedId >= 0 ? getSelectedItemPosition() : INVALID_POSITION;
++		return ss;
++	}
++
++	@Override
++	public void onRestoreInstanceState(Parcelable state) {
++		if (!(state instanceof SavedState)) {
++			super.onRestoreInstanceState(state);
++			return;
++		}
++		SavedState ss = (SavedState)state;
++		super.onRestoreInstanceState(ss.getSuperState());
++		if (ss.selectedId >= 0) {
++			mDataChanged = true;
++			mNeedSync = true;
++			mSyncRowId = ss.selectedId;
++			mSyncPosition = ss.position;
++			mSyncMode = SYNC_SELECTED_POSITION;
++			requestLayout();
++		}
++	}
++
+ 	class RecycleBin {
+ 		private final SparseArray<View> mScrapHeap = new SparseArray<View>();
+ 
+diff --git a/src/api-impl/android/widget/EditText.java b/src/api-impl/android/widget/EditText.java
+index 73edb4a..0eb96ac 100644
+--- a/src/api-impl/android/widget/EditText.java
++++ b/src/api-impl/android/widget/EditText.java
+@@ -721,6 +721,11 @@ public class EditText extends TextView {
+ 		return s.offsetByCodePoints(0, Math.max(0, Math.min(codePoints, s.codePointCount(0, s.length()))));
+ 	}
+ 
++	@Override
++	public boolean getFreezesText() {
++		return true;
++	}
++
+ 	@Override
+ 	public int getSelectionStart() {
+ 		if (!gtkReady())
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index bc94c32..28692c0 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -21,6 +21,8 @@ import android.text.BoringLayout;
+ import android.text.Editable;
+ import android.text.InputFilter;
+ import android.text.Layout;
++import android.os.Parcel;
++import android.os.Parcelable;
+ import android.text.SpannableStringBuilder;
+ import android.text.Spannable;
+ import android.text.Spanned;
+@@ -2286,8 +2288,85 @@ public class TextView extends View implements android.view.ViewTreeObserver.OnPr
+ 		invalidate();
+ 	}
+ 
+-	/* AOSP setFreezesText()/getFreezesText(): whether the text is part of the saved state; ATL does not save view state,
+-	 * so the flag is only kept */
++	/* AOSP's (android-14 TextView): the text, where it is the user's, and the selection */
++	public static class SavedState extends BaseSavedState {
++		int selStart = -1;
++		int selEnd = -1;
++		CharSequence text;
++		CharSequence error;
++
++		SavedState(Parcelable superState) {
++			super(superState);
++		}
++
++		private SavedState(Parcel in) {
++			super(in);
++			selStart = in.readInt();
++			selEnd = in.readInt();
++			text = TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(in);
++			error = TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(in);
++		}
++
++		@Override
++		public void writeToParcel(Parcel out, int flags) {
++			super.writeToParcel(out, flags);
++			out.writeInt(selStart);
++			out.writeInt(selEnd);
++			TextUtils.writeToParcel(text, out, flags);
++			TextUtils.writeToParcel(error, out, flags);
++		}
++
++		public static final Parcelable.Creator<SavedState> CREATOR = new Parcelable.Creator<SavedState>() {
++			@Override
++			public SavedState createFromParcel(Parcel in) {
++				return new SavedState(in);
++			}
++
++			@Override
++			public SavedState[] newArray(int size) {
++				return new SavedState[size];
++			}
++		};
++	}
++
++	@Override
++	public Parcelable onSaveInstanceState() {
++		Parcelable superState = super.onSaveInstanceState();
++		final boolean freezesText = getFreezesText();
++		int start = getSelectionStart(), end = getSelectionEnd();
++		final boolean hasSelection = start >= 0 || end >= 0;
++		if (!freezesText && !hasSelection)
++			return superState;
++		SavedState ss = new SavedState(superState);
++		if (freezesText) {
++			CharSequence current = getText();
++			ss.text = current instanceof Spanned ? new SpannableStringBuilder(current) : current.toString();
++		}
++		ss.selStart = start;
++		ss.selEnd = end;
++		ss.error = getError();
++		return ss;
++	}
++
++	@Override
++	public void onRestoreInstanceState(Parcelable state) {
++		if (!(state instanceof SavedState)) {
++			super.onRestoreInstanceState(state);
++			return;
++		}
++		SavedState ss = (SavedState)state;
++		super.onRestoreInstanceState(ss.getSuperState());
++		if (ss.text != null)
++			setText(ss.text);
++		CharSequence current = getText();
++		if (ss.selStart >= 0 && ss.selEnd >= 0 && current instanceof Spannable
++		    && ss.selStart <= current.length() && ss.selEnd <= current.length())
++			setSelection(ss.selStart, ss.selEnd);
++		if (ss.error != null)
++			setError(ss.error);
++	}
++
++	/* AOSP setFreezesText()/getFreezesText(): whether the text is part of the saved state */
+ 	private boolean mFreezesText;
+ 
+ 	public void setFreezesText(boolean freezesText) {
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 1f797fb..e57ba3a 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -1177,6 +1177,7 @@ srcs = [
+ 	'android/media/AudioRecordingConfiguration.java',
+ 	'android/media/AudioRecordingMonitor.java',
+ 	'android/media/AudioRouting.java',
++	'android/media/AudioSystem.java',
+ 	'android/media/AudioTimestamp.java',
+ 	'android/media/AudioTrack.java',
+ 	'android/media/CamcorderProfile.java',
+diff --git a/src/main-executable/main.c b/src/main-executable/main.c
+index a9ba998..78b6069 100644
+--- a/src/main-executable/main.c
++++ b/src/main-executable/main.c
+@@ -1028,12 +1028,14 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 
+ 	window = gtk_application_window_new(app);
+ 	atl_display_info_init(window);
++	GtkWidget *navigation_bar = NULL;
+ 	if (titlebar_kind() == TITLEBAR_SYSTEM_NAVIGATION) {
++		navigation_bar = navigation_bar_new();
+ 		GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+ 		GtkWidget *pages = activity_pages_new();
+ 		gtk_widget_set_vexpand(pages, TRUE);
+ 		gtk_box_append(GTK_BOX(box), pages);
+-		gtk_box_append(GTK_BOX(box), navigation_bar_new());
++		gtk_box_append(GTK_BOX(box), navigation_bar);
+ 		gtk_window_set_child(GTK_WINDOW(window), box);
+ 	} else {
+ 		gtk_window_set_child(GTK_WINDOW(window), activity_pages_new());
+@@ -1089,6 +1091,36 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		}
+ 	}
+ 
++	/* An Android window has no title bar of its own. ATL draws one with a back button, so that back is at
++	 * hand; the desktop's GTK theme styles it like the title bars of the other windows. With
++	 * ATL_TITLEBAR=system (or system-navigation) the window gets the desktop's title bar where the compositor
++	 * draws one (server-side decorations, e.g. KWin): GTK asks for it when the window has no title bar of its
++	 * own, and back is the Escape key and the back button of the mouse, as on Android with keyboard and mouse
++	 * (see on_escape_released()). Where GTK draws the title bar itself (client-side decorations, e.g.
++	 * Mutter), it is GTK's default title bar, without a back button. */
++	gboolean atl_titlebar = titlebar_kind() == TITLEBAR_ATL;
++	if (atl_titlebar) {
++		GtkWidget *header_bar = gtk_header_bar_new();
++		GtkWidget *back_button = back_button_new();
++
++		gtk_header_bar_pack_start(GTK_HEADER_BAR(header_bar), back_button);
++		gtk_window_set_titlebar(GTK_WINDOW(window), header_bar);
++	}
++	/* The app's screen is what the bars leave of the window: Nova Video Player centers its video by the display's size */
++	int bars_height = 0, natural_height;
++	if (atl_titlebar && decorated) {
++		gtk_widget_measure(gtk_window_get_titlebar(GTK_WINDOW(window)), GTK_ORIENTATION_VERTICAL, -1, NULL, &natural_height, NULL, NULL);
++		bars_height += natural_height;
++	}
++	if (navigation_bar) {
++		gtk_widget_measure(navigation_bar, GTK_ORIENTATION_VERTICAL, -1, NULL, &natural_height, NULL, NULL);
++		bars_height += natural_height;
++	}
++	if (d->window_height > bars_height)
++		_SET_STATIC_INT_FIELD(_CACHED_CLASS(Display), "window_height", d->window_height - bars_height);
++	else
++		bars_height = 0;
++
+ 	// construct Application
+ 	application_object = J__Context__createApplication(env, _INTPTR(window));
+ 	if ((*env)->ExceptionCheck(env)) {
+@@ -1318,25 +1350,10 @@ static void open(GtkApplication *app, GFile **files, gint nfiles, const gchar *h
+ 		gtk_window_set_title(GTK_WINDOW(window), app_label_jstr ? _CSTRING(app_label_jstr) : package_name);
+ 	/* Activity.shapeFirstWindow() may have made it narrower */
+ 	gtk_window_set_default_size(GTK_WINDOW(window), (*env)->GetStaticIntField(env, _CACHED_CLASS(Display), _STATIC_FIELD_ID(_CACHED_CLASS(Display), "window_width", "I")),
+-	                            (*env)->GetStaticIntField(env, _CACHED_CLASS(Display), _STATIC_FIELD_ID(_CACHED_CLASS(Display), "window_height", "I")));
++	                            (*env)->GetStaticIntField(env, _CACHED_CLASS(Display), _STATIC_FIELD_ID(_CACHED_CLASS(Display), "window_height", "I")) + bars_height);
+ 	g_signal_connect(window, "close-request", G_CALLBACK(app_exit), env);
+ 	g_signal_connect(window, "map", G_CALLBACK(window_first_mapped), NULL);
+ 
+-	/* An Android window has no title bar of its own. ATL draws one with a back button, so that back is at
+-	 * hand; the desktop's GTK theme styles it like the title bars of the other windows. With
+-	 * ATL_TITLEBAR=system (or system-navigation) the window gets the desktop's title bar where the compositor
+-	 * draws one (server-side decorations, e.g. KWin): GTK asks for it when the window has no title bar of its
+-	 * own, and back is the Escape key and the back button of the mouse, as on Android with keyboard and mouse
+-	 * (see on_escape_released()). Where GTK draws the title bar itself (client-side decorations, e.g.
+-	 * Mutter), it is GTK's default title bar, without a back button. */
+-	gboolean atl_titlebar = titlebar_kind() == TITLEBAR_ATL;
+-	if (atl_titlebar) {
+-		GtkWidget *header_bar = gtk_header_bar_new();
+-		GtkWidget *back_button = back_button_new();
+-
+-		gtk_header_bar_pack_start(GTK_HEADER_BAR(header_bar), back_button);
+-		gtk_window_set_titlebar(GTK_WINDOW(window), header_bar);
+-	}
+ 	GtkDropTarget *drop_target = gtk_drop_target_new(G_TYPE_STRING, GDK_ACTION_COPY);
+ 	g_signal_connect(drop_target, "drop", G_CALLBACK(on_drop), NULL);
+ 	gtk_widget_add_controller(window, GTK_EVENT_CONTROLLER(drop_target));
